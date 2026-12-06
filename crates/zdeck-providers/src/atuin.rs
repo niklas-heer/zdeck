@@ -292,6 +292,7 @@ pub fn parse_records(output: &[u8]) -> Result<Vec<HistoryEntry>, QueryError> {
             cwd: non_empty(directory),
             exit_code: exit.parse::<i32>().ok(),
             duration_ms: parse_duration_ms(duration),
+            age_secs: None,
         });
     }
     Ok(entries)

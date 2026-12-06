@@ -41,6 +41,7 @@ fn complete_request(words: &[&str], current: &str, command: &str) -> QueryReques
         kind: QueryKind::Complete {
             context,
             cwd: ".".to_owned(),
+            explicit: false,
         },
     }
 }

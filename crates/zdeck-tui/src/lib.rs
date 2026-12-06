@@ -4,8 +4,10 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
+pub mod icons;
 pub mod overlays;
 pub mod presenter;
+pub mod preview;
 pub mod theme;
 pub mod widgets;
 

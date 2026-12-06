@@ -780,9 +780,11 @@ dependencies = [
 name = "zdeck-cli"
 version = "0.1.6"
 dependencies = [
+ "nix",
  "serde",
  "tempfile",
  "toml",
+ "toml_edit",
  "zdeck-core",
  "zdeck-providers",
  "zdeck-pty",

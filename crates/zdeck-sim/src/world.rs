@@ -179,6 +179,11 @@ const fn default_data(kind: &QueryKind) -> QueryData {
         QueryKind::Directories { .. } => QueryData::Directories(Vec::new()),
         QueryKind::GitStatus { .. } => QueryData::GitStatus(None),
         QueryKind::CommandInfo { .. } => QueryData::CommandInfo(None),
+        QueryKind::FileWalk { .. } => QueryData::Files {
+            entries: Vec::new(),
+            done: true,
+            truncated: false,
+        },
     }
 }
 
@@ -587,6 +592,11 @@ impl SimWorld {
                 self.deliveries
                     .retain(|_, event| !matches!(event, Event::Query(r) if r.generation < before));
             }
+            Effect::CancelSource(source) => {
+                self.deliveries
+                    .retain(|_, event| !matches!(event, Event::Query(r) if r.source == source));
+            }
+            Effect::PreviewTheme(_) | Effect::CommitTheme(_) | Effect::RevertTheme => {}
             Effect::SetTimer { id, after } => {
                 self.timers.set(id, Micros(now.0.saturating_add(after.0)));
             }

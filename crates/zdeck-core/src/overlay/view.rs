@@ -1,7 +1,9 @@
 //! Render-ready overlay rows and scroll-window arithmetic.
 
 use super::OverlayState;
-use crate::proto::{DirectoryEntry, HistoryEntry, OverlayKind, OverlayRowView, OverlayView};
+use crate::proto::{
+    DirectoryEntry, HistoryEntry, OverlayKind, OverlayRowView, OverlayView, RowMeta,
+};
 
 /// Returns the first visible row to show so `selected` stays inside a window of `max_visible` rows.
 ///
@@ -64,6 +66,10 @@ impl OverlayState {
             } else {
                 None
             },
+            loading: false,
+            truncated: false,
+            marked_count: 0,
+            footer_hint: None,
         }
     }
 
@@ -77,6 +83,7 @@ impl OverlayState {
                 .directories
                 .get(raw)
                 .map(|entry| directory_row(entry, selected)),
+            OverlayKind::Files | OverlayKind::Themes => None,
         }
     }
 }
@@ -86,6 +93,16 @@ fn history_row(entry: &HistoryEntry, selected: bool) -> OverlayRowView {
         primary: single_line(&entry.command),
         secondary: history_meta(entry),
         selected,
+        match_indices: Vec::new(),
+        meta: RowMeta {
+            exit_code: entry.exit_code,
+            duration_ms: entry.duration_ms,
+            cwd: entry.cwd.clone(),
+            age_secs: entry.age_secs,
+            label: None,
+        },
+        marked: false,
+        is_dir: false,
     }
 }
 
@@ -95,6 +112,10 @@ fn directory_row(entry: &DirectoryEntry, selected: bool) -> OverlayRowView {
         primary: single_line(&entry.path),
         secondary: Some(format!("score {}.{:03}", millis / 1000, millis % 1000)),
         selected,
+        match_indices: Vec::new(),
+        meta: RowMeta::default(),
+        marked: false,
+        is_dir: true,
     }
 }
 

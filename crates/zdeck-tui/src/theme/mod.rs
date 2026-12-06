@@ -3,9 +3,12 @@
 //! A [`Theme`] is one of three bases (16-color ANSI, `NO_COLOR` monochrome, or a
 //! truecolor preset) plus optional per-role overrides from TOML.
 
+mod derive;
 mod error;
 mod loader;
+mod omarchy;
 mod palette;
+mod presets;
 mod roles;
 
 use std::path::Path;

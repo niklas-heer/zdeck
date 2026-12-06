@@ -4,7 +4,8 @@
 //! order so the core invariants hold for every context:
 //!
 //! 1. Bracketed paste always yields [`Action::Paste`] and never submits.
-//! 2. An open overlay (history or directory jump) captures the keyboard.
+//! 2. An open overlay (history, directory jump, files, or themes) captures
+//!    the keyboard. `Tab` toggles the multi-select mark there.
 //! 3. `Enter` accepts the highlighted completion only when the menu is open
 //!    *and* a row is selected; otherwise it always submits. It is never dropped.
 //! 4. `Tab` / `Shift-Tab` drive completion.
@@ -142,7 +143,16 @@ const fn resolve_overlay(key: &Key) -> Action {
         Nav::Backspace => Action::DeleteBackward,
         Nav::KillToStart => Action::KillToStart,
         Nav::Printable(ch) => Action::InsertChar(ch),
-        Nav::NewlineEnter | Nav::Other => Action::Noop,
+        Nav::NewlineEnter | Nav::Other => resolve_overlay_special(key),
+    }
+}
+
+/// Overlay keys outside the shared navigation classes. Overlays that do not
+/// support marking ignore [`Action::OverlayToggleMark`].
+const fn resolve_overlay_special(key: &Key) -> Action {
+    match (key.code, Mods::of(key)) {
+        (KeyCode::Tab, Mods::Plain) => Action::OverlayToggleMark,
+        _ => Action::Noop,
     }
 }
 
@@ -192,6 +202,7 @@ const fn resolve_ctrl_char(ch: char) -> Action {
     match ch {
         'c' => Action::CancelLine,
         'r' => Action::OpenHistoryOverlay,
+        't' => Action::OpenFilesOverlay,
         'l' => Action::ClearScreen,
         'a' => Action::MoveLineStart,
         'e' => Action::MoveLineEnd,
@@ -212,6 +223,7 @@ const fn resolve_ctrl_char(ch: char) -> Action {
 const fn resolve_alt_char(ch: char) -> Action {
     match ch {
         'c' => Action::OpenDirectoryOverlay,
+        '.' => Action::InsertLastArg,
         'b' => Action::MoveWordLeft,
         'f' => Action::MoveWordRight,
         'y' => Action::YankPop,
@@ -230,6 +242,7 @@ const fn resolve_plain_special(code: KeyCode) -> Action {
         KeyCode::Delete => Action::DeleteForward,
         KeyCode::Backspace => Action::DeleteBackward,
         KeyCode::F(1) => Action::ToggleInfoPanel,
+        KeyCode::F(2) => Action::OpenThemeOverlay,
         _ => Action::Noop,
     }
 }

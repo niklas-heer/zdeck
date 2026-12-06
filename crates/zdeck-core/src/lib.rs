@@ -15,6 +15,7 @@ pub mod keymap;
 pub mod menu;
 pub mod overlay;
 pub mod proto;
+pub mod recall;
 pub mod session;
 pub mod syntax;
 pub mod term;

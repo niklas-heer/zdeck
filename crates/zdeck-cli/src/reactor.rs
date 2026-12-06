@@ -568,6 +568,9 @@ impl Reactor {
             Effect::Present(op) => self.present(&op)?,
             Effect::StartQuery(request) => self.pool.submit(request),
             Effect::CancelQueries { before } => self.pool.cancel_before(before),
+            Effect::CancelSource(source) => self.pool.cancel_source(source),
+            // Live theme switching lands with the v0.2 theme engine.
+            Effect::PreviewTheme(_) | Effect::CommitTheme(_) | Effect::RevertTheme => {}
             Effect::SetTimer { id, after } => {
                 self.timers
                     .set(id, Instant::now(), Duration::from_micros(after.0));

@@ -1,10 +1,11 @@
-//! Drawer below the editor: completion menu with optional side-by-side info, info-only, or search overlay.
+//! Drawer below the editor: completion menu with optional side-by-side info,
+//! info-only, search overlay, or Up-key recall list.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use zdeck_core::DrawerView;
 
-use super::{render_info, render_menu};
+use super::{render_info, render_menu, render_recall};
 use crate::overlays::render_overlay;
 use crate::theme::Theme;
 
@@ -20,6 +21,7 @@ pub fn render_drawer(frame: &mut Frame<'_>, area: Rect, drawer: &DrawerView, the
         DrawerView::None => {}
         DrawerView::InfoOnly(info) => render_info(frame, area, info, theme),
         DrawerView::Overlay(overlay) => render_overlay(frame, area, overlay, theme),
+        DrawerView::Recall(recall) => render_recall(frame, area, recall, theme),
         DrawerView::Completion { menu, info } => match info {
             Some(info) if area.width >= SIDE_BY_SIDE_MIN_WIDTH => {
                 let [menu_area, info_area] =

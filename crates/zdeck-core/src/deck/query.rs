@@ -73,7 +73,7 @@ impl Deck {
                 self.info_data = key.zip(data);
                 self.redraw(effects);
             }
-            QueryData::GitStatus(_) => {}
+            QueryData::GitStatus(_) | QueryData::Files { .. } => {}
         }
     }
 

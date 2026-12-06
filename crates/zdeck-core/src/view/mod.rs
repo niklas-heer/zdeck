@@ -76,6 +76,10 @@ pub fn drawer_rows(drawer: &DrawerView, config: &DeckConfig) -> u16 {
                 .saturating_add(OVERLAY_HEADER_ROWS)
                 .saturating_add(entries)
         }
+        DrawerView::Recall(recall) => {
+            let entries = capped_rows(recall.rows.len(), config.max_menu_rows).max(1);
+            DRAWER_BORDER_ROWS.saturating_add(entries)
+        }
     }
 }
 

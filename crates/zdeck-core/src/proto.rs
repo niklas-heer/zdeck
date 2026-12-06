@@ -436,6 +436,15 @@ pub enum Action {
     OpenHistoryOverlay,
     /// Open the Zoxide directory jump overlay (Alt+C).
     OpenDirectoryOverlay,
+    /// Open the fuzzy file and directory picker overlay (Ctrl+T).
+    OpenFilesOverlay,
+    /// Open the live-preview theme picker overlay (F2).
+    OpenThemeOverlay,
+    /// Insert the last argument of the previous command at the cursor (Alt+.).
+    InsertLastArg,
+    /// Toggle the multi-select mark on the selected overlay row (Tab in the
+    /// `Files` overlay). Overlays without marking ignore it.
+    OverlayToggleMark,
     /// Toggle the contextual info panel.
     ToggleInfoPanel,
     /// Navigate to previous history entry.
@@ -508,6 +517,8 @@ pub struct ShellNames {
     pub named_dirs: Vec<String>,
     /// Alias expansion bodies keyed by alias name (for example `"gs" -> "git status"`).
     pub alias_values: BTreeMap<String, String>,
+    /// External commands known to Zsh (`${(ko)commands}`), empty until reported.
+    pub commands: Vec<String>,
 }
 
 /// Response frame received from Zsh over the response FIFO.
@@ -693,6 +704,10 @@ pub enum SourceId {
     Git,
     /// Shell builtins, aliases, functions, or static metadata.
     Builtin,
+    /// Bounded file and directory walk for the `Ctrl-T` overlay.
+    Files,
+    /// Cobra `__complete` probe, run only for trusted, inspected binaries.
+    Cobra,
 }
 
 /// Semantic kind of a completion candidate.
@@ -814,6 +829,17 @@ pub struct HistoryEntry {
     pub exit_code: Option<i32>,
     /// Recorded duration in milliseconds.
     pub duration_ms: Option<u64>,
+    /// Age of the record in seconds, computed by the provider (`None` when unknown).
+    pub age_secs: Option<u64>,
+}
+
+/// A single path produced by the `Ctrl-T` file walk, relative to the walk root.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FileEntry {
+    /// Path relative to the walk root, using `/` separators.
+    pub path: String,
+    /// Whether the path names a directory.
+    pub is_dir: bool,
 }
 
 /// A directory candidate with deterministic integer frecency score (`score * 1000`).
@@ -876,6 +902,10 @@ pub enum QueryKind {
         context: CursorContext,
         /// Current working directory.
         cwd: String,
+        /// `true` for an explicit `Tab` press, `false` for a speculative
+        /// debounce query. Costly or risky providers (for example, Cobra)
+        /// answer only explicit requests.
+        explicit: bool,
     },
     /// Request inline ghost-text prefix matches from history.
     HistoryPrefix {
@@ -916,6 +946,13 @@ pub enum QueryKind {
         /// Active flag under cursor, if any.
         flag: Option<String>,
     },
+    /// Walk files and directories below `root` for the `Ctrl-T` overlay.
+    FileWalk {
+        /// Directory the walk starts from.
+        root: String,
+        /// Maximum number of entries to return across all batches.
+        limit: usize,
+    },
 }
 
 /// Generation-tagged asynchronous provider request.
@@ -944,6 +981,15 @@ pub enum QueryData {
     GitStatus(Option<GitStatusInfo>),
     /// Contextual info panel content.
     CommandInfo(Option<CommandInfoData>),
+    /// One streamed batch of the `Ctrl-T` file walk.
+    Files {
+        /// Entries in this batch, appended to earlier batches.
+        entries: Vec<FileEntry>,
+        /// Whether this is the final batch of the walk.
+        done: bool,
+        /// Whether the walk stopped early at its entry limit.
+        truncated: bool,
+    },
 }
 
 /// Structured provider failure classification.
@@ -1086,6 +1132,14 @@ pub enum Effect {
     },
     /// Cancel an armed logical timer.
     CancelTimer(TimerId),
+    /// Cancel every in-flight query for one provider, whatever its generation.
+    CancelSource(SourceId),
+    /// Preview the named theme live without persisting it.
+    PreviewTheme(String),
+    /// Apply the named theme and persist it to the user config.
+    CommitTheme(String),
+    /// Restore the theme that was active before previewing began.
+    RevertTheme,
     /// Exit the `zdeck` process with `code`.
     Exit {
         /// Process exit code.
@@ -1175,6 +1229,10 @@ pub enum Role {
     OverlayPrompt,
     /// Dimmed/cancelled text.
     Dimmed,
+    /// Left accent mark (`▎`) drawn beside selected rows.
+    SelectionAccent,
+    /// Multi-select indicator on marked rows in the `Files` overlay.
+    OverlayMark,
 }
 
 /// A contiguous text segment paired with a semantic `Role`.
@@ -1310,6 +1368,25 @@ pub enum OverlayKind {
     History,
     /// `Alt-C` Zoxide directory jump.
     Directory,
+    /// `Ctrl-T` fuzzy file and directory picker.
+    Files,
+    /// `F2` live-preview theme picker.
+    Themes,
+}
+
+/// Structured metadata shown beside an overlay or recall row.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RowMeta {
+    /// Recorded exit status of a history entry.
+    pub exit_code: Option<i32>,
+    /// Recorded duration of a history entry in milliseconds.
+    pub duration_ms: Option<u64>,
+    /// Working directory where a history entry ran.
+    pub cwd: Option<String>,
+    /// Age of the entry in seconds.
+    pub age_secs: Option<u64>,
+    /// Free-form label (for example, a theme subtitle or directory score).
+    pub label: Option<String>,
 }
 
 /// A single item inside an overlay list.
@@ -1321,6 +1398,14 @@ pub struct OverlayRowView {
     pub secondary: Option<String>,
     /// Whether this row is selected.
     pub selected: bool,
+    /// Character indices inside `primary` matched by the filter query.
+    pub match_indices: Vec<usize>,
+    /// Structured metadata for rich row rendering.
+    pub meta: RowMeta,
+    /// Whether this row is marked for multi-select.
+    pub marked: bool,
+    /// Whether this row names a directory.
+    pub is_dir: bool,
 }
 
 /// Render-ready interactive overlay view.
@@ -1339,6 +1424,29 @@ pub struct OverlayView {
     /// Optional status/empty hint shown when `rows` is empty (for example,
     /// `"atuin not installed"`).
     pub empty_hint: Option<String>,
+    /// Whether the provider is still streaming results.
+    pub loading: bool,
+    /// Whether the provider stopped early at its result limit.
+    pub truncated: bool,
+    /// Number of rows marked for multi-select.
+    pub marked_count: usize,
+    /// Optional key hint shown in the overlay footer.
+    pub footer_hint: Option<String>,
+}
+
+/// Render-ready Up-key history recall list shown below the editor.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecallView {
+    /// Buffer text recall started from, used as the prefix filter.
+    pub seed: String,
+    /// Visible recall rows.
+    pub rows: Vec<OverlayRowView>,
+    /// Selected index across all matches.
+    pub selected: usize,
+    /// Total number of matches.
+    pub total_count: usize,
+    /// Whether richer provider results are still loading.
+    pub loading: bool,
 }
 
 /// Drawer content rendered below the editor when active.
@@ -1358,6 +1466,8 @@ pub enum DrawerView {
     InfoOnly(InfoView),
     /// Interactive history or directory search overlay.
     Overlay(OverlayView),
+    /// Up-key history recall list.
+    Recall(RecallView),
 }
 
 /// Complete render-ready snapshot exposed by `Deck::view`.
@@ -1375,6 +1485,16 @@ pub struct ViewModel {
     pub drawer: DrawerView,
     /// Desired inline viewport height in rows (always `<= size.rows.saturating_sub(1).max(1)`).
     pub desired_height: u16,
+}
+
+/// Behavior of the `Up` key on a single-line prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum UpKeyMode {
+    /// Cycle through prefix-matching history entries in place.
+    #[default]
+    Cycle,
+    /// Open the recall list filtered by the current buffer.
+    Search,
 }
 
 /// Deterministic configuration parameters for `Deck`.
@@ -1402,6 +1522,14 @@ pub struct DeckConfig {
     pub is_ssh: bool,
     /// User home directory used to shorten `cwd` with `~`.
     pub home: Option<String>,
+    /// Behavior of the `Up` key on a single-line prompt.
+    pub up_key_mode: UpKeyMode,
+    /// Space-triggered abbreviations keyed by the typed word.
+    pub abbrs: BTreeMap<String, String>,
+    /// Themes offered by the `F2` picker as `(name, subtitle)` pairs.
+    pub available_themes: Vec<(String, String)>,
+    /// Name of the theme active when the session started.
+    pub active_theme: String,
 }
 
 impl Default for DeckConfig {
@@ -1418,6 +1546,10 @@ impl Default for DeckConfig {
             session_nonce: String::from("00000000000000000000000000000000"),
             is_ssh: false,
             home: None,
+            up_key_mode: UpKeyMode::Cycle,
+            abbrs: BTreeMap::new(),
+            available_themes: Vec::new(),
+            active_theme: String::from("default"),
         }
     }
 }

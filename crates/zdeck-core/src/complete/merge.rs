@@ -30,6 +30,8 @@ const fn metadata_rank(source: SourceId) -> u8 {
         SourceId::Filesystem => 5,
         SourceId::Atuin => 6,
         SourceId::Git => 7,
+        SourceId::Cobra => 8,
+        SourceId::Files => 9,
     }
 }
 

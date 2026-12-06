@@ -322,6 +322,35 @@ fn parallel_providers_deliver_current_generation_only() {
 }
 
 #[test]
+fn cancel_source_drops_only_that_source() {
+    let (tx, rx) = mpsc::channel();
+    let mut pool = ProviderPool::new(2, tx);
+    pool.register(Arc::new(Sleeper {
+        source: SourceId::Files,
+        delay: Duration::from_millis(200),
+    }));
+    pool.register(Arc::new(Sleeper {
+        source: SourceId::Atuin,
+        delay: Duration::from_millis(20),
+    }));
+
+    pool.submit(request(1, SourceId::Files));
+    pool.submit(request(1, SourceId::Atuin));
+    thread::sleep(Duration::from_millis(10));
+    pool.cancel_source(SourceId::Files);
+
+    let replies = collect(&rx, 2, Duration::from_millis(600));
+    assert_eq!(replies.len(), 1, "got {replies:?}");
+    assert_eq!(replies[0].source, SourceId::Atuin);
+
+    // The source keeps working after cancellation.
+    pool.submit(request(2, SourceId::Files));
+    let replies = collect(&rx, 1, Duration::from_secs(2));
+    assert_eq!(replies.len(), 1, "got {replies:?}");
+    assert_eq!(replies[0].generation, Generation(2));
+}
+
+#[test]
 fn queued_stale_queries_are_dropped() {
     let (tx, rx) = mpsc::channel();
     let mut pool = ProviderPool::new(1, tx);

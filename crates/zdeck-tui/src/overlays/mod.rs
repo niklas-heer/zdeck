@@ -1,4 +1,5 @@
-//! Interactive search overlays for Atuin history (`Ctrl-R`) and Zoxide directories (`Alt-C`).
+//! Interactive search overlays for Atuin history (`Ctrl-R`), Zoxide directories
+//! (`Alt-C`), files (`Ctrl-T`), and themes (`F2`).
 //!
 //! An overlay is a rounded box. Its title shows the selection position, the first
 //! inner row holds the query with the cursor at its end, and the result rows follow.
@@ -75,6 +76,8 @@ fn title(overlay: &OverlayView) -> String {
     let (name, shortcut) = match overlay.kind {
         OverlayKind::History => ("History", "Ctrl-R"),
         OverlayKind::Directory => ("Directories", "Alt-C"),
+        OverlayKind::Files => ("Files", "Ctrl-T"),
+        OverlayKind::Themes => ("Themes", "F2"),
     };
     let position = if overlay.total_count == 0 {
         0
@@ -90,7 +93,7 @@ fn title(overlay: &OverlayView) -> String {
 fn render_search(frame: &mut Frame<'_>, area: Rect, overlay: &OverlayView, theme: &Theme) {
     let prompt = match overlay.kind {
         OverlayKind::History => HISTORY_PROMPT,
-        OverlayKind::Directory => DIRECTORY_PROMPT,
+        OverlayKind::Directory | OverlayKind::Files | OverlayKind::Themes => DIRECTORY_PROMPT,
     };
     let prompt_width = text_width(prompt);
     let query = tail_fit(

@@ -32,6 +32,7 @@ fn complete_request(context: CursorContext, cwd: &Path) -> QueryRequest {
         kind: QueryKind::Complete {
             context,
             cwd: cwd.to_string_lossy().into_owned(),
+            explicit: false,
         },
     }
 }
@@ -336,6 +337,7 @@ fn path_complete(
         kind: QueryKind::Complete {
             context: context(word, position, QuoteState::None),
             cwd: String::new(),
+            explicit: false,
         },
     };
     candidates(provider.run(&request, &CancelToken::new()))

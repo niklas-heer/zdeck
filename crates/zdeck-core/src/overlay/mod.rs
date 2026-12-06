@@ -6,6 +6,7 @@
 //! never touches the raw entries.
 
 mod filter;
+pub mod matcher;
 mod shell;
 mod view;
 
@@ -242,6 +243,7 @@ impl OverlayState {
                 let entry = self.directories.get(raw)?;
                 shell::cd_command(&entry.path).map(OverlayAccept::SubmitCommand)
             }
+            OverlayKind::Files | OverlayKind::Themes => None,
         }
     }
 
@@ -268,6 +270,7 @@ impl OverlayState {
                 .filter(|(_, entry)| filter::matches(&terms, &entry.path))
                 .map(|(index, _)| index)
                 .collect(),
+            OverlayKind::Files | OverlayKind::Themes => Vec::new(),
         };
 
         let len = self.visible.len();

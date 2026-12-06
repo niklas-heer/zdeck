@@ -420,6 +420,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(ShellFrame, usize), CodecError> {
                 builtins: split_names(builtins),
                 named_dirs: split_names(named_dirs),
                 alias_values: std::collections::BTreeMap::new(),
+                commands: Vec::new(),
             }),
             [aliases, functions, builtins, named_dirs, alias_values] => {
                 ShellFrame::Names(ShellNames {
@@ -428,6 +429,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(ShellFrame, usize), CodecError> {
                     builtins: split_names(builtins),
                     named_dirs: split_names(named_dirs),
                     alias_values: split_alias_values(alias_values),
+                    commands: Vec::new(),
                 })
             }
             _ => {
@@ -667,6 +669,7 @@ mod tests {
                     ("ll".to_owned(), "ls -la".to_owned()),
                     ("g".to_owned(), "git".to_owned()),
                 ]),
+                commands: vec![],
             }),
         ]
     }
@@ -913,6 +916,7 @@ mod tests {
                 builtins: vec!["cd".to_owned()],
                 named_dirs: vec![],
                 alias_values: std::collections::BTreeMap::new(),
+                commands: vec![],
             })
         );
     }

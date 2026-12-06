@@ -43,6 +43,7 @@ fn directory_arg_request(current_word: &str) -> QueryRequest {
         kind: QueryKind::Complete {
             context,
             cwd: "/".to_owned(),
+            explicit: false,
         },
     }
 }
@@ -257,6 +258,7 @@ fn complete_outside_directory_argument_returns_no_candidates() {
         kind: QueryKind::Complete {
             context: CursorContext::default(),
             cwd: "/".to_owned(),
+            explicit: false,
         },
     };
     let reply = provider.run(&request, &CancelToken::new());

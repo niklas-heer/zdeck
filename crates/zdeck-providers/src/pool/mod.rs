@@ -207,6 +207,21 @@ impl ProviderPool {
     }
 }
 
+impl ProviderPool {
+    /// Cancels every queued or active query for `source`, whatever its generation.
+    ///
+    /// Queued queries are dropped and running ones are cancelled through their
+    /// [`CancelToken`]. A cancelled query never delivers its reply. Later
+    /// submissions for `source` run normally.
+    pub fn cancel_source(&self, source: SourceId) {
+        let mut state = self.shared.lock();
+        state.queue.retain(|request| request.source != source);
+        for query in state.active.iter().filter(|query| query.source == source) {
+            query.token.cancel();
+        }
+    }
+}
+
 impl Drop for ProviderPool {
     fn drop(&mut self) {
         {

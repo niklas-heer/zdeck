@@ -82,6 +82,9 @@ impl Deck {
             }
             return DrawerView::Overlay(view);
         }
+        if let Some(recall) = &self.recall {
+            return DrawerView::Recall(recall.to_view(max));
+        }
         let info = if self.show_info && !self.editor.is_empty() {
             let ctx = syntax::cursor_context(self.editor.text(), self.editor.cursor());
             let selected = self

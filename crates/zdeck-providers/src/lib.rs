@@ -3,6 +3,8 @@
 
 pub mod atuin;
 pub mod carapace;
+pub mod cobra;
+pub mod files;
 pub mod fs;
 pub mod git;
 pub mod pool;
@@ -44,4 +46,19 @@ pub trait Provider: Send + Sync {
 
     /// Executes `request`, honoring `cancel` promptly.
     fn run(&self, request: &QueryRequest, cancel: &CancelToken) -> QueryReply;
+
+    /// Executes `request`, passing each partial reply to `emit` as it becomes
+    /// available.
+    ///
+    /// Streaming providers (for example, the `Ctrl-T` file walk) emit several
+    /// batches and mark the last one done. The default runs [`Provider::run`]
+    /// and emits its single reply.
+    fn run_streaming(
+        &self,
+        request: &QueryRequest,
+        cancel: &CancelToken,
+        emit: &mut dyn FnMut(QueryReply),
+    ) {
+        emit(self.run(request, cancel));
+    }
 }

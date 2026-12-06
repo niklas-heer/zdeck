@@ -9,6 +9,7 @@ fn hist(command: &str) -> HistoryEntry {
         cwd: None,
         exit_code: None,
         duration_ms: None,
+        age_secs: None,
     }
 }
 
@@ -325,18 +326,21 @@ fn history_view_formats_exit_code_and_duration() {
             cwd: Some("/w".into()),
             exit_code: Some(1),
             duration_ms: Some(1234),
+            age_secs: None,
         },
         HistoryEntry {
             command: "ls".into(),
             cwd: None,
             exit_code: Some(0),
             duration_ms: Some(42),
+            age_secs: None,
         },
         HistoryEntry {
             command: "true".into(),
             cwd: None,
             exit_code: None,
             duration_ms: None,
+            age_secs: None,
         },
     ]);
     let view = overlay.to_view(10);

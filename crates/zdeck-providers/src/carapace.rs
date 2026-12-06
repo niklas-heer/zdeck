@@ -244,7 +244,7 @@ impl CarapaceProvider {
 
     fn execute(&self, kind: &QueryKind, cancel: &CancelToken) -> Result<QueryData, QueryError> {
         match kind {
-            QueryKind::Complete { context, cwd } => self
+            QueryKind::Complete { context, cwd, .. } => self
                 .complete(context, cwd, cancel)
                 .map(QueryData::Candidates),
             QueryKind::CommandInfo {

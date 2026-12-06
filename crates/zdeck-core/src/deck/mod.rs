@@ -31,6 +31,7 @@ use crate::proto::{
     GitStatusInfo, InputEvent, Mode, Seq, ShellMeta, ShellNames, Size, StyledLine, TerminalModes,
     TimerId, ViewModel,
 };
+use crate::recall::RecallState;
 use crate::session::{ColumnTracker, LocalHistory, Session};
 use crate::term::{PromptTextFilter, PtyScanner};
 use crate::view;
@@ -53,6 +54,8 @@ const EXIT_SIGHUP: i32 = 129;
 const HISTORY_SEARCH_LIMIT: usize = 200;
 /// Number of directories requested for the `Alt-C` overlay.
 const DIRECTORY_LIMIT: usize = 100;
+/// Maximum number of paths requested for the `Ctrl-T` file walk.
+const FILE_WALK_LIMIT: usize = 10_000;
 /// Number of recent Zsh history lines requested once at boot.
 const HISTORY_SEED_LIMIT: usize = 500;
 /// `Ctrl-C` byte forwarded to Zsh while a submitted line is still pending.
@@ -77,6 +80,7 @@ pub struct Deck {
     menu: MenuState,
     ghost: GhostState,
     overlay: Option<OverlayState>,
+    recall: Option<RecallState>,
     history: LocalHistory,
     generation: Generation,
     completion_ctx: Option<CursorContext>,
@@ -121,6 +125,7 @@ impl Deck {
             menu: MenuState::new(),
             ghost: GhostState::new(),
             overlay: None,
+            recall: None,
             history: LocalHistory::new(),
             generation: Generation::default(),
             completion_ctx: None,
@@ -227,6 +232,12 @@ impl Deck {
     #[must_use]
     pub const fn overlay(&self) -> Option<&OverlayState> {
         self.overlay.as_ref()
+    }
+
+    /// Returns the open Up-key recall list, if any.
+    #[must_use]
+    pub const fn recall(&self) -> Option<&RecallState> {
+        self.recall.as_ref()
     }
 
     /// Returns the current ghost suggestion, if any.

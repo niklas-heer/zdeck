@@ -7,6 +7,7 @@ mod drawer;
 mod editor;
 mod info;
 mod menu;
+mod recall;
 mod status;
 mod text;
 
@@ -20,6 +21,7 @@ pub use drawer::render_drawer;
 pub use editor::render_editor;
 pub use info::render_info;
 pub use menu::render_menu;
+pub use recall::render_recall;
 pub use status::render_status;
 
 /// Rows reserved for the drawer whenever one is open, before the editor may grow.

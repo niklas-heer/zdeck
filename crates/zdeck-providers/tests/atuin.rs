@@ -27,6 +27,7 @@ fn entry(command: &str, cwd: Option<&str>) -> HistoryEntry {
         cwd: cwd.map(str::to_owned),
         exit_code: Some(0),
         duration_ms: Some(5),
+        age_secs: None,
     }
 }
 
@@ -73,6 +74,7 @@ fn parse_records_decodes_all_fields() {
             cwd: Some("/home/me/project".to_owned()),
             exit_code: Some(0),
             duration_ms: Some(23),
+            age_secs: None,
         }]
     );
 }
@@ -132,6 +134,7 @@ fn parse_records_maps_unparseable_optional_fields_to_none() {
             cwd: None,
             exit_code: None,
             duration_ms: None,
+            age_secs: None,
         }]
     );
 }
@@ -444,6 +447,7 @@ fn configured_env_reaches_the_child_process() {
             cwd: Some("/a".to_owned()),
             exit_code: Some(0),
             duration_ms: Some(1),
+            age_secs: None,
         }]))
     );
 }

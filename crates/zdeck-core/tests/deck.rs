@@ -854,6 +854,7 @@ fn history(cmds: &[&str]) -> QueryData {
                 cwd: None,
                 exit_code: None,
                 duration_ms: None,
+                age_secs: None,
             })
             .collect(),
     )
@@ -1497,6 +1498,7 @@ fn command_position_offers_shell_names() {
         builtins: vec!["local".into()],
         named_dirs: vec![],
         alias_values: std::collections::BTreeMap::from([("ll".into(), "ls -la".into())]),
+        commands: vec![],
     })));
     h.stdin(b"l");
     h.stdin(b"\t");

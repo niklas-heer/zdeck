@@ -399,8 +399,10 @@ fn overlay_takes_precedence() {
             ),
             // Prompt-only bindings are swallowed while the overlay is open.
             (key(KeyCode::Right), ctx, Action::Noop),
-            (key(KeyCode::Tab), ctx, Action::Noop),
+            (key(KeyCode::Tab), ctx, Action::OverlayToggleMark),
             (ctrl('r'), ctx, Action::Noop),
+            (ctrl('t'), ctx, Action::Noop),
+            (key(KeyCode::F(2)), ctx, Action::Noop),
             (ctrl('z'), ctx, Action::Noop),
             (ctrl('k'), ctx, Action::Noop),
         ]);
@@ -466,7 +468,10 @@ fn control_shortcuts_table() {
         (ctrl('/'), PROMPT, Action::Undo),
         (alt('_'), PROMPT, Action::Redo),
         (key(KeyCode::F(1)), PROMPT, Action::ToggleInfoPanel),
-        (key(KeyCode::F(2)), PROMPT, Action::Noop),
+        (key(KeyCode::F(2)), PROMPT, Action::OpenThemeOverlay),
+        (key(KeyCode::F(3)), PROMPT, Action::Noop),
+        (ctrl('t'), PROMPT, Action::OpenFilesOverlay),
+        (alt('.'), PROMPT, Action::InsertLastArg),
         (ctrl('q'), PROMPT, Action::Noop),
     ]);
 }

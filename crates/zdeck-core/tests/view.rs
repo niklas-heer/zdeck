@@ -13,8 +13,8 @@ use unicode_width::UnicodeWidthStr;
 use zdeck_core::editor::Editor;
 use zdeck_core::proto::{
     ByteSpan, CandidateKind, DeckConfig, DrawerView, EditorView, HighlightSpan, InfoView,
-    MenuRowView, MenuView, Mode, OverlayKind, OverlayRowView, OverlayView, Role, Size, StatusView,
-    StyledLine, ViewModel,
+    MenuRowView, MenuView, Mode, OverlayKind, OverlayRowView, OverlayView, Role, RowMeta, Size,
+    StatusView, StyledLine, ViewModel,
 };
 use zdeck_core::syntax::highlight;
 use zdeck_core::view::{
@@ -74,11 +74,19 @@ fn overlay_drawer(rows: usize) -> DrawerView {
                 primary: format!("entry{i}"),
                 secondary: None,
                 selected: false,
+                match_indices: Vec::new(),
+                meta: RowMeta::default(),
+                marked: false,
+                is_dir: false,
             })
             .collect(),
         selected: 0,
         total_count: rows,
         empty_hint: None,
+        loading: false,
+        truncated: false,
+        marked_count: 0,
+        footer_hint: None,
     })
 }
 

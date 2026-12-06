@@ -147,6 +147,7 @@ impl Default for FakeZshConfig {
                     String::from("ll"),
                     String::from("ls -la"),
                 )]),
+                commands: Vec::new(),
             },
             completion_words: vec![
                 String::from("git"),

@@ -1,7 +1,7 @@
 //! Drawer overlays (`Ctrl-R` history, `Alt-C` directories): open, close,
 //! filter input, acceptance, and provider re-queries.
 
-use super::{DIRECTORY_LIMIT, Deck, HISTORY_SEARCH_LIMIT};
+use super::{DIRECTORY_LIMIT, Deck, FILE_WALK_LIMIT, HISTORY_SEARCH_LIMIT};
 use crate::overlay::{OverlayAccept, OverlayState};
 use crate::proto::{Action, Effect, OverlayKind, QueryKind, QueryRequest, SourceId};
 use crate::view;
@@ -75,17 +75,23 @@ impl Deck {
             return;
         };
         self.bump_generation(effects);
-        let (source, kind) = self.overlay_query(kind, query);
-        effects.push(Effect::StartQuery(QueryRequest {
-            generation: self.generation,
-            source,
-            kind,
-        }));
+        if let Some((source, kind)) = self.overlay_query(kind, query) {
+            effects.push(Effect::StartQuery(QueryRequest {
+                generation: self.generation,
+                source,
+                kind,
+            }));
+        }
     }
 
-    /// Provider and query for an overlay with filter text `query`.
-    pub(super) fn overlay_query(&self, kind: OverlayKind, query: String) -> (SourceId, QueryKind) {
-        match kind {
+    /// Provider and query for an overlay with filter text `query`, or `None`
+    /// for overlays filled from local state (the `F2` theme picker).
+    pub(super) fn overlay_query(
+        &self,
+        kind: OverlayKind,
+        query: String,
+    ) -> Option<(SourceId, QueryKind)> {
+        let request = match kind {
             OverlayKind::History => (
                 SourceId::Atuin,
                 QueryKind::HistorySearch {
@@ -101,7 +107,16 @@ impl Deck {
                     limit: DIRECTORY_LIMIT,
                 },
             ),
-        }
+            OverlayKind::Files => (
+                SourceId::Files,
+                QueryKind::FileWalk {
+                    root: self.last_meta.cwd.clone(),
+                    limit: FILE_WALK_LIMIT,
+                },
+            ),
+            OverlayKind::Themes => return None,
+        };
+        Some(request)
     }
 
     pub(super) fn open_overlay(&mut self, kind: OverlayKind, effects: &mut Vec<Effect>) {
@@ -115,18 +130,20 @@ impl Deck {
         }
         let initial = match kind {
             OverlayKind::History => self.editor.text().to_owned(),
-            OverlayKind::Directory => String::new(),
+            OverlayKind::Directory | OverlayKind::Files | OverlayKind::Themes => String::new(),
         };
         overlay.insert_str(&initial);
-        let (source, query) = self.overlay_query(kind, initial);
+        let request = self.overlay_query(kind, initial);
         self.overlay = Some(overlay);
         self.overlay_empty_hint = None;
         self.bump_generation(effects);
-        effects.push(Effect::StartQuery(QueryRequest {
-            generation: self.generation,
-            source,
-            kind: query,
-        }));
+        if let Some((source, query)) = request {
+            effects.push(Effect::StartQuery(QueryRequest {
+                generation: self.generation,
+                source,
+                kind: query,
+            }));
+        }
         self.redraw(effects);
     }
 
@@ -141,6 +158,7 @@ impl Deck {
                     cwd: None,
                     exit_code: None,
                     duration_ms: None,
+                    age_secs: None,
                 });
             }
         }

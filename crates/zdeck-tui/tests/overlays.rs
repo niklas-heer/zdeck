@@ -10,7 +10,7 @@ use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use unicode_width::UnicodeWidthStr;
-use zdeck_core::{OverlayKind, OverlayRowView, OverlayView};
+use zdeck_core::{OverlayKind, OverlayRowView, OverlayView, RowMeta};
 use zdeck_tui::Theme;
 use zdeck_tui::overlays::render_overlay;
 
@@ -19,6 +19,10 @@ fn row(primary: &str, secondary: Option<&str>, selected: bool) -> OverlayRowView
         primary: primary.to_owned(),
         secondary: secondary.map(str::to_owned),
         selected,
+        match_indices: Vec::new(),
+        meta: RowMeta::default(),
+        marked: false,
+        is_dir: false,
     }
 }
 
@@ -30,6 +34,10 @@ fn history(query: &str, rows: Vec<OverlayRowView>, selected: usize, total: usize
         selected,
         total_count: total,
         empty_hint: None,
+        loading: false,
+        truncated: false,
+        marked_count: 0,
+        footer_hint: None,
     }
 }
 

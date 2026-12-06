@@ -302,6 +302,7 @@ fn boot_bench_deck() -> Result<Deck, String> {
                 ("gs".to_owned(), "git status -s".to_owned()),
                 ("gco".to_owned(), "git checkout".to_owned()),
             ]),
+            commands: Vec::new(),
         })),
         &mut effects,
     );

@@ -103,15 +103,19 @@ pub(super) fn palette_style(palette: &Palette, role: Role) -> Style {
         Role::PromptSymbolError | Role::StatusExitError => {
             fg().fg(red).add_modifier(Modifier::BOLD)
         }
-        Role::StatusCwd | Role::SyntaxSubcommand | Role::SyntaxPath | Role::MenuTagUser => {
-            fg().fg(cyan)
-        }
+        Role::StatusCwd
+        | Role::SyntaxSubcommand
+        | Role::SyntaxPath
+        | Role::MenuTagUser
+        | Role::SelectionAccent => fg().fg(cyan),
         Role::StatusGitClean
         | Role::StatusExitOk
         | Role::SyntaxCommand
         | Role::InfoExample
         | Role::MenuTagSystem => fg().fg(green),
-        Role::StatusGitDirty | Role::SyntaxString | Role::MenuTagBuiltin => fg().fg(yellow),
+        Role::StatusGitDirty | Role::SyntaxString | Role::MenuTagBuiltin | Role::OverlayMark => {
+            fg().fg(yellow)
+        }
         Role::StatusGitAheadBehind
         | Role::StatusBadge
         | Role::SyntaxVariable
@@ -157,7 +161,9 @@ pub(super) fn no_color_style(role: Role) -> Style {
         | Role::SyntaxCommand
         | Role::MenuHeader
         | Role::InfoTitle
-        | Role::OverlayPrompt => style.add_modifier(Modifier::BOLD),
+        | Role::OverlayPrompt
+        | Role::SelectionAccent
+        | Role::OverlayMark => style.add_modifier(Modifier::BOLD),
         Role::PromptSymbolError | Role::StatusExitError => {
             style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
         }

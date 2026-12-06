@@ -1,11 +1,14 @@
 //! Command-line entrypoint for `zdeck`.
 
 mod config;
+mod config_write;
 // `doctor::run_doctor` scans `std::env::args` itself; the CLI parses arguments up front
 // and calls `run_doctor_with_args`, leaving that wrapper unused in this binary.
 #[allow(dead_code)]
 mod doctor;
 mod reactor;
+mod settings;
+mod theme_watch;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

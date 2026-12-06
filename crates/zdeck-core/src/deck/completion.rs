@@ -112,6 +112,7 @@ impl Deck {
                 kind: QueryKind::Complete {
                     context: ctx.clone(),
                     cwd: cwd.clone(),
+                    explicit,
                 },
             }));
         }

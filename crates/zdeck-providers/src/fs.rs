@@ -97,7 +97,7 @@ impl Provider for FilesystemProvider {
 
     fn run(&self, request: &QueryRequest, cancel: &CancelToken) -> QueryReply {
         let outcome = match &request.kind {
-            QueryKind::Complete { context, cwd } => self.complete(context, cwd, cancel),
+            QueryKind::Complete { context, cwd, .. } => self.complete(context, cwd, cancel),
             _ => Err(QueryError::Unavailable),
         };
         QueryReply {
