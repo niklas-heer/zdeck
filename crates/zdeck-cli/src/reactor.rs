@@ -1,10 +1,15 @@
 //! Synchronous multi-threaded runtime reactor bridging OS I/O and [`zdeck_core::Deck`].
 //!
 //! There is no async runtime. Dedicated OS threads read stdin, the PTY master, the
-//! response FIFO, OS signals, and provider replies, and feed one
-//! [`std::sync::mpsc`] channel of [`ReactorMsg`]. The main thread owns every writer
-//! (terminal, PTY, request FIFO), drives [`Deck::handle`], executes the resulting
-//! [`Effect`]s in order, and runs logical timers through `recv_timeout`.
+//! response FIFO, OS signals, and provider replies, and feed one bounded
+//! [`std::sync::mpsc::sync_channel`] of [`ReactorMsg`]. A flood of PTY output therefore
+//! blocks the PTY reader (and, through the kernel, the child) instead of growing memory.
+//!
+//! Two writer threads own the PTY master and the request FIFO, so the main thread never
+//! blocks on a peer that is itself waiting for the main thread to drain the queue. The
+//! main thread writes the outer terminal, drives [`Deck::handle`], executes the
+//! resulting [`Effect`]s in order, and checks logical timers and child exit after every
+//! message, so a continuous stream of input never starves a timer.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -13,12 +18,13 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use zdeck_core::term::PtyScanner;
 use zdeck_core::{
-    CursorPos, Deck, DeckConfig, Effect, Event, PresentOp, QueryReply, SignalKind, Size, TimerId,
+    Deck, DeckConfig, Effect, Event, PresentOp, QueryReply, ShellRequest, SignalKind, Size, TimerId,
 };
 use zdeck_providers::atuin::AtuinProvider;
 use zdeck_providers::carapace::CarapaceProvider;
@@ -48,11 +54,24 @@ const MAX_FIFO_BUFFER: usize = 8 * 1024 * 1024;
 /// Number of random bytes in a session nonce (128 bits).
 const NONCE_BYTES: usize = 16;
 
-/// `CSI 6n` cursor position query emitted by the deck.
-const CPR_QUERY: &[u8] = b"\x1b[6n";
+/// Capacity of the reactor channel, in messages (at most `READ_CHUNK` bytes each for PTY
+/// output, so about 2 MiB of buffered output).
+const REACTOR_QUEUE: usize = 256;
 
-/// Longest cursor position report we will buffer across reads (`ESC [ 65535 ; 65535 R`).
-const MAX_CPR_LEN: usize = 16;
+/// Capacity of the request FIFO writer queue, in encoded frames.
+const REQUEST_QUEUE: usize = 64;
+
+/// How often the reactor checks whether the shell exited without closing the PTY.
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// After the shell exits, keep draining PTY output until it has been quiet this long.
+const EXIT_QUIET: Duration = Duration::from_millis(80);
+
+/// Upper bound on the drain after the shell exits, even if a disowned job keeps writing.
+const EXIT_DRAIN_MAX: Duration = Duration::from_millis(500);
+
+/// Written on every exit path: bracketed paste off, cursor visible, default SGR.
+const RESTORE_FALLBACK: &[u8] = b"\x1b[?2004l\x1b[?25h\x1b[0m";
 
 /// Options for an interactive session, parsed from the command line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -113,6 +132,11 @@ fn exit_code_from(code: i32) -> ExitCode {
     ExitCode::from(u8::try_from(code.rem_euclid(256)).unwrap_or(1))
 }
 
+/// Returns `now + after`, saturating at `now` if the clock cannot represent the sum.
+fn later(now: Instant, after: Duration) -> Instant {
+    now.checked_add(after).unwrap_or(now)
+}
+
 /// Runs an interactive `zdeck` session, or a native passthrough with `options.native`.
 pub fn run_interactive(options: &Options) -> ExitCode {
     match run(options) {
@@ -146,6 +170,7 @@ fn run(options: &Options) -> io::Result<i32> {
     file_cfg.apply_to(&mut deck_config);
     deck_config.session_nonce.clone_from(&nonce);
     deck_config.is_ssh = is_ssh_session();
+    deck_config.home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
     let theme = file_cfg.resolve_theme();
 
     // Create both FIFOs and open our ends read-write before Zsh starts, so neither side
@@ -154,9 +179,11 @@ fn run(options: &Options) -> io::Result<i32> {
     let req_fifo = open_fifo_rdwr(runtime.req_fifo())?;
     let rsp_fifo = open_fifo_rdwr(runtime.rsp_fifo())?;
 
-    let (tx, rx) = mpsc::channel::<ReactorMsg>();
+    let (tx, rx) = mpsc::sync_channel::<ReactorMsg>(REACTOR_QUEUE);
     let session = Session::start(options, Some(&runtime), &tx)?;
     spawn_fifo_reader(rsp_fifo, tx.clone())?;
+    let (req_tx, req_rx) = mpsc::sync_channel::<Vec<u8>>(REQUEST_QUEUE);
+    spawn_writer("zdeck-req-fifo", req_fifo, req_rx)?;
 
     let (provider_tx, provider_rx) = mpsc::channel::<QueryReply>();
     let mut pool = ProviderPool::new(PROVIDER_WORKERS, provider_tx);
@@ -176,12 +203,18 @@ fn run(options: &Options) -> io::Result<i32> {
         deck: Deck::new(deck_config, size),
         presenter: Presenter::new(theme, size),
         session,
-        req_fifo,
+        req_tx,
         pool,
-        timers: BTreeMap::new(),
-        cpr: CprSniffer::default(),
+        timers: Timers::default(),
+        exit: ExitWatch::new(Instant::now()),
     };
-    let result = reactor.run(&rx);
+    // Arm `BOOT_TIMEOUT` at launch rather than on the first event.
+    let result = match reactor.start() {
+        Ok(Some(code)) => Ok(code),
+        Ok(None) => pump(&rx, &mut reactor),
+        Err(error) => Err(error),
+    };
+    reactor.restore_terminal();
     reactor.shutdown();
     drop(reactor);
     // Report cleanup failures only when the session itself succeeded.
@@ -194,7 +227,7 @@ fn run(options: &Options) -> io::Result<i32> {
 /// OS-level session resources shared by deck and native mode.
 struct Session {
     pty: PtyHost,
-    pty_writer: Box<dyn Write + Send>,
+    pty_tx: Sender<Vec<u8>>,
     size: Size,
     // Field order matters: the signal bridge stops before the terminal is restored.
     _signals: SignalBridge,
@@ -203,11 +236,11 @@ struct Session {
 
 impl Session {
     /// Enters raw mode, installs signal forwarding, spawns Zsh, and starts the stdin and
-    /// PTY reader threads.
+    /// PTY reader threads and the PTY writer thread.
     fn start(
         options: &Options,
         runtime: Option<&RuntimeDir>,
-        tx: &Sender<ReactorMsg>,
+        tx: &SyncSender<ReactorMsg>,
     ) -> io::Result<Self> {
         let guard = TerminalGuard::enter_raw_mode()?;
         ignore_sigtstp()?;
@@ -230,22 +263,26 @@ impl Session {
             cwd: None,
         };
         let pty = PtyHost::spawn(&spawn)?;
-        let pty_writer = pty.take_writer()?;
+        let (pty_tx, pty_rx) = mpsc::channel::<Vec<u8>>();
+        spawn_writer("zdeck-pty-writer", pty.take_writer()?, pty_rx)?;
         spawn_stdin_reader(tx.clone())?;
         spawn_pty_reader(pty.take_reader()?, tx.clone())?;
         Ok(Self {
             pty,
-            pty_writer,
+            pty_tx,
             size,
             _signals: signals,
             guard,
         })
     }
 
-    /// Writes `bytes` to the PTY master and flushes.
-    fn write_pty(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.pty_writer.write_all(bytes)?;
-        self.pty_writer.flush()
+    /// Queues `bytes` for the PTY master.
+    ///
+    /// The PTY writer thread does the blocking write, so the main thread keeps draining
+    /// output even when the child stops reading input. A send only fails once the writer
+    /// stopped because the shell is gone, and the PTY reader then reports EOF.
+    fn write_pty(&self, bytes: Vec<u8>) {
+        let _ = self.pty_tx.send(bytes);
     }
 
     /// Reaps the child after PTY EOF.
@@ -269,15 +306,207 @@ fn write_terminal(bytes: &[u8]) -> io::Result<()> {
     out.flush()
 }
 
-/// Waits for the next message, or the next timer deadline.
-fn next_msg(
-    rx: &Receiver<ReactorMsg>,
-    deadline: Option<Instant>,
-) -> Result<ReactorMsg, RecvTimeoutError> {
-    deadline.map_or_else(
-        || rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-        |at| rx.recv_timeout(at.saturating_duration_since(Instant::now())),
-    )
+/// Queues `request` for the request FIFO writer thread, then wakes Zsh's RPC widget.
+///
+/// The frame is never written on the calling thread. A frame larger than the pipe buffer
+/// (64 KiB on Linux) only drains once Zsh reacts to the trigger, so writing it before
+/// sending the trigger would block the reactor forever. Instead the writer thread
+/// writes the frame while Zsh, woken by the trigger, reads it concurrently.
+///
+/// # Errors
+/// Returns an error when the request FIFO writer thread has stopped.
+fn send_shell(
+    request: &ShellRequest,
+    req_tx: &SyncSender<Vec<u8>>,
+    pty_tx: &Sender<Vec<u8>>,
+) -> io::Result<()> {
+    req_tx
+        .send(encode_request(request))
+        .map_err(|_| io::Error::other("request FIFO writer stopped"))?;
+    // A failed send means the shell is gone; the PTY reader then reports EOF.
+    let _ = pty_tx.send(zdeck_shell::RPC_TRIGGER.to_vec());
+    Ok(())
+}
+
+/// Main-thread side of the reactor loop driven by [`pump`].
+trait LoopHandler {
+    /// Earliest instant at which [`LoopHandler::on_tick`] has work to do, if any.
+    fn deadline(&self) -> Option<Instant>;
+
+    /// Handles one message from the reactor channel. `Some(code)` ends the loop.
+    fn on_msg(&mut self, msg: ReactorMsg) -> io::Result<Option<i32>>;
+
+    /// Runs all time-driven work due at `now`. `Some(code)` ends the loop.
+    fn on_tick(&mut self, now: Instant) -> io::Result<Option<i32>>;
+}
+
+/// Runs `handler` until it returns an exit code.
+///
+/// Each iteration waits for at most one message (or the next deadline), handles it, and
+/// then always runs [`LoopHandler::on_tick`]. Timers are therefore checked even when the
+/// channel never runs dry, so a PTY output flood cannot starve them.
+fn pump(rx: &Receiver<ReactorMsg>, handler: &mut impl LoopHandler) -> io::Result<i32> {
+    let closed = || io::Error::other("all reactor inputs closed unexpectedly");
+    loop {
+        let msg = match handler.deadline() {
+            Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(msg) => Some(msg),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return Err(closed()),
+            },
+            None => Some(rx.recv().map_err(|_| closed())?),
+        };
+        if let Some(msg) = msg
+            && let Some(code) = handler.on_msg(msg)?
+        {
+            return Ok(code);
+        }
+        if let Some(code) = handler.on_tick(Instant::now())? {
+            return Ok(code);
+        }
+    }
+}
+
+/// Logical timer deadlines requested by the deck.
+#[derive(Debug, Default)]
+struct Timers {
+    at: BTreeMap<TimerId, Instant>,
+}
+
+impl Timers {
+    /// Arms (or re-arms) `id` to fire `after` from `now`. A deadline the clock cannot
+    /// represent never fires.
+    fn set(&mut self, id: TimerId, now: Instant, after: Duration) {
+        match now.checked_add(after) {
+            Some(at) => {
+                self.at.insert(id, at);
+            }
+            None => {
+                self.at.remove(&id);
+            }
+        }
+    }
+
+    fn cancel(&mut self, id: TimerId) {
+        self.at.remove(&id);
+    }
+
+    /// Returns the earliest armed deadline.
+    fn next_deadline(&self) -> Option<Instant> {
+        self.at.values().min().copied()
+    }
+
+    /// Removes and returns the earliest timer due at `now`.
+    ///
+    /// Popping one at a time means a timer cancelled while an earlier one fires is
+    /// never delivered.
+    fn pop_due(&mut self, now: Instant) -> Option<TimerId> {
+        let (id, _) = self
+            .at
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .min_by_key(|(_, at)| **at)?;
+        let id = *id;
+        self.at.remove(&id);
+        Some(id)
+    }
+}
+
+/// Detects shell exit independently of PTY EOF.
+///
+/// A disowned background job (`sleep 2 &!`) keeps the PTY slave open after Zsh exits,
+/// so EOF may never arrive. The reactor polls the child; once it has exited, remaining
+/// PTY output drains until it has been quiet for [`EXIT_QUIET`] (at most
+/// [`EXIT_DRAIN_MAX`]), and then the session ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitWatch {
+    /// The child was running at the last poll.
+    Running {
+        /// When to poll the child next.
+        next_poll: Instant,
+    },
+    /// The child exited; draining trailing PTY output.
+    Draining {
+        /// Child exit code.
+        code: i32,
+        /// Report once output has been quiet until here.
+        quiet_until: Instant,
+        /// Report at the latest here.
+        hard_until: Instant,
+    },
+    /// Exit was reported; nothing more to do.
+    Reported,
+}
+
+impl ExitWatch {
+    fn new(now: Instant) -> Self {
+        Self::Running {
+            next_poll: later(now, CHILD_POLL_INTERVAL),
+        }
+    }
+
+    /// Returns when [`ExitWatch::on_tick`] next has work to do.
+    fn deadline(&self) -> Option<Instant> {
+        match *self {
+            Self::Running { next_poll } => Some(next_poll),
+            Self::Draining {
+                quiet_until,
+                hard_until,
+                ..
+            } => Some(quiet_until.min(hard_until)),
+            Self::Reported => None,
+        }
+    }
+
+    /// Records PTY output at `now`, extending the drain window after exit.
+    fn on_output(&mut self, now: Instant) {
+        if let Self::Draining { quiet_until, .. } = self {
+            *quiet_until = later(now, EXIT_QUIET);
+        }
+    }
+
+    /// Polls the child with `try_wait` when due. Returns the exit code exactly once,
+    /// when the drain window after exit has elapsed.
+    fn on_tick(
+        &mut self,
+        now: Instant,
+        try_wait: impl FnOnce() -> io::Result<Option<i32>>,
+    ) -> Option<i32> {
+        match *self {
+            Self::Running { next_poll } if now >= next_poll => {
+                *self = match try_wait() {
+                    Ok(Some(code)) => Self::Draining {
+                        code,
+                        quiet_until: later(now, EXIT_QUIET),
+                        hard_until: later(now, EXIT_DRAIN_MAX),
+                    },
+                    // Still running, or a transient polling error: try again later.
+                    Ok(None) | Err(_) => Self::new(now),
+                };
+                None
+            }
+            Self::Draining {
+                code,
+                quiet_until,
+                hard_until,
+            } if now >= quiet_until.min(hard_until) => {
+                *self = Self::Reported;
+                Some(code)
+            }
+            _ => None,
+        }
+    }
+
+    /// Marks the exit as reported (PTY EOF arrived) and returns the code if the child
+    /// was already seen exiting.
+    const fn take_code(&mut self) -> Option<i32> {
+        let code = match *self {
+            Self::Draining { code, .. } => Some(code),
+            Self::Running { .. } | Self::Reported => None,
+        };
+        *self = Self::Reported;
+        code
+    }
 }
 
 /// Deck-mode reactor state owned by the main thread.
@@ -285,80 +514,32 @@ struct Reactor {
     deck: Deck,
     presenter: Presenter,
     session: Session,
-    req_fifo: File,
+    req_tx: SyncSender<Vec<u8>>,
     pool: ProviderPool,
-    timers: BTreeMap<TimerId, Instant>,
-    cpr: CprSniffer,
+    timers: Timers,
+    exit: ExitWatch,
 }
 
 impl Reactor {
-    /// Runs the event loop until the deck requests exit.
-    fn run(&mut self, rx: &Receiver<ReactorMsg>) -> io::Result<i32> {
-        loop {
-            let deadline = self.timers.values().min().copied();
-            let exit = match next_msg(rx, deadline) {
-                Ok(msg) => self.on_msg(msg)?,
-                Err(RecvTimeoutError::Timeout) => self.fire_timers()?,
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(io::Error::other("all reactor inputs closed unexpectedly"));
-                }
-            };
-            if let Some(code) = exit {
-                return Ok(code);
-            }
-        }
-    }
-
-    fn on_msg(&mut self, msg: ReactorMsg) -> io::Result<Option<i32>> {
-        match msg {
-            ReactorMsg::PtyEof => {
-                let exit_code = self.session.reap();
-                self.dispatch(Event::PtyClosed { exit_code })
-            }
-            ReactorMsg::Event(Event::Signal(SignalKind::SigWinch)) => {
-                let size = TerminalGuard::query_size()?;
-                self.presenter.set_size(size);
-                self.dispatch(Event::Resize(size))
-            }
-            ReactorMsg::Event(Event::Signal(SignalKind::SigCont)) => {
-                self.session.guard.reenter_raw_mode()?;
-                self.dispatch(Event::Signal(SignalKind::SigCont))
-            }
-            ReactorMsg::Event(Event::Stdin(bytes)) => {
-                if let Some(pos) = self.cpr.feed_stdin(&bytes) {
-                    self.presenter.set_cursor_anchor(pos);
-                }
-                self.dispatch(Event::Stdin(bytes))
-            }
-            ReactorMsg::Event(event) => self.dispatch(event),
-        }
-    }
-
-    /// Fires every timer whose deadline has passed.
-    fn fire_timers(&mut self) -> io::Result<Option<i32>> {
-        let now = Instant::now();
-        let due: Vec<TimerId> = self
-            .timers
-            .iter()
-            .filter(|(_, at)| **at <= now)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in due {
-            self.timers.remove(&id);
-            if let Some(code) = self.dispatch(Event::Timer(id))? {
-                return Ok(Some(code));
-            }
-        }
-        Ok(None)
+    /// Starts the deck (arming its boot timer) and executes the initial effects.
+    fn start(&mut self) -> io::Result<Option<i32>> {
+        let mut effects = Vec::new();
+        self.deck.start(&mut effects);
+        self.execute_all(effects)
     }
 
     /// Feeds `event` into the deck and executes every resulting effect in order.
-    ///
-    /// Returns the first requested exit code. Effects after an `Exit` still run so the
-    /// deck can emit trailing terminal restore bytes.
     fn dispatch(&mut self, event: Event) -> io::Result<Option<i32>> {
         let mut effects = Vec::new();
         self.deck.handle(event, &mut effects);
+        self.execute_all(effects)
+    }
+
+    /// Executes `effects` in order and returns the first requested exit code.
+    ///
+    /// Effects after an `Exit` still run so the deck can emit trailing terminal restore
+    /// bytes.
+    fn execute_all(&mut self, effects: Vec<Effect>) -> io::Result<Option<i32>> {
         let mut exit = None;
         for effect in effects {
             if let Some(code) = self.execute(effect)? {
@@ -370,15 +551,10 @@ impl Reactor {
 
     fn execute(&mut self, effect: Effect) -> io::Result<Option<i32>> {
         match effect {
-            Effect::WriteTerminal(bytes) => {
-                self.cpr.feed_terminal(&bytes);
-                write_terminal(&bytes)?;
-            }
-            Effect::WritePty(bytes) => self.write_pty(&bytes),
+            Effect::WriteTerminal(bytes) => write_terminal(&bytes)?,
+            Effect::WritePty(bytes) => self.session.write_pty(bytes),
             Effect::SendShell(request) => {
-                self.req_fifo.write_all(&encode_request(&request))?;
-                self.req_fifo.flush()?;
-                self.write_pty(zdeck_shell::RPC_TRIGGER);
+                send_shell(&request, &self.req_tx, &self.session.pty_tx)?;
             }
             Effect::ResizePty(size) => {
                 self.presenter.set_size(size);
@@ -388,24 +564,13 @@ impl Reactor {
             Effect::StartQuery(request) => self.pool.submit(request),
             Effect::CancelQueries { before } => self.pool.cancel_before(before),
             Effect::SetTimer { id, after } => {
-                let now = Instant::now();
-                let at = now
-                    .checked_add(Duration::from_micros(after.0))
-                    .unwrap_or(now);
-                self.timers.insert(id, at);
+                self.timers
+                    .set(id, Instant::now(), Duration::from_micros(after.0));
             }
-            Effect::CancelTimer(id) => {
-                self.timers.remove(&id);
-            }
+            Effect::CancelTimer(id) => self.timers.cancel(id),
             Effect::Exit { code } => return Ok(Some(code)),
         }
         Ok(None)
-    }
-
-    /// Writes to the PTY, ignoring failures: they only happen once the shell is gone, and
-    /// the PTY reader then reports EOF.
-    fn write_pty(&mut self, bytes: &[u8]) {
-        let _ = self.session.write_pty(bytes);
     }
 
     fn present(&mut self, op: &PresentOp) -> io::Result<()> {
@@ -415,8 +580,19 @@ impl Reactor {
         if buf.is_empty() {
             return Ok(());
         }
-        self.cpr.feed_terminal(&buf);
         write_terminal(&buf)
+    }
+
+    /// Resets any terminal mode a foreground program left active (for example the
+    /// alternate screen after `SIGTERM` during `vim`), shows the cursor, and resets
+    /// SGR. Runs on every exit path, including errors, before the guard restores the
+    /// saved termios.
+    fn restore_terminal(&self) {
+        let mut modes = self.deck.terminal_modes();
+        let mut bytes = modes.reset_leaked_modes();
+        bytes.extend_from_slice(RESTORE_FALLBACK);
+        // Best effort: the terminal itself may be the thing that failed.
+        let _ = write_terminal(&bytes);
     }
 
     /// Cancels in-flight queries and hangs up a still-running shell.
@@ -426,36 +602,124 @@ impl Reactor {
     }
 }
 
-/// Runs a transparent raw passthrough to plain Zsh: no shim, no hooks, no deck.
-fn run_native(options: &Options) -> io::Result<i32> {
-    let (tx, rx) = mpsc::channel::<ReactorMsg>();
-    let mut session = Session::start(options, None, &tx)?;
-    drop(tx);
-    let code = loop {
-        let Ok(msg) = rx.recv() else {
-            break 1;
-        };
+impl LoopHandler for Reactor {
+    fn deadline(&self) -> Option<Instant> {
+        match (self.timers.next_deadline(), self.exit.deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn on_msg(&mut self, msg: ReactorMsg) -> io::Result<Option<i32>> {
         match msg {
-            ReactorMsg::Event(Event::Stdin(bytes)) => {
-                // A failed write means the shell is gone; EOF follows.
-                let _ = session.write_pty(&bytes);
+            ReactorMsg::PtyEof => {
+                let exit_code = self.exit.take_code().or_else(|| self.session.reap());
+                self.dispatch(Event::PtyClosed { exit_code })
             }
-            ReactorMsg::Event(Event::Pty(bytes)) => write_terminal(&bytes)?,
             ReactorMsg::Event(Event::Signal(SignalKind::SigWinch)) => {
                 let size = TerminalGuard::query_size()?;
-                session.pty.resize(size)?;
+                self.presenter.set_size(size);
+                self.dispatch(Event::Resize(size))
             }
             ReactorMsg::Event(Event::Signal(SignalKind::SigCont)) => {
-                session.guard.reenter_raw_mode()?;
+                self.session.guard.reenter_raw_mode()?;
+                self.dispatch(Event::Signal(SignalKind::SigCont))
+            }
+            ReactorMsg::Event(Event::Pty(bytes)) => {
+                self.exit.on_output(Instant::now());
+                self.dispatch(Event::Pty(bytes))
+            }
+            ReactorMsg::Event(event) => self.dispatch(event),
+        }
+    }
+
+    fn on_tick(&mut self, now: Instant) -> io::Result<Option<i32>> {
+        while let Some(id) = self.timers.pop_due(now) {
+            if let Some(code) = self.dispatch(Event::Timer(id))? {
+                return Ok(Some(code));
+            }
+        }
+        let pty = &mut self.session.pty;
+        if let Some(code) = self.exit.on_tick(now, || pty.try_wait()) {
+            return self.dispatch(Event::PtyClosed {
+                exit_code: Some(code),
+            });
+        }
+        Ok(None)
+    }
+}
+
+/// Native passthrough state: no shim, no hooks, no deck.
+struct Native {
+    session: Session,
+    /// Tracks modes the child sets on the outer terminal. The empty nonce never
+    /// authenticates a marker, so every byte is plain output.
+    scanner: PtyScanner,
+    exit: ExitWatch,
+}
+
+impl Native {
+    /// Resets modes the child left active, shows the cursor, and resets SGR.
+    fn restore_terminal(&mut self) {
+        let mut bytes = self.scanner.reset_leaked_modes();
+        bytes.extend_from_slice(RESTORE_FALLBACK);
+        // Best effort: the terminal itself may be the thing that failed.
+        let _ = write_terminal(&bytes);
+    }
+}
+
+impl LoopHandler for Native {
+    fn deadline(&self) -> Option<Instant> {
+        self.exit.deadline()
+    }
+
+    fn on_msg(&mut self, msg: ReactorMsg) -> io::Result<Option<i32>> {
+        match msg {
+            ReactorMsg::Event(Event::Stdin(bytes)) => self.session.write_pty(bytes),
+            ReactorMsg::Event(Event::Pty(bytes)) => {
+                self.exit.on_output(Instant::now());
+                // Only the mode tracking matters; the raw bytes pass through unchanged.
+                let _ = self.scanner.feed(&bytes);
+                write_terminal(&bytes)?;
+            }
+            ReactorMsg::Event(Event::Signal(SignalKind::SigWinch)) => {
+                let size = TerminalGuard::query_size()?;
+                self.session.pty.resize(size)?;
+            }
+            ReactorMsg::Event(Event::Signal(SignalKind::SigCont)) => {
+                self.session.guard.reenter_raw_mode()?;
             }
             ReactorMsg::Event(Event::Signal(SignalKind::SigTerm | SignalKind::SigHup)) => {
-                session.hang_up();
+                self.session.hang_up();
             }
-            ReactorMsg::PtyEof => break session.reap().unwrap_or(1),
+            ReactorMsg::PtyEof => {
+                let code = self.exit.take_code().or_else(|| self.session.reap());
+                return Ok(Some(code.unwrap_or(1)));
+            }
             ReactorMsg::Event(_) => {}
         }
+        Ok(None)
+    }
+
+    fn on_tick(&mut self, now: Instant) -> io::Result<Option<i32>> {
+        let pty = &mut self.session.pty;
+        Ok(self.exit.on_tick(now, || pty.try_wait()))
+    }
+}
+
+/// Runs a transparent raw passthrough to plain Zsh: no shim, no hooks, no deck.
+fn run_native(options: &Options) -> io::Result<i32> {
+    let (tx, rx) = mpsc::sync_channel::<ReactorMsg>(REACTOR_QUEUE);
+    let session = Session::start(options, None, &tx)?;
+    drop(tx);
+    let mut native = Native {
+        session,
+        scanner: PtyScanner::new(String::new()),
+        exit: ExitWatch::new(Instant::now()),
     };
-    Ok(code)
+    let result = pump(&rx, &mut native);
+    native.restore_terminal();
+    result
 }
 
 /// Spawns a named thread.
@@ -473,7 +737,7 @@ where
 fn spawn_forwarder<T: Send + 'static>(
     name: &str,
     rx: Receiver<T>,
-    tx: Sender<ReactorMsg>,
+    tx: SyncSender<ReactorMsg>,
     wrap: fn(T) -> ReactorMsg,
 ) -> io::Result<()> {
     spawn_named(name, move || {
@@ -485,8 +749,28 @@ fn spawn_forwarder<T: Send + 'static>(
     })
 }
 
+/// Writes every chunk from `rx` to `writer` and flushes, until the channel closes or a
+/// write fails.
+fn spawn_writer<W: Write + Send + 'static>(
+    name: &str,
+    mut writer: W,
+    rx: Receiver<Vec<u8>>,
+) -> io::Result<()> {
+    spawn_named(name, move || {
+        for chunk in rx {
+            if writer
+                .write_all(&chunk)
+                .and_then(|()| writer.flush())
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+}
+
 /// Reads raw stdin chunks into [`Event::Stdin`].
-fn spawn_stdin_reader(tx: Sender<ReactorMsg>) -> io::Result<()> {
+fn spawn_stdin_reader(tx: SyncSender<ReactorMsg>) -> io::Result<()> {
     spawn_named("zdeck-stdin", move || {
         let mut stdin = io::stdin();
         read_chunks(&mut stdin, |chunk| {
@@ -496,7 +780,13 @@ fn spawn_stdin_reader(tx: Sender<ReactorMsg>) -> io::Result<()> {
 }
 
 /// Reads raw PTY master chunks into [`Event::Pty`], then reports EOF.
-fn spawn_pty_reader(mut reader: Box<dyn Read + Send>, tx: Sender<ReactorMsg>) -> io::Result<()> {
+///
+/// The bounded reactor channel blocks this thread when the main thread falls behind,
+/// which in turn stops reading the PTY and lets the kernel throttle the child.
+fn spawn_pty_reader(
+    mut reader: Box<dyn Read + Send>,
+    tx: SyncSender<ReactorMsg>,
+) -> io::Result<()> {
     spawn_named("zdeck-pty", move || {
         let open = read_chunks(&mut reader, |chunk| {
             tx.send(ReactorMsg::Event(Event::Pty(chunk))).is_ok()
@@ -508,7 +798,7 @@ fn spawn_pty_reader(mut reader: Box<dyn Read + Send>, tx: Sender<ReactorMsg>) ->
 }
 
 /// Reads the response FIFO, decodes control frames, and forwards [`Event::Shell`].
-fn spawn_fifo_reader(mut fifo: File, tx: Sender<ReactorMsg>) -> io::Result<()> {
+fn spawn_fifo_reader(mut fifo: File, tx: SyncSender<ReactorMsg>) -> io::Result<()> {
     spawn_named("zdeck-rsp-fifo", move || {
         let mut decoder = FrameStream::default();
         read_chunks(&mut fifo, |chunk| {
@@ -579,122 +869,14 @@ impl FrameStream {
     }
 }
 
-/// Watches terminal output for `CSI 6n` queries and stdin for the matching
-/// `CSI row ; col R` reply, so the presenter's cursor anchor tracks the real cursor.
-///
-/// Replies are only recognized while a query is outstanding, because the same shape
-/// also encodes modified `F3` key presses.
-#[derive(Debug, Default)]
-struct CprSniffer {
-    pending: usize,
-    partial: Vec<u8>,
-}
-
-impl CprSniffer {
-    /// Records every `CSI 6n` query in `bytes` written to the terminal.
-    fn feed_terminal(&mut self, bytes: &[u8]) {
-        let queries = bytes
-            .windows(CPR_QUERY.len())
-            .filter(|window| *window == CPR_QUERY)
-            .count();
-        self.pending = self.pending.saturating_add(queries);
-    }
-
-    /// Scans `bytes` read from stdin and returns the last complete cursor position report
-    /// as zero-based coordinates.
-    fn feed_stdin(&mut self, bytes: &[u8]) -> Option<CursorPos> {
-        if self.pending == 0 {
-            self.partial.clear();
-            return None;
-        }
-        let mut data = std::mem::take(&mut self.partial);
-        data.extend_from_slice(bytes);
-        let mut found = None;
-        let mut start = 0_usize;
-        while let Some(offset) = data
-            .get(start..)
-            .and_then(|rest| rest.iter().position(|b| *b == 0x1b))
-        {
-            let at = start.saturating_add(offset);
-            let tail = data.get(at..).unwrap_or_default();
-            match parse_cpr(tail) {
-                Cpr::Complete(pos, len) => {
-                    found = Some(pos);
-                    self.pending = self.pending.saturating_sub(1);
-                    start = at.saturating_add(len);
-                }
-                Cpr::Partial => {
-                    if tail.len() <= MAX_CPR_LEN {
-                        self.partial = tail.to_vec();
-                    }
-                    break;
-                }
-                Cpr::Mismatch => start = at.saturating_add(1),
-            }
-            if self.pending == 0 {
-                break;
-            }
-        }
-        found
-    }
-}
-
-/// Result of matching a cursor position report at the front of a byte slice.
-#[derive(Debug, PartialEq, Eq)]
-enum Cpr {
-    /// Full report and its encoded length.
-    Complete(CursorPos, usize),
-    /// A valid prefix that needs more bytes.
-    Partial,
-    /// Not a cursor position report.
-    Mismatch,
-}
-
-/// Matches `ESC [ row ; col R` (one-based) at the front of `bytes`.
-fn parse_cpr(bytes: &[u8]) -> Cpr {
-    let mut iter = bytes.iter().copied().enumerate();
-    match (iter.next(), iter.next()) {
-        (Some((_, 0x1b)), None) => return Cpr::Partial,
-        (Some((_, 0x1b)), Some((_, b'['))) => {}
-        _ => return Cpr::Mismatch,
-    }
-    let mut row: u32 = 0;
-    let mut col: u32 = 0;
-    let mut in_col = false;
-    let mut digits = 0_u8;
-    for (index, byte) in iter {
-        match byte {
-            b'0'..=b'9' => {
-                let target = if in_col { &mut col } else { &mut row };
-                *target = target
-                    .saturating_mul(10)
-                    .saturating_add(u32::from(byte.saturating_sub(b'0')));
-                digits = digits.saturating_add(1);
-            }
-            b';' if !in_col && digits > 0 => {
-                in_col = true;
-                digits = 0;
-            }
-            b'R' if in_col && digits > 0 => {
-                let to_zero_based =
-                    |value: u32| u16::try_from(value.saturating_sub(1)).unwrap_or(u16::MAX);
-                let pos = CursorPos {
-                    row: to_zero_based(row),
-                    col: to_zero_based(col),
-                };
-                return Cpr::Complete(pos, index.saturating_add(1));
-            }
-            _ => return Cpr::Mismatch,
-        }
-    }
-    Cpr::Partial
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use zdeck_core::{Seq, ShellFrame, ShellMeta};
-    use zdeck_shell::codec::encode_frame;
+    use zdeck_shell::codec::{decode_request, encode_frame};
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
     #[test]
     fn hex_encode_is_lowercase_and_padded() {
@@ -707,38 +889,6 @@ mod tests {
         assert_eq!(exit_code_from(3), ExitCode::from(3));
         assert_eq!(exit_code_from(256), ExitCode::from(0));
         assert_eq!(exit_code_from(-1), ExitCode::from(255));
-    }
-
-    #[test]
-    fn parses_cursor_position_reports() {
-        assert_eq!(
-            parse_cpr(b"\x1b[12;40R"),
-            Cpr::Complete(CursorPos { row: 11, col: 39 }, 8)
-        );
-        assert_eq!(parse_cpr(b"\x1b"), Cpr::Partial);
-        assert_eq!(parse_cpr(b"\x1b[12;"), Cpr::Partial);
-        assert_eq!(parse_cpr(b"\x1b[A"), Cpr::Mismatch);
-        assert_eq!(parse_cpr(b"\x1b[;1R"), Cpr::Mismatch);
-        assert_eq!(parse_cpr(b"x"), Cpr::Mismatch);
-    }
-
-    #[test]
-    fn sniffer_ignores_reports_without_a_query() {
-        let mut sniffer = CprSniffer::default();
-        assert_eq!(sniffer.feed_stdin(b"\x1b[1;5R"), None);
-    }
-
-    #[test]
-    fn sniffer_matches_reply_after_query_even_when_split() {
-        let mut sniffer = CprSniffer::default();
-        sniffer.feed_terminal(b"abc\x1b[6n");
-        assert_eq!(sniffer.feed_stdin(b"typed\x1b[5"), None);
-        assert_eq!(
-            sniffer.feed_stdin(b";9Rmore"),
-            Some(CursorPos { row: 4, col: 8 })
-        );
-        // The query is answered; a second report is a key press, not a reply.
-        assert_eq!(sniffer.feed_stdin(b"\x1b[1;5R"), None);
     }
 
     #[test]
@@ -767,5 +917,294 @@ mod tests {
         let mut stream = FrameStream::default();
         assert_eq!(stream.push(b"!!! not a frame\n"), Vec::new());
         assert_eq!(stream.buf, Vec::<u8>::new());
+    }
+
+    /// A >128 KiB request must not block the sender before the trigger goes out, even
+    /// though nobody reads the FIFO yet, and must arrive intact once a reader drains it.
+    #[test]
+    fn large_request_frame_crosses_a_real_fifo_without_deadlock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("req");
+        create_fifo(&path).expect("create fifo");
+        let write_end = open_fifo_rdwr(&path).expect("open write end");
+        let mut read_end = open_fifo_rdwr(&path).expect("open read end");
+
+        let (req_tx, req_rx) = mpsc::sync_channel::<Vec<u8>>(REQUEST_QUEUE);
+        spawn_writer("test-req-fifo", write_end, req_rx).expect("spawn writer");
+        let (pty_tx, pty_rx) = mpsc::channel::<Vec<u8>>();
+
+        let request = ShellRequest::Submit {
+            text: "x".repeat(256 * 1024),
+        };
+        let expected = encode_request(&request);
+        assert!(expected.len() > 128 * 1024);
+
+        // Send from a helper thread so a regression fails the test instead of hanging it.
+        let (done_tx, done_rx) = mpsc::channel();
+        let sent = request.clone();
+        thread::spawn(move || {
+            let result = send_shell(&sent, &req_tx, &pty_tx);
+            let _ = done_tx.send(result.is_ok());
+        });
+        assert_eq!(done_rx.recv_timeout(TEST_TIMEOUT), Ok(true));
+        assert_eq!(
+            pty_rx.recv_timeout(TEST_TIMEOUT),
+            Ok(zdeck_shell::RPC_TRIGGER.to_vec())
+        );
+
+        // Drain like Zsh does after the trigger.
+        let mut received = vec![0_u8; expected.len()];
+        read_end.read_exact(&mut received).expect("read frame");
+        assert_eq!(received, expected);
+        let (decoded, used) = decode_request(&received).expect("decode frame");
+        assert_eq!(decoded, request);
+        assert_eq!(used, expected.len());
+    }
+
+    #[test]
+    fn several_large_frames_queue_in_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("req");
+        create_fifo(&path).expect("create fifo");
+        let write_end = open_fifo_rdwr(&path).expect("open write end");
+        let mut read_end = open_fifo_rdwr(&path).expect("open read end");
+        let (req_tx, req_rx) = mpsc::sync_channel::<Vec<u8>>(REQUEST_QUEUE);
+        spawn_writer("test-req-fifo", write_end, req_rx).expect("spawn writer");
+        let (pty_tx, pty_rx) = mpsc::channel::<Vec<u8>>();
+
+        let requests: Vec<ShellRequest> = (0..4_u8)
+            .map(|n| ShellRequest::Submit {
+                text: char::from(b'a'.saturating_add(n))
+                    .to_string()
+                    .repeat(150 * 1024),
+            })
+            .collect();
+        for request in &requests {
+            send_shell(request, &req_tx, &pty_tx).expect("queue request");
+        }
+        assert_eq!(pty_rx.try_iter().count(), requests.len());
+
+        for request in &requests {
+            let expected = encode_request(request);
+            let mut received = vec![0_u8; expected.len()];
+            read_end.read_exact(&mut received).expect("read frame");
+            assert_eq!(received, expected);
+        }
+    }
+
+    #[test]
+    fn send_shell_reports_a_stopped_writer() {
+        let (req_tx, req_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        drop(req_rx);
+        let (pty_tx, pty_rx) = mpsc::channel::<Vec<u8>>();
+        assert!(send_shell(&ShellRequest::Sync, &req_tx, &pty_tx).is_err());
+        assert!(pty_rx.try_recv().is_err(), "no trigger without a frame");
+    }
+
+    #[test]
+    fn timers_pop_in_deadline_order_and_respect_cancel() {
+        let now = Instant::now();
+        let mut timers = Timers::default();
+        timers.set(TimerId(1), now, Duration::from_millis(30));
+        timers.set(TimerId(2), now, Duration::from_millis(10));
+        timers.set(TimerId(3), now, Duration::from_millis(20));
+        timers.set(TimerId(4), now, Duration::from_secs(60));
+        timers.cancel(TimerId(3));
+        assert_eq!(
+            timers.next_deadline(),
+            Some(later(now, Duration::from_millis(10)))
+        );
+        let at = later(now, Duration::from_millis(30));
+        assert_eq!(timers.pop_due(at), Some(TimerId(2)));
+        assert_eq!(timers.pop_due(at), Some(TimerId(1)));
+        assert_eq!(timers.pop_due(at), None);
+        assert_eq!(
+            timers.next_deadline(),
+            Some(later(now, Duration::from_secs(60)))
+        );
+    }
+
+    #[test]
+    fn rearming_a_timer_replaces_its_deadline() {
+        let now = Instant::now();
+        let mut timers = Timers::default();
+        timers.set(TimerId(1), now, Duration::ZERO);
+        timers.set(TimerId(1), now, Duration::from_secs(5));
+        assert_eq!(timers.pop_due(now), None);
+    }
+
+    /// Handler whose single timer is due shortly after start, fed by an endless flood.
+    struct FloodHandler {
+        due: Instant,
+        messages: usize,
+    }
+
+    impl LoopHandler for FloodHandler {
+        fn deadline(&self) -> Option<Instant> {
+            Some(self.due)
+        }
+
+        fn on_msg(&mut self, _msg: ReactorMsg) -> io::Result<Option<i32>> {
+            self.messages = self.messages.saturating_add(1);
+            // Handle messages slower than the producer floods them, like a reactor
+            // rendering heavy output, so the bounded queue never runs dry.
+            thread::sleep(Duration::from_micros(200));
+            // Fail instead of spinning forever if timers were starved (about 2 s).
+            Ok((self.messages > 10_000).then_some(-1))
+        }
+
+        fn on_tick(&mut self, now: Instant) -> io::Result<Option<i32>> {
+            Ok((now >= self.due).then_some(42))
+        }
+    }
+
+    #[test]
+    fn continuous_pty_flood_never_starves_timers() {
+        let (tx, rx) = mpsc::sync_channel::<ReactorMsg>(REACTOR_QUEUE);
+        let stop = Arc::new(AtomicBool::new(false));
+        let flood_stop = Arc::clone(&stop);
+        let producer = thread::spawn(move || {
+            while !flood_stop.load(Ordering::Relaxed) {
+                let msg = ReactorMsg::Event(Event::Pty(vec![b'y'; 64]));
+                if tx.send(msg).is_err() {
+                    break;
+                }
+            }
+        });
+        // Let the producer fill the bounded queue so a message is always ready.
+        thread::sleep(Duration::from_millis(20));
+        let started = Instant::now();
+        let mut handler = FloodHandler {
+            due: later(started, Duration::from_millis(20)),
+            messages: 0,
+        };
+        let code = pump(&rx, &mut handler).expect("pump");
+        stop.store(true, Ordering::Relaxed);
+        drop(rx);
+        producer.join().expect("producer");
+        assert_eq!(
+            code, 42,
+            "timer starved after {} messages",
+            handler.messages
+        );
+        assert!(handler.messages > 0);
+        assert!(started.elapsed() < TEST_TIMEOUT);
+    }
+
+    #[test]
+    fn pump_reports_closed_inputs() {
+        struct Idle;
+        impl LoopHandler for Idle {
+            fn deadline(&self) -> Option<Instant> {
+                None
+            }
+            fn on_msg(&mut self, _msg: ReactorMsg) -> io::Result<Option<i32>> {
+                Ok(None)
+            }
+            fn on_tick(&mut self, _now: Instant) -> io::Result<Option<i32>> {
+                Ok(None)
+            }
+        }
+        let (tx, rx) = mpsc::sync_channel::<ReactorMsg>(1);
+        tx.send(ReactorMsg::PtyEof).expect("send");
+        drop(tx);
+        assert!(pump(&rx, &mut Idle).is_err());
+    }
+
+    #[test]
+    fn exit_watch_polls_only_when_due() {
+        let start = Instant::now();
+        let mut watch = ExitWatch::new(start);
+        let mut polls = 0;
+        assert_eq!(
+            watch.on_tick(start, || {
+                polls += 1;
+                Ok(Some(0))
+            }),
+            None
+        );
+        assert_eq!(polls, 0, "polled before the interval elapsed");
+        let due = later(start, CHILD_POLL_INTERVAL);
+        assert_eq!(watch.deadline(), Some(due));
+        assert_eq!(watch.on_tick(due, || Ok(None)), None);
+        assert_eq!(watch.deadline(), Some(later(due, CHILD_POLL_INTERVAL)));
+    }
+
+    #[test]
+    fn exit_watch_reports_after_quiet_drain_even_without_eof() {
+        let start = Instant::now();
+        let mut watch = ExitWatch::new(start);
+        let exited = later(start, CHILD_POLL_INTERVAL);
+        assert_eq!(watch.on_tick(exited, || Ok(Some(7))), None);
+        assert_eq!(watch.deadline(), Some(later(exited, EXIT_QUIET)));
+
+        // Trailing output extends the drain window.
+        let output = later(exited, Duration::from_millis(50));
+        watch.on_output(output);
+        assert_eq!(watch.on_tick(later(exited, EXIT_QUIET), || Ok(None)), None);
+        let quiet = later(output, EXIT_QUIET);
+        assert_eq!(watch.on_tick(quiet, || Ok(None)), Some(7));
+        // Reported exactly once.
+        assert_eq!(
+            watch.on_tick(later(quiet, EXIT_DRAIN_MAX), || Ok(None)),
+            None
+        );
+        assert_eq!(watch.deadline(), None);
+    }
+
+    #[test]
+    fn exit_watch_caps_the_drain_when_output_never_stops() {
+        let start = Instant::now();
+        let mut watch = ExitWatch::new(start);
+        let exited = later(start, CHILD_POLL_INTERVAL);
+        assert_eq!(watch.on_tick(exited, || Ok(Some(3))), None);
+        let hard = later(exited, EXIT_DRAIN_MAX);
+        let mut now = exited;
+        while now < hard {
+            watch.on_output(now);
+            assert_eq!(watch.on_tick(now, || Ok(None)), None);
+            now = later(now, Duration::from_millis(10));
+        }
+        watch.on_output(hard);
+        assert_eq!(watch.on_tick(hard, || Ok(None)), Some(3));
+    }
+
+    #[test]
+    fn exit_watch_hands_its_code_to_eof() {
+        let start = Instant::now();
+        let mut watch = ExitWatch::new(start);
+        assert_eq!(watch.take_code(), None);
+        assert_eq!(watch, ExitWatch::Reported);
+
+        let mut watch = ExitWatch::new(start);
+        let exited = later(start, CHILD_POLL_INTERVAL);
+        assert_eq!(watch.on_tick(exited, || Ok(Some(2))), None);
+        assert_eq!(watch.take_code(), Some(2));
+        assert_eq!(
+            watch.on_tick(later(exited, EXIT_DRAIN_MAX), || Ok(None)),
+            None
+        );
+    }
+
+    #[test]
+    fn exit_watch_retries_after_poll_errors() {
+        let start = Instant::now();
+        let mut watch = ExitWatch::new(start);
+        let due = later(start, CHILD_POLL_INTERVAL);
+        assert_eq!(
+            watch.on_tick(due, || Err(io::Error::other("transient"))),
+            None
+        );
+        assert!(matches!(watch, ExitWatch::Running { .. }));
+    }
+
+    #[test]
+    fn native_scanner_tracks_leaked_modes_with_an_empty_nonce() {
+        let mut scanner = PtyScanner::new(String::new());
+        let _ = scanner.feed(b"\x1b[?1049h\x1b[?25l\x1b]7734;;ready;1\x07");
+        let reset = scanner.reset_leaked_modes();
+        let text = String::from_utf8_lossy(&reset);
+        assert!(text.contains("\x1b[?1049l"), "{text:?}");
+        assert!(text.contains("\x1b[?25h"), "{text:?}");
     }
 }

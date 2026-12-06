@@ -28,6 +28,7 @@ max_editor_lines = 6
 duration_threshold_ms = 750
 boot_timeout_ms = 2500
 completion_debounce_ms = 90
+cursor_query_timeout_ms = 1200
 "#;
 
 #[test]
@@ -40,6 +41,7 @@ fn full_config_parses_every_field() {
     assert_eq!(config.duration_threshold_ms, Some(750));
     assert_eq!(config.boot_timeout_ms, Some(2500));
     assert_eq!(config.completion_debounce_ms, Some(90));
+    assert_eq!(config.cursor_query_timeout_ms, Some(1200));
 }
 
 #[test]
@@ -72,6 +74,39 @@ fn numeric_fields_clamp_to_their_bounds() {
 }
 
 #[test]
+fn cursor_query_timeout_clamps_to_its_bounds() {
+    let parse = |ms: u64| {
+        FileConfig::from_toml(&format!("cursor_query_timeout_ms = {ms}"))
+            .expect("valid config")
+            .cursor_query_timeout_ms
+    };
+    assert_eq!(parse(0), Some(100));
+    assert_eq!(parse(99), Some(100));
+    assert_eq!(parse(100), Some(100));
+    assert_eq!(parse(800), Some(800));
+    assert_eq!(parse(5_000), Some(5_000));
+    assert_eq!(parse(60_000), Some(5_000));
+}
+
+#[test]
+fn cursor_query_timeout_rejects_wrong_type() {
+    let err = FileConfig::from_toml("cursor_query_timeout_ms = \"fast\"").expect_err("wrong type");
+    assert!(matches!(err, ConfigError::Syntax { .. }));
+}
+
+#[test]
+fn cursor_query_timeout_left_out_keeps_default() {
+    let mut deck = DeckConfig::default();
+    FileConfig::from_toml("boot_timeout_ms = 1000")
+        .expect("valid config")
+        .apply_to(&mut deck);
+    assert_eq!(
+        deck.cursor_query_timeout,
+        DeckConfig::default().cursor_query_timeout
+    );
+}
+
+#[test]
 fn invalid_toml_returns_syntax_error() {
     let err = FileConfig::from_toml("theme = ").expect_err("unterminated value");
     assert!(matches!(err, ConfigError::Syntax { .. }));
@@ -96,6 +131,7 @@ fn apply_to_overrides_deck_config() {
     assert_eq!(deck.duration_threshold_ms, 750);
     assert_eq!(deck.boot_timeout, Micros::from_millis(2500));
     assert_eq!(deck.completion_debounce, Micros::from_millis(90));
+    assert_eq!(deck.cursor_query_timeout, Micros::from_millis(1200));
 }
 
 #[test]
@@ -112,10 +148,19 @@ fn apply_to_clamps_values_built_in_code() {
         max_editor_lines: Some(99),
         boot_timeout_ms: Some(10),
         completion_debounce_ms: Some(10_000),
+        cursor_query_timeout_ms: Some(1),
         ..FileConfig::default()
     };
     let mut deck = DeckConfig::default();
     config.apply_to(&mut deck);
+    assert_eq!(deck.cursor_query_timeout, Micros::from_millis(100));
+    let mut high = DeckConfig::default();
+    FileConfig {
+        cursor_query_timeout_ms: Some(u64::MAX),
+        ..FileConfig::default()
+    }
+    .apply_to(&mut high);
+    assert_eq!(high.cursor_query_timeout, Micros::from_millis(5_000));
     assert_eq!(deck.max_menu_rows, 1);
     assert_eq!(deck.max_editor_lines, 24);
     assert_eq!(deck.boot_timeout, Micros::from_millis(500));

@@ -23,6 +23,8 @@ const EDITOR_LINES_BOUNDS: (u16, u16) = (1, 24);
 const BOOT_TIMEOUT_BOUNDS: (u64, u64) = (500, 30_000);
 /// Inclusive bounds for `completion_debounce_ms`.
 const COMPLETION_DEBOUNCE_BOUNDS: (u64, u64) = (0, 1_000);
+/// Inclusive bounds for `cursor_query_timeout_ms`.
+const CURSOR_QUERY_TIMEOUT_BOUNDS: (u64, u64) = (100, 5_000);
 
 /// Top-level TOML configuration loaded from `$XDG_CONFIG_HOME/zdeck/config.toml`.
 ///
@@ -45,6 +47,9 @@ pub struct FileConfig {
     pub boot_timeout_ms: Option<u64>,
     /// Completion debounce in milliseconds, clamped to `0..=1_000`.
     pub completion_debounce_ms: Option<u64>,
+    /// Timeout in milliseconds for the terminal's cursor position reply, clamped to
+    /// `100..=5_000`.
+    pub cursor_query_timeout_ms: Option<u64>,
 }
 
 /// Reasons a config file cannot be parsed.
@@ -143,14 +148,17 @@ impl FileConfig {
                 ms.clamp(COMPLETION_DEBOUNCE_BOUNDS.0, COMPLETION_DEBOUNCE_BOUNDS.1),
             );
         }
+        if let Some(ms) = self.cursor_query_timeout_ms {
+            target.cursor_query_timeout = Micros::from_millis(
+                ms.clamp(CURSOR_QUERY_TIMEOUT_BOUNDS.0, CURSOR_QUERY_TIMEOUT_BOUNDS.1),
+            );
+        }
     }
 
     /// Resolves the configured theme, honoring `NO_COLOR` first.
     ///
     /// Falls back to the default theme when the theme setting is invalid. Use
     /// [`FileConfig::try_resolve_theme`] to get the error instead.
-    // The TUI reactor is the intended caller; `zdeck doctor` uses the checked variant.
-    #[allow(dead_code)]
     #[must_use]
     pub fn resolve_theme(&self) -> Theme {
         Theme::resolve(self.theme.as_deref(), no_color_requested())
@@ -180,6 +188,9 @@ impl FileConfig {
         self.completion_debounce_ms = self
             .completion_debounce_ms
             .map(|ms| ms.clamp(COMPLETION_DEBOUNCE_BOUNDS.0, COMPLETION_DEBOUNCE_BOUNDS.1));
+        self.cursor_query_timeout_ms = self
+            .cursor_query_timeout_ms
+            .map(|ms| ms.clamp(CURSOR_QUERY_TIMEOUT_BOUNDS.0, CURSOR_QUERY_TIMEOUT_BOUNDS.1));
         self
     }
 }
