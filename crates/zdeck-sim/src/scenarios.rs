@@ -10,15 +10,18 @@
 //! handed to [`crate::minimize::minimize_steps`] together with
 //! [`run_actions`] to obtain a minimal reproducing trace.
 
+use std::collections::BTreeMap;
+
 use zdeck_core::{
-    Candidate, CandidateKind, Event, Generation, Micros, Mode, QueryData, QueryError, QueryReply,
-    SignalKind, Size, SourceId, Suffix, TimerId,
+    Candidate, CandidateKind, DeckConfig, Event, FileEntry, Generation, HistoryEntry, Micros, Mode,
+    OverlayKind, QueryData, QueryError, QueryKind, QueryReply, SignalKind, Size, SourceId, Suffix,
+    TimerId, UpKeyMode,
 };
 
-use crate::invariants::{Check, InvariantChecker, InvariantViolation, PromptSnapshot};
+use crate::invariants::{Check, InvariantChecker, InvariantViolation, PromptSnapshot, ensure};
 use crate::minimize::minimize_steps;
 use crate::rng::SimRng;
-use crate::world::{SimConfig, SimWorld};
+use crate::world::{SimConfig, SimWorld, seed_nonce};
 
 /// Named keys the workload generator can press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +52,14 @@ pub enum Key {
     CtrlL,
     /// `Alt-Enter` (insert newline).
     AltEnter,
+    /// `Ctrl-T` fuzzy file picker.
+    CtrlT,
+    /// `F2` theme picker (SS3 form).
+    F2,
+    /// `Alt-.` insert last argument.
+    AltDot,
+    /// Space (expands abbreviations).
+    Space,
 }
 
 impl Key {
@@ -69,6 +80,10 @@ impl Key {
             Self::Backspace => b"\x7f",
             Self::CtrlL => b"\x0c",
             Self::AltEnter => b"\x1b\r",
+            Self::CtrlT => b"\x14",
+            Self::F2 => b"\x1bOQ",
+            Self::AltDot => b"\x1b.",
+            Self::Space => b" ",
         }
     }
 }
@@ -112,6 +127,17 @@ pub enum Action {
     ErrorReply,
     /// Deliver `SIGCONT`.
     SigCont,
+    /// Clear the line, type an abbreviation, then Space (audited by I1) or
+    /// Enter (audited by I1: submitted literally, never expanded).
+    Abbr {
+        /// Abbreviation word.
+        word: String,
+        /// Press Enter instead of Space.
+        enter: bool,
+    },
+    /// Deliver a `Files` batch for an earlier (closed or replaced) walk
+    /// (audited by I7 and I14).
+    LateFilesBatch,
 }
 
 /// Environment knobs for one scenario.
@@ -138,6 +164,12 @@ pub struct ScenarioConfig {
     pub provider_errors: bool,
     /// Run the (expensive) full scrollback audit at the end.
     pub check_scrollback: bool,
+    /// Up-key behavior configured for the deck.
+    pub up_key_mode: UpKeyMode,
+    /// Let some cancelled provider replies arrive late anyway.
+    pub late_replies: bool,
+    /// Script the `Ctrl-T` file walk to fail.
+    pub files_error: bool,
 }
 
 impl Default for ScenarioConfig {
@@ -153,6 +185,9 @@ impl Default for ScenarioConfig {
             sentinels: 3,
             provider_errors: false,
             check_scrollback: true,
+            up_key_mode: UpKeyMode::Search,
+            late_replies: false,
+            files_error: false,
         }
     }
 }
@@ -230,6 +265,63 @@ const TYPED: &[&str] = &[
     "q",
     "cd ",
     "x",
+    "gs",
+    "gp",
+    "kubectl ge",
+    "gh pr ",
+    "target",
+    "vim src/de",
+    "echo ",
+];
+
+/// Abbreviations configured for every simulated deck.
+pub const ABBRS: &[(&str, &str)] = &[
+    ("gs", "git status"),
+    ("gp", "git push"),
+    ("gco", "git checkout"),
+];
+
+/// Themes offered by the simulated `F2` picker.
+pub const THEMES: &[(&str, &str)] = &[
+    ("auto", "follow the terminal"),
+    ("catppuccin-mocha", "dark"),
+    ("tokyo-night", "dark"),
+    ("gruvbox-light", "light"),
+];
+
+/// Realistic repository paths streamed by the simulated file walk,
+/// including a hyphen-leading name and names that need quoting.
+const REPO_FILES: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "README.md",
+    "-weird.txt",
+    "docs/with space.md",
+    "docs/it's.md",
+    "src/",
+    "src/main.rs",
+    "src/lib.rs",
+    "src/deep/",
+    "src/deep/target_file.rs",
+    "src/deck/mod.rs",
+    "src/deck/overlay.rs",
+    "src/deck/recall.rs",
+    "tests/target_test.rs",
+    "tests/fixtures/caf\u{e9}.txt",
+    "scripts/release.sh",
+    "target/",
+    ".github/workflows/ci.yml",
+    "assets/logo.svg",
+];
+
+/// History records answering simulated Atuin `HistorySearch` queries.
+const ATUIN_HISTORY: &[&str] = &[
+    "git status",
+    "git push origin main",
+    "echo hi",
+    "cargo test --workspace",
+    "kubectl get pods",
+    "ls -la",
 ];
 
 const KEYS: &[Key] = &[
@@ -248,6 +340,11 @@ const KEYS: &[Key] = &[
     Key::Backspace,
     Key::CtrlL,
     Key::AltEnter,
+    Key::CtrlT,
+    Key::F2,
+    Key::AltDot,
+    Key::Space,
+    Key::Up,
 ];
 
 /// Random resize targets. `1x1` only appears inside [`resize_storm`], where the
@@ -310,6 +407,14 @@ pub fn generate(seed: u64) -> Scenario {
         sentinels: 3,
         provider_errors: rng.gen_bool(1, 5),
         check_scrollback: false,
+        // Exactly half of all seeds exercise Up-key recall.
+        up_key_mode: if seed.is_multiple_of(2) {
+            UpKeyMode::Search
+        } else {
+            UpKeyMode::Cycle
+        },
+        late_replies: rng.gen_bool(1, 3),
+        files_error: rng.gen_bool(1, 12),
     };
     let len = rng.gen_between_u64(6, 20);
     let mut actions = Vec::new();
@@ -324,7 +429,8 @@ pub fn generate(seed: u64) -> Scenario {
 }
 
 fn push_random_action(rng: &mut SimRng, actions: &mut Vec<Action>) {
-    match rng.gen_range_u64(100) {
+    match rng.gen_range_u64(125) {
+        100..=124 => push_v02_flow(rng, actions),
         0..=17 => actions.push(Action::Type(pick(rng, TYPED, "g").to_owned())),
         18..=31 => actions.push(Action::Key(pick(rng, KEYS, Key::Tab))),
         32..=43 => actions.push(Action::Command(pick(rng, COMMANDS, "true").to_owned())),
@@ -365,6 +471,115 @@ fn push_random_action(rng: &mut SimRng, actions: &mut Vec<Action>) {
     }
 }
 
+/// Small drawer-height sizes that close every overlay and recall on resize.
+const SHORT_SIZES: &[(u16, u16)] = &[(30, 5), (20, 4), (40, 3)];
+
+/// Pushes one v0.2 interaction flow (pickers, recall, abbreviations, `Alt-.`).
+fn push_v02_flow(rng: &mut SimRng, actions: &mut Vec<Action>) {
+    let finish = |rng: &mut SimRng, actions: &mut Vec<Action>| {
+        if rng.gen_bool(1, 2) {
+            actions.push(Action::Enter);
+        } else {
+            actions.push(Action::Key(Key::Esc));
+        }
+    };
+    // Usually start from an idle prompt so the flow reaches the v0.2 UI;
+    // otherwise its keys land mid-command and exercise passthrough instead.
+    if rng.gen_bool(3, 4) {
+        actions.push(Action::Quiesce);
+    }
+    match rng.gen_range_u64(7) {
+        0 => {
+            // Ctrl-T while batches stream in, filter, mark, move, accept or cancel.
+            actions.push(Action::Key(Key::CtrlT));
+            actions.push(Action::Advance(Micros(rng.gen_between_u64(0, 12_000))));
+            actions.push(Action::Type(
+                pick(rng, &["target", "rs", "dk ov", "weird", "zzz"], "rs").to_owned(),
+            ));
+            if rng.gen_bool(1, 3) {
+                actions.push(Action::Key(Key::Tab));
+            }
+            actions.push(Action::Key(Key::Down));
+            if rng.gen_bool(1, 3) {
+                actions.push(Action::LateFilesBatch);
+            }
+            finish(rng, actions);
+        }
+        1 => {
+            // F2 preview, move, filter, commit or revert.
+            actions.push(Action::Key(Key::F2));
+            actions.push(Action::Key(pick(
+                rng,
+                &[Key::Down, Key::Up, Key::Tab],
+                Key::Down,
+            )));
+            if rng.gen_bool(1, 3) {
+                actions.push(Action::Type(
+                    pick(rng, &["tok", "gru", "qqq"], "tok").to_owned(),
+                ));
+            }
+            finish(rng, actions);
+        }
+        2 => {
+            // Up-key recall over fresh history, stepping both ways.
+            actions.push(Action::Command(String::from("echo alpha_one")));
+            actions.push(Action::Command(String::from("echo beta_two")));
+            actions.push(Action::Quiesce);
+            if rng.gen_bool(1, 2) {
+                actions.push(Action::Type(String::from("echo")));
+            }
+            actions.push(Action::Key(Key::Up));
+            actions.push(Action::Key(Key::Up));
+            if rng.gen_bool(1, 2) {
+                actions.push(Action::Key(Key::Down));
+            }
+            if rng.gen_bool(1, 4) {
+                actions.push(Action::Advance(Micros(rng.gen_between_u64(0, 8_000))));
+            }
+            finish(rng, actions);
+        }
+        3 => {
+            // Resize below drawer height while a drawer is open, then grow back.
+            let opener = pick(rng, &[Key::CtrlT, Key::F2, Key::Up, Key::CtrlR], Key::CtrlT);
+            actions.push(Action::Key(opener));
+            let (cols, rows) = pick(rng, SHORT_SIZES, (30, 5));
+            actions.push(Action::Resize(Size::new(cols, rows)));
+            actions.push(Action::Resize(Size::new(80, 24)));
+            if rng.gen_bool(1, 2) {
+                actions.push(Action::LateFilesBatch);
+            }
+        }
+        4 => actions.push(Action::Abbr {
+            word: pick(rng, &["gs", "gp", "gco", "gx"], "gs").to_owned(),
+            enter: rng.gen_bool(1, 3),
+        }),
+        5 => {
+            // Alt-. after a command with arguments, pressed once or twice.
+            actions.push(Action::Command(String::from("echo first_arg last_arg")));
+            actions.push(Action::Quiesce);
+            actions.push(Action::Type(String::from("echo ")));
+            actions.push(Action::Key(Key::AltDot));
+            if rng.gen_bool(1, 2) {
+                actions.push(Action::Key(Key::AltDot));
+            }
+            if rng.gen_bool(1, 2) {
+                actions.push(Action::Enter);
+            }
+        }
+        _ => {
+            // Close and reopen the picker, then deliver the old walk's batch late.
+            actions.push(Action::Key(Key::CtrlT));
+            actions.push(Action::Advance(Micros(rng.gen_between_u64(0, 5_000))));
+            actions.push(Action::Key(Key::Esc));
+            actions.push(Action::Advance(Micros::from_millis(30)));
+            actions.push(Action::Key(Key::CtrlT));
+            actions.push(Action::Paste(String::from("src")));
+            actions.push(Action::LateFilesBatch);
+            finish(rng, actions);
+        }
+    }
+}
+
 fn candidate(value: &str, source: SourceId) -> Candidate {
     Candidate {
         value: value.to_owned(),
@@ -389,7 +604,7 @@ pub fn build_world(seed: u64, config: &ScenarioConfig) -> (SimWorld, InvariantCh
     };
     sim.zsh.spoof_on_boot = config.spoof_on_boot;
     sim.zsh.motd.clone_from(&config.motd);
-    let mut world = SimWorld::with_sim_config(seed, config.size, sim);
+    let mut world = SimWorld::with_config(seed, config.size, v02_deck_config(seed, config), sim);
     world.providers.set_reply(
         SourceId::Carapace,
         Ok(QueryData::Candidates(vec![
@@ -398,6 +613,41 @@ pub fn build_world(seed: u64, config: &ScenarioConfig) -> (SimWorld, InvariantCh
             candidate("grep", SourceId::Carapace),
         ])),
     );
+    world.providers.set_reply(
+        SourceId::Cobra,
+        Ok(QueryData::Candidates(vec![
+            candidate("get", SourceId::Cobra),
+            candidate("describe", SourceId::Cobra),
+            candidate("pr", SourceId::Cobra),
+        ])),
+    );
+    world.providers.cobra_latency = Micros::from_millis(15);
+    world.providers.files = REPO_FILES
+        .iter()
+        .map(|path| FileEntry {
+            path: (*path).to_owned(),
+            is_dir: path.ends_with('/'),
+        })
+        .collect();
+    world.providers.file_batches = 3;
+    world.providers.history = ATUIN_HISTORY
+        .iter()
+        .map(|command| HistoryEntry {
+            command: (*command).to_owned(),
+            cwd: Some(String::from("/home/sim")),
+            exit_code: Some(0),
+            duration_ms: Some(12),
+            age_secs: Some(60),
+        })
+        .collect();
+    if config.late_replies {
+        world.providers.late_reply_one_in = 3;
+    }
+    if config.files_error {
+        world
+            .providers
+            .set_reply(SourceId::Files, Err(QueryError::Io(String::from("EACCES"))));
+    }
     if config.provider_errors {
         world
             .providers
@@ -419,6 +669,27 @@ pub fn build_world(seed: u64, config: &ScenarioConfig) -> (SimWorld, InvariantCh
     }
     world.boot();
     (world, checker)
+}
+
+/// Returns the v0.2 deck configuration simulated for `seed`: the scenario's
+/// Up-key mode, realistic abbreviations, and a small theme list.
+#[must_use]
+pub fn v02_deck_config(seed: u64, config: &ScenarioConfig) -> DeckConfig {
+    DeckConfig {
+        session_nonce: seed_nonce(seed),
+        home: Some(String::from("/home/sim")),
+        up_key_mode: config.up_key_mode,
+        abbrs: ABBRS
+            .iter()
+            .map(|(word, expansion)| ((*word).to_owned(), (*expansion).to_owned()))
+            .collect::<BTreeMap<_, _>>(),
+        available_themes: THEMES
+            .iter()
+            .map(|(name, subtitle)| ((*name).to_owned(), (*subtitle).to_owned()))
+            .collect(),
+        active_theme: String::from("catppuccin-mocha"),
+        ..DeckConfig::default()
+    }
 }
 
 /// Replays `actions` for `seed`/`config` and audits invariants after every step.
@@ -621,8 +892,77 @@ fn execute(world: &mut SimWorld, checker: &mut InvariantChecker, action: &Action
             checker.check_reply_ignored(world, &before)?;
         }
         Action::SigCont => world.step_event(Event::Signal(SignalKind::SigCont)),
+        Action::Abbr { word, enter } => type_abbr(world, checker, word, *enter)?,
+        Action::LateFilesBatch => deliver_late_files_batch(world, checker)?,
     }
     Ok(())
+}
+
+/// Clears the line, types `abbr`, then presses Space (I1: expands) or Enter
+/// (I1: submits the literal word).
+fn type_abbr(
+    world: &mut SimWorld,
+    checker: &mut InvariantChecker,
+    abbr: &str,
+    enter: bool,
+) -> Check {
+    fire_pending_esc(world);
+    world.settle();
+    checker.observe(world)?;
+    type_command(world, "");
+    let before = PromptSnapshot::capture(world);
+    world.stdin_chunked(abbr.as_bytes());
+    if enter {
+        press_enter(world, checker)
+    } else {
+        world.stdin(Key::Space.bytes());
+        checker.check_abbr_space(world, &before, abbr)
+    }
+}
+
+/// Marker path carried by injected late `Files` batches.
+pub const LATE_FILE_MARKER: &str = "LATE_STALE_BATCH.rs";
+
+/// Delivers a `Files` batch for the newest walk that is not the open one and
+/// checks it never reaches the overlay (I7).
+fn deliver_late_files_batch(world: &mut SimWorld, checker: &mut InvariantChecker) -> Check {
+    world.settle();
+    checker.observe(world)?;
+    let open_walk = world
+        .deck
+        .overlay()
+        .filter(|o| o.kind() == OverlayKind::Files)
+        .map(zdeck_core::overlay::OverlayState::open_generation);
+    let stale = world
+        .providers
+        .started()
+        .iter()
+        .rev()
+        .filter(|request| matches!(request.kind, QueryKind::FileWalk { .. }))
+        .map(|request| request.generation)
+        .find(|generation| Some(*generation) != open_walk);
+    let Some(generation) = stale else {
+        return Ok(());
+    };
+    world.step_event(Event::Query(QueryReply {
+        generation,
+        source: SourceId::Files,
+        outcome: Ok(QueryData::Files {
+            entries: vec![FileEntry {
+                path: LATE_FILE_MARKER.to_owned(),
+                is_dir: false,
+            }],
+            done: true,
+            truncated: false,
+        }),
+    }));
+    let leaked = world
+        .deck
+        .overlay()
+        .is_some_and(|o| o.file_entries().iter().any(|e| e.path == LATE_FILE_MARKER));
+    ensure(!leaked, "I7", || {
+        format!("late Files batch for walk {generation:?} reached the open overlay")
+    })
 }
 
 fn run_with_typeahead(

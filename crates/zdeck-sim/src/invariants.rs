@@ -1,4 +1,4 @@
-//! Simulation invariant checkers (I1 through I13).
+//! Simulation invariant checkers (I1 through I14).
 //!
 //! Every checker inspects the production [`zdeck_core::Deck`], the virtual
 //! terminal oracle, and the per-dispatch log recorded by [`SimWorld`]. The
@@ -7,14 +7,14 @@
 //!
 //! | Id  | Invariant                                                                 |
 //! |-----|---------------------------------------------------------------------------|
-//! | I1  | Enter with no selected menu row submits the visible buffer exactly once  |
+//! | I1  | Enter with no selected menu row submits the visible buffer exactly once (also with recall open); `Files`/`Themes` Enter never submits; abbreviations expand on Space only |
 //! | I2  | Enter with a selected menu row mutates the buffer and never submits      |
 //! | I3  | Scrollback only grows and seeded sentinel lines survive                  |
 //! | I4  | `Running` passes program bytes through verbatim (minus markers) and stdin to the PTY |
 //! | I5  | No session marker or nonce reaches the terminal; prompt keys never hit the PTY |
 //! | I6  | Entering `Prompt` leaves no alt screen or leaked modes; entering `Running` disables paste |
-//! | I7  | Menu and ghost derive only from the current generation                   |
-//! | I8  | `desired_height <= rows - 1` (at least 1) after every event              |
+//! | I7  | Menu and ghost derive only from the current generation; closing a `Files` overlay cancels its walk |
+//! | I8  | `desired_height <= rows - 1` (at least 1); no drawer stays open below its minimum height |
 //! | I9  | After quiescence with Zsh ready the deck is at `Prompt` and typing changes the view |
 //! | I10 | Wrong-nonce markers never change the mode                                |
 //! | I11 | Typeahead returned by `Sync` reappears in the editor in order            |
@@ -22,7 +22,11 @@
 //! | I13 | Same seed yields identical traces and terminal contents                  |
 
 use zdeck_core::syntax::check_completeness;
-use zdeck_core::{Completeness, DrawerView, Effect, Event, Micros, Mode, ShellRequest, ViewModel};
+use zdeck_core::view::MIN_ROWS_FOR_DRAWER;
+use zdeck_core::{
+    Completeness, DrawerView, Effect, Event, Micros, Mode, OverlayKind, ShellRequest, SourceId,
+    ViewModel,
+};
 
 use crate::fake_zsh::ZshPhase;
 use crate::world::{DispatchRecord, SimWorld, TraceEntry};
@@ -58,7 +62,12 @@ impl std::error::Error for InvariantViolation {}
 /// Result type returned by every checker.
 pub type Check = Result<(), InvariantViolation>;
 
-fn ensure(cond: bool, id: &'static str, detail: impl FnOnce() -> String) -> Check {
+/// Returns `Ok(())` when `cond` holds, otherwise a violation of invariant `id`.
+///
+/// # Errors
+///
+/// Returns the violation built from `detail` when `cond` is false.
+pub fn ensure(cond: bool, id: &'static str, detail: impl FnOnce() -> String) -> Check {
     if cond {
         Ok(())
     } else {
@@ -95,6 +104,7 @@ pub const MAX_QUEUED_REQUESTS: usize = 4_096;
 
 /// Snapshot of buffer-derived prompt state used by I2 and I7.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct PromptSnapshot {
     /// Deck mode.
     pub mode: Mode,
@@ -104,8 +114,16 @@ pub struct PromptSnapshot {
     pub has_selection: bool,
     /// Whether the completion menu is open.
     pub menu_open: bool,
-    /// Whether an overlay (`Ctrl-R`, `Alt-C`) is open.
+    /// Whether an overlay (`Ctrl-R`, `Alt-C`, `Ctrl-T`, `F2`) is open.
     pub overlay_open: bool,
+    /// Kind of the open overlay.
+    pub overlay_kind: Option<OverlayKind>,
+    /// Whether accepting the open overlay would act on a row.
+    pub overlay_accepts: bool,
+    /// Theme highlighted in an open `Themes` overlay.
+    pub selected_theme: Option<String>,
+    /// Whether the Up-key recall drawer is open.
+    pub recall_open: bool,
     /// Menu candidate values in display order.
     pub menu_values: Vec<String>,
     /// Ghost suggestion.
@@ -127,6 +145,16 @@ impl PromptSnapshot {
             has_selection: deck.menu().selected_candidate().is_some(),
             menu_open: deck.is_menu_open(),
             overlay_open: deck.overlay().is_some(),
+            overlay_kind: deck.overlay().map(zdeck_core::overlay::OverlayState::kind),
+            overlay_accepts: deck
+                .overlay()
+                .and_then(zdeck_core::overlay::OverlayState::accept)
+                .is_some(),
+            selected_theme: deck
+                .overlay()
+                .and_then(|o| o.selected_theme())
+                .map(str::to_owned),
+            recall_open: deck.recall().is_some(),
             menu_values: menu_values(world),
             ghost: deck.ghost().map(str::to_owned),
             view: deck.view().clone(),
@@ -321,6 +349,7 @@ impl InvariantChecker {
             )
         })?;
         self.tick();
+        self.check_ui_transition(record, event, &effects, index)?;
 
         // I5: keystrokes typed at the prompt never reach the PTY raw.
         if let Some(Event::Stdin(_)) = event
@@ -363,6 +392,56 @@ impl InvariantChecker {
         if record.mode_after == Mode::Running && record.mode_before != Mode::Running {
             ensure(!record.term_modes.bracketed_paste, "I6", || {
                 format!("entered Running with bracketed paste still on (dispatch {index})")
+            })?;
+            self.tick();
+        }
+        Ok(())
+    }
+
+    /// I7 (`Files` walk cancellation), I8 (drawers on short terminals), and I14.
+    fn check_ui_transition(
+        &mut self,
+        record: &DispatchRecord,
+        event: Option<&Event>,
+        effects: &[&Effect],
+        index: usize,
+    ) -> Check {
+        let (before, after) = (&record.ui_before, &record.ui_after);
+
+        // I14: provider replies only enrich rows; they never edit the buffer.
+        if let Some(Event::Query(reply)) = event {
+            ensure(before.editor == after.editor, "I14", || {
+                format!(
+                    "{:?} reply for {:?} changed editor {:?} -> {:?} (dispatch {index})",
+                    reply.source, reply.generation, before.editor, after.editor
+                )
+            })?;
+            self.tick();
+        }
+
+        // I7: a closed (or replaced) `Files` overlay cancels its streaming walk.
+        if let Some(walk) = before.files_walk
+            && after.files_walk != Some(walk)
+        {
+            let cancelled = effects
+                .iter()
+                .any(|e| matches!(e, Effect::CancelSource(SourceId::Files)));
+            ensure(cancelled, "I7", || {
+                format!(
+                    "Files overlay (walk {walk:?}) closed without CancelSource(Files) \
+                     (dispatch {index})"
+                )
+            })?;
+            self.tick();
+        }
+
+        // I8: no drawer (overlay or recall) stays open on a terminal too short to show it.
+        if record.size_after.rows < MIN_ROWS_FOR_DRAWER {
+            ensure(after.overlay.is_none() && !after.recall_open, "I8", || {
+                format!(
+                    "drawer open at {:?} (overlay {:?}, recall {}) (dispatch {index})",
+                    record.size_after, after.overlay, after.recall_open
+                )
             })?;
             self.tick();
         }
@@ -530,9 +609,7 @@ impl InvariantChecker {
             })
             .collect();
         if before.overlay_open {
-            ensure(submits.len() <= 1, "I1", || {
-                format!("overlay Enter submitted {} times", submits.len())
-            })?;
+            check_overlay_enter(world, before, &effects, &submits)?;
         } else if before.has_selection {
             ensure(submits.is_empty(), "I2", || {
                 format!("Enter on a selected menu row submitted {submits:?}")
@@ -562,12 +639,51 @@ impl InvariantChecker {
                 "I1",
                 || {
                     format!(
-                        "Enter on buffer {:?} produced submits {submits:?}",
-                        before.buffer
+                        "Enter on buffer {:?} (recall open: {}) produced submits {submits:?}",
+                        before.buffer, before.recall_open
                     )
                 },
             )?;
         }
+        if before.recall_open {
+            ensure(world.deck.recall().is_none(), "I1", || {
+                String::from("Enter left the recall drawer open")
+            })?;
+        }
+        self.tick();
+        Ok(())
+    }
+
+    /// I1: typing a configured abbreviation and Space at an empty prompt
+    /// expands it, and only then (`before` was captured before typing).
+    ///
+    /// # Errors
+    ///
+    /// Returns an `I1` violation.
+    pub fn check_abbr_space(
+        &mut self,
+        world: &SimWorld,
+        before: &PromptSnapshot,
+        abbr: &str,
+    ) -> Check {
+        let clean = before.mode == Mode::Prompt
+            && world.deck.mode() == Mode::Prompt
+            && before.buffer.is_empty()
+            && !before.overlay_open
+            && !before.recall_open;
+        if !clean {
+            return Ok(());
+        }
+        let Some(expansion) = world.deck.config().abbrs.get(abbr) else {
+            return Ok(());
+        };
+        let expected = format!("{expansion} ");
+        ensure(world.deck.editor_text() == expected, "I1", || {
+            format!(
+                "abbreviation {abbr:?} + Space produced {:?}, expected {expected:?}",
+                world.deck.editor_text()
+            )
+        })?;
         self.tick();
         Ok(())
     }
@@ -730,6 +846,82 @@ impl InvariantChecker {
         self.tick();
         Ok(())
     }
+}
+
+/// I1 for Enter inside an overlay: `Files` inserts and `Themes` commits,
+/// neither ever submits; `History`/`Directory` submit at most once.
+fn check_overlay_enter(
+    world: &SimWorld,
+    before: &PromptSnapshot,
+    effects: &[&Effect],
+    submits: &[&str],
+) -> Check {
+    ensure(world.deck.overlay().is_none(), "I1", || {
+        format!("Enter left the {:?} overlay open", before.overlay_kind)
+    })?;
+    match before.overlay_kind {
+        Some(OverlayKind::Files) => {
+            ensure(submits.is_empty(), "I1", || {
+                format!("Files overlay Enter submitted {submits:?}")
+            })?;
+            let inserted = world.deck.editor_text() != before.buffer;
+            ensure(inserted == before.overlay_accepts, "I1", || {
+                format!(
+                    "Files overlay Enter (row selected: {}) left editor {:?} -> {:?}",
+                    before.overlay_accepts,
+                    before.buffer,
+                    world.deck.editor_text()
+                )
+            })?;
+            let cancelled = effects
+                .iter()
+                .any(|e| matches!(e, Effect::CancelSource(SourceId::Files)));
+            ensure(cancelled, "I7", || {
+                String::from("Files overlay Enter did not cancel the walk")
+            })?;
+        }
+        Some(OverlayKind::Themes) => {
+            let commits: Vec<&str> = effects
+                .iter()
+                .filter_map(|e| match e {
+                    Effect::CommitTheme(name) => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let reverted = effects.iter().any(|e| matches!(e, Effect::RevertTheme));
+            let expected: Vec<&str> = before.selected_theme.as_deref().into_iter().collect();
+            ensure(
+                submits.is_empty()
+                    && commits == expected
+                    && reverted == before.selected_theme.is_none()
+                    && world.deck.editor_text() == before.buffer,
+                "I1",
+                || {
+                    format!(
+                        "Themes Enter on {:?}: commits {commits:?}, revert {reverted}, \
+                         submits {submits:?}, editor {:?} -> {:?}",
+                        before.selected_theme,
+                        before.buffer,
+                        world.deck.editor_text()
+                    )
+                },
+            )?;
+            if let Some(name) = before.selected_theme.as_deref() {
+                ensure(world.committed_theme() == name, "I1", || {
+                    format!(
+                        "committed theme is {:?}, expected {name:?}",
+                        world.committed_theme()
+                    )
+                })?;
+            }
+        }
+        Some(OverlayKind::History | OverlayKind::Directory) | None => {
+            ensure(submits.len() <= 1, "I1", || {
+                format!("overlay Enter submitted {} times", submits.len())
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// I13: two runs of the same seed produced identical traces and terminals.

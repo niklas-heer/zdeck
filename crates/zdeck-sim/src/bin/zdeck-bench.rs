@@ -1,8 +1,9 @@
 //! Release hot-path benchmark runner for `zdeck`.
 //!
 //! Measures end-to-end keystroke latency, completion ranking, syntax
-//! highlighting, input decoding, PTY scanning, and simulation throughput using
-//! the real production crates with no extra benchmark dependencies.
+//! highlighting and command validity, input decoding, PTY scanning, the v0.2
+//! `Ctrl-T` file filter and Up-key recall ranking, and simulation throughput
+//! using the real production crates with no extra benchmark dependencies.
 
 #![forbid(unsafe_code)]
 
@@ -16,12 +17,14 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use zdeck_core::complete::merge_and_rank;
 use zdeck_core::input::InputDecoder;
+use zdeck_core::overlay::OverlayState;
+use zdeck_core::recall::RecallState;
 use zdeck_core::syntax;
 use zdeck_core::term::PtyScanner;
 use zdeck_core::{
-    Candidate, CandidateKind, CursorPositionKind, Deck, DeckConfig, Effect, Event, Generation,
-    Mode, PresentOp, QueryData, QueryReply, ShellFrame, ShellMeta, ShellNames, Size, SourceId,
-    Suffix, TimerId,
+    Candidate, CandidateKind, CursorPositionKind, Deck, DeckConfig, Effect, Event, FileEntry,
+    Generation, HistoryEntry, Mode, PresentOp, QueryData, QueryReply, ShellFrame, ShellMeta,
+    ShellNames, Size, SourceId, Suffix, TimerId,
 };
 use zdeck_sim::scenarios::run_seed;
 use zdeck_tui::Presenter;
@@ -29,6 +32,22 @@ use zdeck_tui::Theme;
 
 /// Number of warmup iterations executed before collecting timings.
 const WARMUP_ITERS: usize = 5;
+
+// v0.2 budgets sit at about 3-4x the p95 measured on a release build
+// (2026-12-06), so they catch real regressions without flaking.
+
+/// p95 budget for one multi-token refilter of 20,000 `Ctrl-T` paths plus
+/// `to_view(8)` (measured p95 about 2.0 ms).
+const BUDGET_FILES_REFILTER_NS: u64 = 8_000_000;
+/// p95 budget for live command-validity highlighting against 5,000 known
+/// commands (measured p95 about 15 µs).
+const BUDGET_SYNTAX_VALIDITY_NS: u64 = 50_000;
+/// p95 budget for building and ranking recall over 500 history entries plus
+/// `to_view(8)` (measured p95 about 90 µs).
+const BUDGET_RECALL_RANK_NS: u64 = 350_000;
+/// p95 budget for one keystroke through `Deck::handle` and the presenter
+/// (measured p95 about 70 µs; was 5 ms).
+const BUDGET_DECK_KEYSTROKE_NS: u64 = 300_000;
 
 #[derive(Debug, Default)]
 struct Args {
@@ -365,7 +384,7 @@ fn bench_deck_keystroke_frame(scale: usize) -> Result<BenchRecord, String> {
     let record = measure(
         "deck_keystroke_frame",
         100usize.saturating_mul(scale),
-        5_000_000,
+        BUDGET_DECK_KEYSTROKE_NS,
         || {
             let key: &[u8] = if toggle { b"\x1b[A" } else { b"\x1b[B" };
             toggle = !toggle;
@@ -385,6 +404,153 @@ fn bench_deck_keystroke_frame(scale: usize) -> Result<BenchRecord, String> {
         return Err(String::from(
             "bench_deck_keystroke_frame rendered zero bytes",
         ));
+    }
+    Ok(record)
+}
+
+/// Picks `items[index % len]`, or `fallback` for an empty list.
+fn cycle<'a>(items: &[&'a str], index: usize, fallback: &'a str) -> &'a str {
+    index
+        .checked_rem(items.len())
+        .and_then(|slot| items.get(slot))
+        .copied()
+        .unwrap_or(fallback)
+}
+
+/// Builds `count` realistic, unique repository paths (Rust workspace, web
+/// front end, docs, vendored dependencies), directories included.
+fn make_repo_paths(count: usize) -> Vec<FileEntry> {
+    const ROOTS: &[&str] = &[
+        "crates/zdeck-core/src",
+        "crates/zdeck-cli/src",
+        "crates/zdeck-tui/src/widgets",
+        "web/src/components",
+        "node_modules/@scope/pkg/dist",
+        "docs/guide",
+        "target/debug/deps",
+        "vendor/github.com/acme/lib",
+    ];
+    const MODULES: &[&str] = &[
+        "deck", "overlay", "recall", "syntax", "session", "render", "input", "theme",
+    ];
+    const FILES: &[&str] = &[
+        "mod.rs",
+        "lib.rs",
+        "view.rs",
+        "matcher.rs",
+        "index.tsx",
+        "README.md",
+        "config.toml",
+        "helpers.test.ts",
+    ];
+    (0..count)
+        .map(|idx| {
+            let root = cycle(ROOTS, idx, "src");
+            let module = cycle(MODULES, idx / 3, "mod");
+            let file = cycle(FILES, idx / 7, "file.rs");
+            let is_dir = idx.is_multiple_of(29);
+            let path = if is_dir {
+                format!("{root}/{module}_{idx}/")
+            } else {
+                format!("{root}/{module}_{}/{idx}_{file}", idx / 64)
+            };
+            FileEntry { path, is_dir }
+        })
+        .collect()
+}
+
+/// One `Ctrl-T` keystroke over 20,000 streamed paths: each iteration types or
+/// erases the last character of a broad multi-token query, so the overlay
+/// re-ranks every path, then renders the visible window.
+fn bench_files_refilter(scale: usize) -> Result<BenchRecord, String> {
+    let mut overlay = OverlayState::files(Generation(1), None);
+    overlay.append_files(make_repo_paths(20_000), true, false);
+    overlay.insert_str("src mod r");
+    let mut typed = false;
+    let mut rows = 0_usize;
+    let record = measure(
+        "files_refilter_20k",
+        100usize.saturating_mul(scale),
+        BUDGET_FILES_REFILTER_NS,
+        || {
+            if typed {
+                overlay.backspace();
+            } else {
+                overlay.insert_char(black_box('s'));
+            }
+            typed = !typed;
+            let view = overlay.to_view(8);
+            rows = rows.saturating_add(view.rows.len());
+            black_box(view);
+        },
+    );
+    if rows == 0 {
+        return Err(String::from("files_refilter_20k matched zero rows"));
+    }
+    Ok(record)
+}
+
+fn bench_syntax_validity(scale: usize) -> BenchRecord {
+    const STEMS: &[&str] = &[
+        "git", "cargo", "kubectl", "docker", "python", "node", "rg", "fd", "jq", "zstd",
+    ];
+    let commands: Vec<String> = (0..5_000)
+        .map(|idx| format!("{}-{idx}", cycle(STEMS, idx, "cmd")))
+        .chain(STEMS.iter().map(|stem| (*stem).to_owned()))
+        .collect();
+    let names = ShellNames {
+        aliases: vec!["gs".to_owned(), "ll".to_owned()],
+        functions: vec!["gclean".to_owned()],
+        builtins: vec!["cd".to_owned(), "echo".to_owned(), "export".to_owned()],
+        commands,
+        ..ShellNames::default()
+    };
+    let line = "git log --oneline | rg fix && kubectl-4321 get pods; docker-99 ps -a || nosuchcmd";
+    let cursor = line.len();
+    measure(
+        "syntax_validity_5000",
+        400usize.saturating_mul(scale),
+        BUDGET_SYNTAX_VALIDITY_NS,
+        || {
+            let spans = syntax::highlight_with_names_at(black_box(line), cursor, &names);
+            black_box(spans.len());
+        },
+    )
+}
+
+fn bench_recall_rank(scale: usize) -> Result<BenchRecord, String> {
+    const COMMANDS: &[&str] = &[
+        "git checkout",
+        "git commit -m",
+        "cargo test -p",
+        "kubectl get pods -n",
+        "docker compose up",
+        "ssh deploy@host",
+    ];
+    let records: Vec<HistoryEntry> = (0..500)
+        .map(|idx| HistoryEntry {
+            command: format!("{} item-{idx}", cycle(COMMANDS, idx, "echo")),
+            cwd: Some(String::from("/home/user/projects/zdeck")),
+            exit_code: Some(0),
+            duration_ms: Some(12),
+            age_secs: None,
+        })
+        .collect();
+    let mut rows = 0_usize;
+    let record = measure(
+        "recall_rank_500",
+        200usize.saturating_mul(scale),
+        BUDGET_RECALL_RANK_NS,
+        || {
+            let mut state = RecallState::new(black_box("git co it"), 9, Generation(1), &records);
+            black_box(state.select_older());
+            let view = state.to_view(8);
+            rows = rows.saturating_add(view.rows.len());
+            black_box(view);
+        },
+    );
+    if rows == 0 {
+        return Err(String::from("recall_rank_500 matched zero rows"));
     }
     Ok(record)
 }
@@ -442,6 +608,9 @@ fn run() -> Result<bool, String> {
         bench_syntax_highlight(args.scale),
         bench_complete_rank(args.scale),
         bench_deck_keystroke_frame(args.scale)?,
+        bench_files_refilter(args.scale)?,
+        bench_syntax_validity(args.scale),
+        bench_recall_rank(args.scale)?,
         bench_sim_world(args.scale),
     ];
     let all_passed = benchmarks.iter().all(|rec| rec.passed);

@@ -1,7 +1,7 @@
 //! Continuous Deterministic Simulation Testing (DST) soak campaign runner.
 //!
 //! Runs rotating batches of seeded simulation worlds across multiple threads,
-//! verifies invariants I1-I13, tracks cumulative simulated usage time, and
+//! verifies invariants I1-I14, tracks cumulative simulated usage time, and
 //! minimizes any failure into a reproducer report ready for GitHub Issues.
 
 #![forbid(unsafe_code)]

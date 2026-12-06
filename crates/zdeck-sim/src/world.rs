@@ -11,7 +11,9 @@
 //! | `WritePty` / `SendShell`       | [`FakeZsh`]                                          |
 //! | `ResizePty`                    | [`FakeZsh::resize`]                                  |
 //! | `SetTimer` / `CancelTimer`     | [`TimerQueue`]                                       |
-//! | `StartQuery` / `CancelQueries` | [`FakeProviders`]                                    |
+//! | `StartQuery` / `CancelQueries` | [`FakeProviders`] (multi-batch `FileWalk` streaming) |
+//! | `CancelSource`                 | drops that source's queued replies                    |
+//! | `PreviewTheme` / `CommitTheme` / `RevertTheme` | [`Presenter::set_theme`] with the preset |
 //! | `Exit`                         | recorded in [`SimWorld::exit_code`]                  |
 //!
 //! Peer output is delivered back as events through a single scheduler keyed
@@ -24,8 +26,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use zdeck_core::{
-    Deck, DeckConfig, Effect, Event, Generation, Micros, Mode, PresentOp, QueryData, QueryError,
-    QueryKind, QueryReply, QueryRequest, Size, SourceId, TerminalModes, TimerId,
+    Deck, DeckConfig, Effect, Event, FileEntry, Generation, HistoryEntry, Micros, Mode,
+    OverlayKind, PresentOp, QueryData, QueryError, QueryKind, QueryReply, QueryRequest, Size,
+    SourceId, TerminalModes, TimerId,
 };
 use zdeck_tui::{Presenter, Theme};
 
@@ -110,12 +113,31 @@ impl TimerQueue {
 ///
 /// Replies default to an empty successful payload matching the query kind;
 /// tests may script per-source outcomes with [`FakeProviders::set_reply`].
+/// `HistorySearch` filters [`FakeProviders::history`] by substring, and a
+/// `FileWalk` streams [`FakeProviders::files`] in up to
+/// [`FakeProviders::file_batches`] batches spaced by
+/// [`FakeProviders::file_batch_interval`], so batches keep arriving across
+/// later keystrokes, closes, and reopens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeProviders {
     /// Base reply latency.
     pub latency: Micros,
     /// Maximum extra random latency per reply.
     pub jitter_max: Micros,
+    /// Extra latency for the Cobra probe (it runs the command binary).
+    pub cobra_latency: Micros,
+    /// Paths a `FileWalk` streams, relative to the walk root.
+    pub files: Vec<FileEntry>,
+    /// Maximum number of streamed `FileWalk` batches.
+    pub file_batches: usize,
+    /// Delay between consecutive `FileWalk` batches.
+    pub file_batch_interval: Micros,
+    /// History records answering `HistorySearch` queries.
+    pub history: Vec<HistoryEntry>,
+    /// When non-zero, each queued reply survives a cancellation with
+    /// probability `1 / late_reply_one_in`, modelling replies already in
+    /// flight when the provider pool cancelled them.
+    pub late_reply_one_in: u64,
     scripted: BTreeMap<SourceId, Result<QueryData, QueryError>>,
     started: Vec<QueryRequest>,
     cancelled_before: Generation,
@@ -126,6 +148,12 @@ impl Default for FakeProviders {
         Self {
             latency: Micros::from_millis(2),
             jitter_max: Micros::from_millis(3),
+            cobra_latency: Micros(0),
+            files: Vec::new(),
+            file_batches: 1,
+            file_batch_interval: Micros::from_millis(4),
+            history: Vec::new(),
+            late_reply_one_in: 0,
             scripted: BTreeMap::new(),
             started: Vec::new(),
             cancelled_before: Generation(0),
@@ -155,19 +183,77 @@ impl FakeProviders {
         self.cancelled_before = self.cancelled_before.max(before);
     }
 
-    fn reply_for(&mut self, request: QueryRequest) -> QueryReply {
-        let outcome = self
-            .scripted
-            .get(&request.source)
-            .cloned()
-            .unwrap_or_else(|| Ok(default_data(&request.kind)));
-        let reply = QueryReply {
-            generation: request.generation,
-            source: request.source,
-            outcome,
+    /// Returns every reply for `request` with its delay after the first one.
+    fn replies_for(&mut self, request: QueryRequest) -> Vec<(Micros, QueryReply)> {
+        let generation = request.generation;
+        let source = request.source;
+        let extra = if source == SourceId::Cobra {
+            self.cobra_latency
+        } else {
+            Micros(0)
         };
+        let outcomes: Vec<(Micros, Result<QueryData, QueryError>)> =
+            match (self.scripted.get(&source), &request.kind) {
+                (Some(outcome), _) => vec![(extra, outcome.clone())],
+                (None, QueryKind::FileWalk { limit, .. }) => self.file_walk_batches(*limit),
+                (None, QueryKind::HistorySearch { query, limit, .. }) => {
+                    vec![(extra, Ok(self.history_matches(query, *limit)))]
+                }
+                (None, kind) => vec![(extra, Ok(default_data(kind)))],
+            };
         self.started.push(request);
-        reply
+        outcomes
+            .into_iter()
+            .map(|(delay, outcome)| {
+                (
+                    delay,
+                    QueryReply {
+                        generation,
+                        source,
+                        outcome,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn history_matches(&self, query: &str, limit: usize) -> QueryData {
+        QueryData::History(
+            self.history
+                .iter()
+                .filter(|entry| entry.command.contains(query))
+                .take(limit)
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// Splits the walk into streamed batches; only the last one is `done`.
+    fn file_walk_batches(&self, limit: usize) -> Vec<(Micros, Result<QueryData, QueryError>)> {
+        let truncated = self.files.len() > limit;
+        let walked = self.files.get(..limit).unwrap_or(&self.files);
+        let batches = self.file_batches.max(1);
+        let per_batch = walked.len().div_ceil(batches).max(1);
+        let mut chunks: Vec<&[FileEntry]> = walked.chunks(per_batch).collect();
+        if chunks.is_empty() {
+            chunks.push(&[]);
+        }
+        let last = chunks.len().saturating_sub(1);
+        let mut delay = Micros(0);
+        let mut out = Vec::with_capacity(chunks.len());
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let done = index == last;
+            out.push((
+                delay,
+                Ok(QueryData::Files {
+                    entries: chunk.to_vec(),
+                    done,
+                    truncated: done && truncated,
+                }),
+            ));
+            delay = Micros(delay.0.saturating_add(self.file_batch_interval.0));
+        }
+        out
     }
 }
 
@@ -273,6 +359,39 @@ pub struct DispatchRecord {
     pub term_modes: TerminalModes,
     /// Whether the virtual terminal shows the alternate screen after the effects ran.
     pub term_alt_screen: bool,
+    /// Prompt UI state before the event.
+    pub ui_before: UiSnapshot,
+    /// Prompt UI state after the event.
+    pub ui_after: UiSnapshot,
+}
+
+/// Editor, overlay, and recall state captured around every dispatch (I7, I8, I14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiSnapshot {
+    /// Visible editor text.
+    pub editor: String,
+    /// Kind of the open overlay, if any.
+    pub overlay: Option<OverlayKind>,
+    /// Open generation of the `Files` walk while a `Files` overlay is open.
+    pub files_walk: Option<Generation>,
+    /// Whether the Up-key recall drawer is open.
+    pub recall_open: bool,
+}
+
+impl UiSnapshot {
+    /// Captures `deck`'s current editor, overlay, and recall state.
+    #[must_use]
+    pub fn capture(deck: &Deck) -> Self {
+        let overlay = deck.overlay();
+        Self {
+            editor: deck.editor_text().to_owned(),
+            overlay: overlay.map(zdeck_core::overlay::OverlayState::kind),
+            files_walk: overlay
+                .filter(|o| o.kind() == OverlayKind::Files)
+                .map(zdeck_core::overlay::OverlayState::open_generation),
+            recall_open: deck.recall().is_some(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -302,6 +421,7 @@ pub struct SimWorld {
     pub providers: FakeProviders,
     /// Simulator configuration.
     pub config: SimConfig,
+    committed_theme: String,
     seed: u64,
     deliveries: BTreeMap<(Micros, u64), Event>,
     delivery_counter: u64,
@@ -324,10 +444,8 @@ impl SimWorld {
     /// Like [`SimWorld::new`] (seed-derived nonce) but with explicit simulator knobs.
     #[must_use]
     pub fn with_sim_config(seed: u64, size: Size, config: SimConfig) -> Self {
-        let mut nonce_rng = SimRng::new(seed ^ 0x6e6f_6e63_655f_7a64);
-        let nonce = format!("{:016x}{:016x}", nonce_rng.next_u64(), nonce_rng.next_u64());
         let deck_config = DeckConfig {
-            session_nonce: nonce,
+            session_nonce: seed_nonce(seed),
             ..DeckConfig::default()
         };
         Self::with_config(seed, size, deck_config, config)
@@ -337,9 +455,11 @@ impl SimWorld {
     #[must_use]
     pub fn with_config(seed: u64, size: Size, deck_config: DeckConfig, config: SimConfig) -> Self {
         let nonce = deck_config.session_nonce.clone();
+        let committed_theme = deck_config.active_theme.clone();
         Self {
+            presenter: Presenter::new(theme_named(&committed_theme), size),
             deck: Deck::new(deck_config, size),
-            presenter: Presenter::new(Theme::default_ansi(), size),
+            committed_theme,
             vterm: VirtualTerminal::with_nonce(size, config.scrollback_len, &nonce),
             zsh: FakeZsh::with_config(nonce, config.zsh.clone()),
             rng: SimRng::new(seed),
@@ -355,6 +475,12 @@ impl SimWorld {
             dispatches: Vec::new(),
             exit_code: None,
         }
+    }
+
+    /// Returns the theme most recently committed through `F2` (or the initial one).
+    #[must_use]
+    pub fn committed_theme(&self) -> &str {
+        &self.committed_theme
     }
 
     /// Returns the seed this world was created with.
@@ -520,16 +646,37 @@ impl SimWorld {
         }
     }
 
+    /// Like [`SimWorld::step_event`], but runs `tamper` on the deck and its
+    /// effects right after `Deck::handle`, before the effects execute.
+    ///
+    /// This is a fault-injection hook for invariant sensitivity tests: it lets
+    /// a test forge a misbehaving dispatch (for example, an editor edit during
+    /// a provider reply) and prove the checkers flag it.
+    pub fn step_event_tampered(
+        &mut self,
+        event: Event,
+        tamper: impl FnOnce(&mut Deck, &mut Vec<Effect>),
+    ) {
+        self.dispatch_with(event, tamper);
+        self.settle();
+    }
+
     fn dispatch(&mut self, event: Event) {
+        self.dispatch_with(event, |_, _| {});
+    }
+
+    fn dispatch_with(&mut self, event: Event, tamper: impl FnOnce(&mut Deck, &mut Vec<Effect>)) {
         let at = self.now();
         let trace_index = self.trace.len();
         let mode_before = self.deck.mode();
+        let ui_before = UiSnapshot::capture(&self.deck);
         self.trace.push(TraceEntry::Event {
             at,
             event: event.clone(),
         });
         let mut effects = Vec::new();
         self.deck.handle(event, &mut effects);
+        tamper(&mut self.deck, &mut effects);
         for effect in effects {
             self.trace.push(TraceEntry::Effect {
                 at,
@@ -545,6 +692,8 @@ impl SimWorld {
             desired_height: self.deck.view().desired_height,
             term_modes: self.vterm.modes(),
             term_alt_screen: self.vterm.in_alt_screen(),
+            ui_before,
+            ui_after: UiSnapshot::capture(&self.deck),
         });
     }
 
@@ -584,19 +733,23 @@ impl SimWorld {
                         .saturating_add(self.providers.latency.0)
                         .saturating_add(jitter.0),
                 );
-                let reply = self.providers.reply_for(request);
-                self.push_delivery(at, Event::Query(reply));
+                for (delay, reply) in self.providers.replies_for(request) {
+                    self.push_delivery(Micros(at.0.saturating_add(delay.0)), Event::Query(reply));
+                }
             }
             Effect::CancelQueries { before } => {
                 self.providers.record_cancel(before);
-                self.deliveries
-                    .retain(|_, event| !matches!(event, Event::Query(r) if r.generation < before));
+                self.cancel_deliveries(|r| r.generation < before);
             }
-            Effect::CancelSource(source) => {
-                self.deliveries
-                    .retain(|_, event| !matches!(event, Event::Query(r) if r.source == source));
+            Effect::CancelSource(source) => self.cancel_deliveries(|r| r.source == source),
+            Effect::PreviewTheme(name) => self.presenter.set_theme(theme_named(&name)),
+            Effect::CommitTheme(name) => {
+                self.presenter.set_theme(theme_named(&name));
+                self.committed_theme = name;
             }
-            Effect::PreviewTheme(_) | Effect::CommitTheme(_) | Effect::RevertTheme => {}
+            Effect::RevertTheme => {
+                self.presenter.set_theme(theme_named(&self.committed_theme));
+            }
             Effect::SetTimer { id, after } => {
                 self.timers.set(id, Micros(now.0.saturating_add(after.0)));
             }
@@ -607,6 +760,17 @@ impl SimWorld {
                 }
             }
         }
+    }
+
+    /// Drops queued provider replies matching `cancelled`, except that with
+    /// [`FakeProviders::late_reply_one_in`] some survive as late replies.
+    fn cancel_deliveries(&mut self, cancelled: impl Fn(&QueryReply) -> bool) {
+        let one_in = self.providers.late_reply_one_in;
+        let rng = &mut self.rng;
+        self.deliveries.retain(|_, event| match event {
+            Event::Query(reply) if cancelled(reply) => one_in > 0 && rng.gen_bool(1, one_in),
+            _ => true,
+        });
     }
 
     fn present(&mut self, op: &PresentOp) {
@@ -745,6 +909,19 @@ impl SimWorld {
             None => Some(common),
         }
     }
+}
+
+/// Derives the 128-bit hex session nonce used for `seed`.
+#[must_use]
+pub fn seed_nonce(seed: u64) -> String {
+    let mut nonce_rng = SimRng::new(seed ^ 0x6e6f_6e63_655f_7a64);
+    format!("{:016x}{:016x}", nonce_rng.next_u64(), nonce_rng.next_u64())
+}
+
+/// Resolves a theme name like the reactor: presets by name, anything else
+/// (`auto`, unknown names) falls back to the default ANSI theme.
+fn theme_named(name: &str) -> Theme {
+    Theme::preset(name).unwrap_or_else(Theme::default_ansi)
 }
 
 /// Stable 64-bit FNV-1a hash (independent of the Rust standard library's hasher).
