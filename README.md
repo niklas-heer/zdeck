@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <strong>A fast inline IDE interface for your real Zsh session.</strong><br>
-  Keep your <code>.zshrc</code>, aliases, functions, hooks, and full-screen terminal apps.<br>
+  <strong>A fast inline IDE interface for your real Zsh or Bash session.</strong><br>
+  Keep your <code>.zshrc</code> or <code>.bashrc</code>, aliases, functions, hooks, and full-screen terminal apps.<br>
   Get live completions, Up-key history recall, fuzzy file search, Omarchy themes, and a terminal settings UI.
 </p>
 
@@ -33,11 +33,12 @@ Most modern shells ask you to leave Zsh behind and rewrite your setup. Plain Zsh
 
 Every hot path runs in compiled Rust with zero async runtime overhead and lazy Zsh `compinit` (deferred until the first `compadd` completion). Measured on Linux `x86_64` with the stripped release binary:
 
-| Metric | zdeck v0.2 | Notes |
+| Metric | zdeck v0.3 | Notes |
 | --- | ---: | --- |
-| Cold boot to first prompt | **6.5 ms** | Median of 10 runs (6.2 ms min) with clean `.zshrc` |
-| Stripped binary size | **2.80 MiB** | 8.1× smaller than IRIS (22.72 MiB) |
-| Idle memory (RSS) | **5.32 MiB** | 4.4× less RAM than IRIS (23.59 MiB) |
+| Cold boot to first prompt (Zsh) | **6.9 ms** | Median of 10 runs (6.4 ms min) with clean `.zshrc` |
+| Cold boot to first prompt (Bash 5.3) | **36.9 ms** | Median of 10 runs (35.0 ms min) with `--shell bash` |
+| Stripped binary size | **2.86 MiB** | 8× smaller than IRIS (22.72 MiB) |
+| Idle memory (RSS) | **5.40 MiB** | 4.4× less RAM than IRIS (23.59 MiB) |
 | Keystroke to ANSI frame | **64.4 µs** | 67.9 µs p95 (~15,000 FPS) |
 | Live command-validity highlight | **15.2 µs** | 15.6 µs p95 across 5,000 commands in `$PATH` |
 | History recall ranking (500 rows) | **86.5 µs** | 91.4 µs p95 (`Up` history mode) |
@@ -113,13 +114,28 @@ Every overlay (`Ctrl-T`, `Ctrl-R`, `Alt-C`, `F2`) uses one multi-token `nucleo-m
 - **Clean scrollback.** Submitted commands collapse to `❯ command` with no right-side clutter.
 - **Safe fallback.** Start plain Zsh at any time with `zdeck --native`.
 
+### First-class Zsh and tiered Bash support (Bash 3.2 through 5.3+)
+
+`zdeck` defaults to Zsh with zero changes to its startup or behavior. Pass `--shell bash`, `--shell auto` (follows `$SHELL`), `--bash /path/to/bash`, or set `shell = "bash"` in `config.toml` (or `zdeck settings`) to wrap Bash instead.
+
+Bash support works on every version from stock macOS `/bin/bash` 3.2 up through Bash 5.3+ and progressively unlocks more capabilities on newer versions:
+
+| Tier | Bash version | Capabilities |
+| --- | --- | --- |
+| Tier 1 | 3.2 – 4.2 (inc. macOS `/bin/bash`) | Full inline IDE editor, live validity, command tags, `COMPREPLY` completion, Carapace/Cobra/Atuin/Zoxide, `Up` recall, `Ctrl-T`, `Ctrl-R`, `Alt-C`, `F2`, `[abbr]`, `Alt-.`, zero leaked FIFO FDs |
+| Tier 2 | 4.3+ | Unlocks lossless typeahead recovery (`READLINE_LINE`) |
+| Tier 3 | 5.0+ | Unlocks microsecond command durations (`$EPOCHREALTIME`) and Bash 5.0 syntax precheck |
+| Tier 4 | 5.1+ | Unlocks native `PROMPT_COMMAND` array chaining |
+
+Run `zdeck doctor --shell bash` to inspect your installed Bash version, active tier, and unlocked capabilities. See [docs/bash.md](docs/bash.md) for details.
+
 ### Ecosystem integrations
 
-`zdeck` needs only `zsh` on your `PATH`. Optional tools turn on automatically when present:
+`zdeck` needs only `zsh` or `bash` on your `PATH`. Optional tools turn on automatically when present:
 
 | Tool | Required | What it adds |
 | --- | --- | --- |
-| `zsh` | Yes | Persistent shell, `.zshrc`, aliases, functions, `$PATH` commands, job control, and live `compadd` |
+| `zsh` or `bash` | Yes (one) | Persistent shell, `.zshrc`/`.bashrc`, aliases, functions, `$PATH` commands, job control, and live `compadd`/`COMPREPLY` |
 | `carapace` | Optional | Subcommand, flag, and value completions with descriptions and usage info |
 | Cobra CLIs | Optional | Binary-inspected, trust-checked `__complete` completions on explicit `Tab` |
 | `atuin` | Optional | Cross-session history search (`Ctrl-R`), recall enrichment (`Up`), relative ages, and cwd-aware ghost text |
@@ -179,15 +195,16 @@ Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](h
 
 | Command or flag | Effect |
 | --- | --- |
-| `zdeck` | Start the interactive flight deck wrapping your Zsh session |
-| `-l`, `--login` | Start Zsh as a login shell |
+| `zdeck` | Start the interactive flight deck wrapping your Zsh (or configured) session |
+| `-l`, `--login` | Start the wrapped shell as a login shell |
+| `--shell <auto\|zsh\|bash\|path>` | Select Zsh, Bash, `auto` (from `$SHELL`), or a specific shell path |
+| `--zsh <path>` / `--bash <path>` | Explicitly select a `zsh` or `bash` executable path |
 | `--theme <name\|path>` | Pick `auto`, `omarchy`, any built-in preset, or a TOML theme file |
-| `--native` | Run plain Zsh with no `zdeck` hooks (raw passthrough) |
+| `--native` | Run the resolved shell with no `zdeck` hooks (raw passthrough) |
 | `--config <path>` | Load a specific config file instead of the default path |
-| `--zsh <path>` | Use a specific `zsh` executable instead of searching `PATH` |
 | `zdeck settings` | Open the interactive terminal settings UI with live preview |
 | `zdeck themes` | List built-in color themes (with swatches on color TTYs, plain names when piped) |
-| `zdeck doctor [--json]` | Check `zsh`, optional tools, Omarchy theme detection, terminal variables, and config health |
+| `zdeck doctor [--shell ...] [--json]` | Check active shell, Bash version/tier, optional tools, Omarchy theme, and config health |
 | `zdeck version` | Print the installed version |
 
 ## Everyday keys
@@ -219,6 +236,7 @@ See [docs/keybindings.md](docs/keybindings.md) for the complete keybinding refer
 Edit settings interactively with `zdeck settings`, switch themes live with `F2`, or edit `$XDG_CONFIG_HOME/zdeck/config.toml` directly:
 
 ```toml
+shell = "zsh"             # "zsh" (default), "bash", "auto" (follows $SHELL), or a shell path
 theme = "auto"            # "auto", "omarchy", any built-in preset, or a TOML file path
 up_key_mode = "search"    # "search" (History Recall drawer) or "cycle" (inline only)
 icons = true              # true = Nerd Font glyphs, false = portable Unicode
@@ -261,7 +279,8 @@ Three verification suites guard every change across 14 formal invariants (I1–I
 
 ### Documentation
 
-- [docs/architecture.md](docs/architecture.md): crate boundaries, headless ZLE protocol, and rendering model
+- [docs/bash.md](docs/bash.md): tiered Bash 3.2–5.3+ support, macOS `/bin/bash`, and compatibility notes
+- [docs/architecture.md](docs/architecture.md): crate boundaries, Zsh/Bash bridge protocols, and rendering model
 - [docs/keybindings.md](docs/keybindings.md): complete key reference
 - [docs/configuration.md](docs/configuration.md): config file, Omarchy live reload, custom themes, and `zdeck doctor`
 - [decisions/](decisions/): accepted architecture decisions in [vrdx](https://github.com/niklas-heer/vrdx) format
