@@ -296,7 +296,10 @@ fn boot_emits_state_end_and_ready_with_nonce() {
     let (shell, state) = Shell::boot(no_user_files);
     assert_eq!(state.seq, Seq(1));
     assert_eq!(state.exit_code, 0);
-    assert_eq!(state.cwd, shell.home().to_str().unwrap());
+    assert_eq!(
+        fs::canonicalize(&state.cwd).unwrap(),
+        fs::canonicalize(shell.home()).unwrap()
+    );
     assert_eq!(state.jobs, 0);
     assert_eq!(state.venv, None);
     assert!(state.names_stamp >= 1);
@@ -497,7 +500,7 @@ fn nonce_and_control_fds_do_not_reach_children() {
     let (mut shell, _) = Shell::boot(no_user_files);
     let home = shell.home().to_path_buf();
     let (_, end, _) = shell.run(&format!(
-        "env > {0}/env.txt; ls -l /proc/self/fd/ > {0}/fds.txt",
+        "env > {0}/env.txt; if [ -d /proc/self/fd ]; then ls -l /proc/self/fd/; else lsof -p $$ 2>/dev/null || ls -l /dev/fd/; fi > {0}/fds.txt",
         home.display()
     ));
     assert_eq!(end.args[1], "0");
@@ -508,8 +511,13 @@ fn nonce_and_control_fds_do_not_reach_children() {
     assert!(!env.contains("ZDECK_USER_ZDOTDIR"));
     assert!(!env.contains("ZDOTDIR="), "shim ZDOTDIR leaked: {env}");
     let fds = fs::read_to_string(home.join("fds.txt")).unwrap();
-    let runtime = shell.runtime.root().to_str().unwrap().to_owned();
-    assert!(!fds.contains(&runtime), "control fd leaked: {fds}");
+    let runtime = fs::canonicalize(shell.runtime.root())
+        .unwrap_or_else(|_| shell.runtime.root().to_path_buf());
+    assert!(
+        !fds.contains(shell.runtime.root().to_str().unwrap())
+            && !fds.contains(runtime.to_str().unwrap()),
+        "control fd leaked: {fds}"
+    );
     assert!(!fds.contains("pipe:"), "pipe fd leaked: {fds}");
 }
 
