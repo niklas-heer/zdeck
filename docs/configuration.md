@@ -55,12 +55,13 @@ completion_debounce_ms = 60
 
 ## Themes
 
-The `theme` key takes a preset name or a file path. `zdeck` resolves it in this order:
+The `theme` key takes a preset name or a file path. Run `zdeck themes` to list built-in presets, or pass `--theme <name|path>` on the command line to override `config.toml` for one session. `zdeck` resolves the active theme in this order:
 
-1. If `NO_COLOR` is set, use the monochrome theme. The `theme` value is ignored.
-2. If `theme` is unset, use `default`.
-3. If `theme` matches a preset name exactly, use that preset.
-4. Otherwise, read `theme` as a path to a TOML theme file.
+1. If `NO_COLOR` is set, use the monochrome theme. `--theme` and `config.toml` are ignored.
+2. If `--theme <name|path>` is passed on the command line, use that value.
+3. Otherwise, if `theme` is set in `config.toml`, use that value.
+4. If neither is set, use `default`.
+5. If the value matches a preset name exactly, use that preset. Otherwise, read it as a path to a TOML theme file.
 
 If the path cannot be read or the file is not valid, `zdeck` uses the default theme. `zdeck doctor` reports the error.
 
