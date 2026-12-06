@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -40,15 +41,21 @@ struct Terminal {
     carry: Vec<u8>,
     /// Number of `CSI 6n` queries answered.
     cpr_answered: usize,
+    /// Whether `CSI 6n` queries get a reply, like a terminal that supports DSR.
+    answer_cpr: bool,
+    /// Number of `CSI 6n` queries seen, answered or not.
+    cpr_seen: usize,
 }
 
 impl Terminal {
-    fn new(rows: u16, cols: u16) -> Self {
+    fn new(rows: u16, cols: u16, answer_cpr: bool) -> Self {
         Self {
             parser: vt100::Parser::new(rows, cols, SCROLLBACK),
             raw: Vec::new(),
             carry: Vec::new(),
             cpr_answered: 0,
+            answer_cpr,
+            cpr_seen: 0,
         }
     }
 
@@ -64,6 +71,11 @@ impl Terminal {
             let end = at.saturating_add(CPR_QUERY.len());
             let (head, tail) = rest.split_at(end.min(rest.len()));
             self.parser.process(head);
+            self.cpr_seen = self.cpr_seen.saturating_add(1);
+            rest = tail;
+            if !self.answer_cpr {
+                continue;
+            }
             let (row, col) = self.parser.screen().cursor_position();
             replies.push(
                 format!(
@@ -74,7 +86,6 @@ impl Terminal {
                 .into_bytes(),
             );
             self.cpr_answered = self.cpr_answered.saturating_add(1);
-            rest = tail;
         }
         // Hold back a trailing partial query so a split `ESC [ 6 n` is still answered
         // with the cursor as it stands once the query is complete.
@@ -103,6 +114,31 @@ fn partial_suffix(haystack: &[u8], needle: &[u8]) -> usize {
         .unwrap_or(0)
 }
 
+/// See [`Session::history_text`].
+fn history_of(terminal: &Mutex<Terminal>) -> String {
+    let mut term = lock(terminal);
+    term.parser.set_scrollback(usize::MAX);
+    let (rows, cols) = term.parser.screen().size();
+    let depth = term.parser.screen().scrollback().min(usize::from(rows));
+    term.parser.set_scrollback(depth);
+    let mut lines: Vec<String> = term
+        .parser
+        .screen()
+        .rows(0, cols)
+        .take(depth)
+        .map(|row| row.trim_end().to_owned())
+        .collect();
+    term.parser.set_scrollback(0);
+    lines.extend(
+        term.parser
+            .screen()
+            .rows(0, cols)
+            .map(|row| row.trim_end().to_owned()),
+    );
+    drop(term);
+    lines.join("\n")
+}
+
 /// Configures and spawns a [`Session`].
 #[derive(Debug, Clone)]
 pub struct SessionBuilder {
@@ -113,6 +149,8 @@ pub struct SessionBuilder {
     zdotdir: Option<PathBuf>,
     prompt_suffix: String,
     env: Vec<(OsString, OsString)>,
+    cwd: Option<PathBuf>,
+    answer_cpr: bool,
 }
 
 impl Default for SessionBuilder {
@@ -125,6 +163,8 @@ impl Default for SessionBuilder {
             zdotdir: None,
             prompt_suffix: DEFAULT_PROMPT_SUFFIX.to_owned(),
             env: Vec::new(),
+            cwd: None,
+            answer_cpr: true,
         }
     }
 }
@@ -173,6 +213,21 @@ impl SessionBuilder {
         self
     }
 
+    /// Starts `zdeck` in `path`, relative to the temporary `$HOME`, instead of `$HOME`.
+    #[must_use]
+    pub fn cwd(mut self, path: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(path.into());
+        self
+    }
+
+    /// Leaves `CSI 6n` cursor position queries unanswered, like a terminal without
+    /// DSR support, so `zdeck` must fall back on its cursor query timeout.
+    #[must_use]
+    pub const fn disable_cpr(mut self) -> Self {
+        self.answer_cpr = false;
+        self
+    }
+
     /// Spawns `zdeck` in a fresh outer PTY with an isolated temporary home.
     ///
     /// # Errors
@@ -218,7 +273,11 @@ impl SessionBuilder {
         for (key, value) in &self.env {
             cmd.env(key, value);
         }
-        cmd.cwd(home.path());
+        let cwd = self
+            .cwd
+            .as_ref()
+            .map_or_else(|| home.path().to_path_buf(), |dir| home.path().join(dir));
+        cmd.cwd(cwd);
         let child = pty
             .slave
             .spawn_command(cmd)
@@ -234,7 +293,11 @@ impl SessionBuilder {
                 .take_writer()
                 .map_err(|error| pty_error("take writer", error))?,
         ));
-        let terminal = Arc::new(Mutex::new(Terminal::new(self.rows, self.cols)));
+        let terminal = Arc::new(Mutex::new(Terminal::new(
+            self.rows,
+            self.cols,
+            self.answer_cpr,
+        )));
         let pump = spawn_pump(reader, Arc::clone(&terminal), Arc::clone(&writer))?;
         Ok(Session {
             child,
@@ -327,33 +390,14 @@ impl Session {
             .collect()
     }
 
-    /// Every line in scrollback followed by the visible screen, right-trimmed.
+    /// The last scrollback lines followed by the visible screen, right-trimmed.
+    ///
+    /// `vt100` 0.15 can only page back one screen height: a scrollback offset larger
+    /// than the row count underflows inside `Grid::visible_rows`. So this returns at
+    /// most one screen of scrollback above the visible rows.
     #[must_use]
     pub fn history_text(&self) -> String {
-        let mut term = lock(&self.terminal);
-        term.parser.set_scrollback(usize::MAX);
-        let depth = term.parser.screen().scrollback();
-        let (rows, cols) = term.parser.screen().size();
-        let rows = usize::from(rows);
-        let mut lines: Vec<String> = Vec::new();
-        let mut offset = depth;
-        loop {
-            term.parser.set_scrollback(offset);
-            // The window at `offset` starts at absolute line `depth - offset`.
-            let first = depth.saturating_sub(offset);
-            for (index, row) in term.parser.screen().rows(0, cols).enumerate() {
-                if first.saturating_add(index) >= lines.len() {
-                    lines.push(row.trim_end().to_owned());
-                }
-            }
-            if offset == 0 {
-                break;
-            }
-            offset = offset.saturating_sub(rows);
-        }
-        term.parser.set_scrollback(0);
-        drop(term);
-        lines.join("\n")
+        history_of(&self.terminal)
     }
 
     /// The cursor position as zero-based `(row, col)`.
@@ -394,6 +438,48 @@ impl Session {
     #[must_use]
     pub fn cpr_answered(&self) -> usize {
         lock(&self.terminal).cpr_answered
+    }
+
+    /// Number of `CSI 6n` queries `zdeck` has sent, answered or not.
+    #[must_use]
+    pub fn cpr_seen(&self) -> usize {
+        lock(&self.terminal).cpr_seen
+    }
+
+    /// The process ID of the `zdeck` child, while it is known.
+    #[must_use]
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
+    /// Sends `signal` (a `kill(1)` name such as `TERM`) to the `zdeck` child.
+    ///
+    /// # Errors
+    /// Returns an error when the PID is unknown or `kill` fails.
+    pub fn send_signal(&self, signal: &str) -> Result<(), E2eError> {
+        let pid = self
+            .child_pid()
+            .ok_or_else(|| pty_error("send_signal", "zdeck PID unknown"))?;
+        let status = Command::new("kill")
+            .arg(format!("-{signal}"))
+            .arg(pid.to_string())
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(pty_error(
+                "send_signal",
+                format!("kill -{signal} {pid}: {status}"),
+            ))
+        }
+    }
+
+    /// Sends `SIGTERM` to the `zdeck` child.
+    ///
+    /// # Errors
+    /// Returns an error when the PID is unknown or `kill` fails.
+    pub fn send_sigterm(&self) -> Result<(), E2eError> {
+        self.send_signal("TERM")
     }
 
     /// Writes raw input bytes, as if typed into the outer terminal.
@@ -613,7 +699,7 @@ mod tests {
 
     #[test]
     fn answers_split_cursor_queries_with_parser_cursor() {
-        let mut term = Terminal::new(5, 20);
+        let mut term = Terminal::new(5, 20, true);
         assert_eq!(term.feed(b"ab\x1b["), Vec::<Vec<u8>>::new());
         assert_eq!(term.feed(b"6nxyz"), vec![b"\x1b[1;3R".to_vec()]);
         assert_eq!(term.parser.screen().contents(), "abxyz");
@@ -622,6 +708,27 @@ mod tests {
             vec![b"\x1b[2;2R".to_vec(), b"\x1b[2;2R".to_vec()]
         );
         assert_eq!(term.cpr_answered, 3);
+    }
+
+    #[test]
+    fn disabled_cpr_counts_queries_without_replying() {
+        let mut term = Terminal::new(5, 20, false);
+        assert_eq!(term.feed(b"ab\x1b[6ncd\x1b["), Vec::<Vec<u8>>::new());
+        assert_eq!(term.feed(b"6n"), Vec::<Vec<u8>>::new());
+        assert_eq!(term.parser.screen().contents(), "abcd");
+        assert_eq!((term.cpr_seen, term.cpr_answered), (2, 0));
+    }
+
+    #[test]
+    fn history_survives_scrollback_deeper_than_the_screen() {
+        let terminal = Arc::new(Mutex::new(Terminal::new(3, 10, true)));
+        let mut text = Vec::new();
+        for n in 0..20 {
+            text.extend_from_slice(format!("line{n}\r\n").as_bytes());
+        }
+        let _ = lock(&terminal).feed(&text);
+        let history = history_of(&terminal);
+        assert_eq!(history, "line15\nline16\nline17\nline18\nline19\n");
     }
 
     #[test]
