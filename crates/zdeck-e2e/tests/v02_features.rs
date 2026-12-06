@@ -141,7 +141,7 @@ fn ctrl_t_fuzzy_file_picker_inserts_quoted_path() {
     );
 
     s.send_bytes(b"cat ").unwrap();
-    wait_buffer(&s, "cat");
+    wait_buffer(&s, "cat ");
     let mark = s.raw_len();
     s.send_bytes(CTRL_T).unwrap();
     s.wait_for_screen_contains("Files", T).unwrap();
@@ -155,7 +155,7 @@ fn ctrl_t_fuzzy_file_picker_inserts_quoted_path() {
 
     // A hyphen-leading name is inserted as `./-weird.txt`, never as a flag.
     s.send_bytes(b"cat ").unwrap();
-    wait_buffer(&s, "cat");
+    wait_buffer(&s, "cat ");
     let mark = s.raw_len();
     s.send_bytes(CTRL_T).unwrap();
     s.wait_for_screen_contains("Files", T).unwrap();
@@ -231,7 +231,7 @@ fn alt_dot_inserts_last_argument() {
     let s = boot(Session::builder());
     run(&s, "echo first_arg unique_last_arg");
     s.send_bytes(b"echo ").unwrap();
-    wait_buffer(&s, "echo");
+    wait_buffer(&s, "echo ");
     s.send_bytes(ALT_DOT).unwrap();
     wait_buffer(&s, "echo unique_last_arg");
     enter(&s);

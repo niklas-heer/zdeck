@@ -640,7 +640,7 @@ impl Session {
         rows.get(usize::from(row)).is_some_and(|line| {
             let left: String = line.chars().take(usize::from(col)).collect();
             let padded = format!("{left:<width$}", width = usize::from(col));
-            padded.ends_with(text) || left.ends_with(text.trim_end())
+            padded.ends_with(text) || left.trim_end().ends_with(text.trim_end())
         })
     }
 
