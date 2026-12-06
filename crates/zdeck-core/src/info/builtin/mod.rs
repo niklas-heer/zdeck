@@ -1,0 +1,51 @@
+//! Built-in, zero-I/O knowledge base of everyday developer commands.
+//!
+//! Every entry is a `&'static` [`CommandSpec`] so lookups never allocate or
+//! touch the filesystem. Live provider metadata (for example Carapace) takes
+//! precedence over these tables in [`build_info_view`](super::build_info_view);
+//! the tables make the info panel useful out of the box when no provider
+//! answered yet.
+
+mod cargo;
+mod containers;
+mod git;
+mod shell;
+mod tools;
+
+use super::spec::CommandSpec;
+
+/// All built-in top-level command specs.
+pub static BUILTIN_SPECS: &[&CommandSpec] = &[
+    &git::GIT,
+    &cargo::CARGO,
+    &containers::DOCKER,
+    &containers::KUBECTL,
+    &tools::RG,
+    &tools::FD,
+    &tools::CURL,
+    &tools::SSH,
+    &tools::TAR,
+    &tools::RSYNC,
+    &tools::FIND,
+    &tools::SYSTEMCTL,
+    &tools::TMUX,
+    &tools::GH,
+    &tools::MISE,
+    &tools::JQ,
+    &shell::CD,
+    &shell::EXPORT,
+    &shell::CHMOD,
+    &shell::LN,
+];
+
+/// Looks up the built-in spec for a top-level command name such as `"git"`.
+///
+/// Accepts a path (`/usr/bin/git`) and matches on its final component.
+#[must_use]
+pub fn lookup(command: &str) -> Option<&'static CommandSpec> {
+    let name = command.rsplit('/').next().unwrap_or(command);
+    BUILTIN_SPECS
+        .iter()
+        .copied()
+        .find(|spec| spec.is_named(name))
+}
