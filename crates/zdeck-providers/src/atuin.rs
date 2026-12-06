@@ -113,6 +113,12 @@ impl AtuinProvider {
         // a stale value there breaks `--cwd` lookups. Drop it so atuin uses the real
         // working directory; an explicit `with_env("PWD", _)` still wins.
         command.env_remove("PWD");
+        // Atuin 18.25+ refuses to run `atuin search` when `$ATUIN_SESSION` is unset,
+        // which is the normal state in `zdeck`'s parent process when launched by a
+        // terminal emulator before the child Zsh runs `atuin init zsh`.
+        if std::env::var_os("ATUIN_SESSION").is_none() {
+            command.env("ATUIN_SESSION", "zdeck");
+        }
         for (key, val) in &self.env {
             command.env(key, val);
         }

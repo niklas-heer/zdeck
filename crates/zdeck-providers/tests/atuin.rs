@@ -554,3 +554,26 @@ fn real_atuin_ghost_and_search_round_trip() {
         .collect();
     assert_eq!(echoes, vec!["echo hello"], "duplicates must collapse");
 }
+
+#[cfg(unix)]
+#[test]
+fn supplies_non_empty_atuin_session_to_child() {
+    let _guard = spawn_guard();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = write_script(
+        dir.path(),
+        "atuin",
+        r#"if [ -z "${ATUIN_SESSION:-}" ]; then
+  echo "missing ATUIN_SESSION" >&2
+  exit 1
+fi
+printf '0\t1ms\t/work\techo session_ok\000'"#,
+    );
+    let provider = AtuinProvider::new().with_binary(script);
+    let reply = provider.run(&search_request("session", 5), &CancelToken::new());
+    let Ok(QueryData::History(entries)) = reply.outcome else {
+        panic!("expected history reply, got {:?}", reply.outcome);
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].command, "echo session_ok");
+}
