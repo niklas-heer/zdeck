@@ -148,7 +148,7 @@ const fn nerd_font(glyph: Glyph) -> &'static str {
         Glyph::Function => "\u{f0295}",
         Glyph::Flag => "\u{f024}",
         Glyph::History => "\u{f1da}",
-        Glyph::Theme => "\u{f53f}",
+        Glyph::Theme => "\u{e22b}",
         Glyph::Check => "\u{f00c}",
         Glyph::Cross => "\u{f00d}",
         Glyph::Marked => "\u{f14a}",
