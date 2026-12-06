@@ -2,11 +2,19 @@
 
 #![allow(clippy::expect_used)]
 
-// `zdeck-cli` is a binary crate, so the reactor (and the config module it uses) are
+// `zdeck-cli` is a binary crate, so the reactor (and the modules it uses) are
 // compiled into this test crate directly from their source files.
 #[allow(dead_code)]
 #[path = "../src/config.rs"]
 mod config;
+
+#[allow(dead_code)]
+#[path = "../src/config_write.rs"]
+mod config_write;
+
+#[allow(dead_code)]
+#[path = "../src/theme_watch.rs"]
+mod theme_watch;
 
 #[allow(dead_code)]
 #[path = "../src/reactor.rs"]
@@ -51,6 +59,7 @@ fn help_flags_print_usage() {
             "Usage:",
             "doctor",
             "themes",
+            "settings",
             "--login",
             "--native",
             "--theme <name|path>",
@@ -103,6 +112,23 @@ fn unknown_subcommand_fails() {
     let output = zdeck(&["frobnicate"]);
     assert!(!output.status.success());
     assert!(stderr(&output).contains("frobnicate"));
+}
+
+#[test]
+fn settings_without_a_terminal_fails_cleanly() {
+    let output = zdeck(&["settings"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let err = stderr(&output);
+    assert!(err.contains("zdeck settings"), "stderr: {err}");
+    assert!(err.contains("interactive terminal"), "stderr: {err}");
+    assert!(stdout(&output).is_empty(), "wrote to stdout");
+}
+
+#[test]
+fn settings_rejects_unknown_arguments() {
+    let output = zdeck(&["settings", "--bogus"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(stderr(&output).contains("--bogus"));
 }
 
 #[test]
@@ -196,22 +222,23 @@ fn invalid_theme_file_is_rejected_with_the_parse_error() {
 }
 
 #[test]
-fn themes_lists_every_builtin_preset() {
+fn themes_lists_every_builtin_preset_one_per_line_when_piped() {
     let output = zdeck(&["themes"]);
     assert!(output.status.success(), "{output:?}");
     let text = stdout(&output);
+    let names: Vec<&str> = text.lines().collect();
+    assert_eq!(names.first(), Some(&"auto"), "{text}");
     for name in zdeck_tui::Theme::available_presets() {
         assert!(
-            text.contains(name),
+            names.contains(name),
             "themes output is missing {name}: {text}"
         );
     }
-    for needle in ["--theme", "config.toml", "theme = \"tokyo-night\""] {
-        assert!(
-            text.contains(needle),
-            "themes output is missing {needle}: {text}"
-        );
-    }
+    assert!(
+        names.iter().all(|name| !name.contains(' ')),
+        "piped output is plain names: {text}"
+    );
+    assert!(!text.contains('\x1b'), "no escape codes when piped: {text}");
     assert!(stderr(&output).is_empty(), "stderr: {}", stderr(&output));
 }
 

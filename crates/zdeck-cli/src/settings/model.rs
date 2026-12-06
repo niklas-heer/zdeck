@@ -1,1 +1,1056 @@
 //! Pure settings state and key handling, free of terminal I/O.
+//!
+//! [`Model`] holds the values loaded from `config.toml`, the values being
+//! edited, and the cursor. [`Model::handle_key`] returns a [`Command`] when the
+//! caller must act (save or quit); everything else is a state change the view
+//! renders. Saving produces a [`ConfigPatch`] with only the changed settings.
+
+use std::collections::BTreeMap;
+
+use zdeck_core::{DeckConfig, Key, KeyCode};
+
+use crate::config::{CobraSetting, FileConfig, UpKeySetting, is_abbr_name};
+use crate::config_write::ConfigPatch;
+
+/// Smallest `max_menu_rows` the settings screen offers.
+pub const MENU_ROWS_MIN: u16 = 4;
+/// Largest `max_menu_rows` the settings screen offers.
+pub const MENU_ROWS_MAX: u16 = 16;
+/// `duration_threshold_ms` choices, in milliseconds.
+pub const DURATION_CHOICES: [u64; 4] = [500, 1_000, 2_000, 5_000];
+
+/// A tab of the settings screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    /// Theme, icons, info panel, and menu size.
+    Appearance,
+    /// Keys, completion probes, and the duration badge.
+    Behavior,
+    /// The `[abbr]` table.
+    Abbreviations,
+}
+
+impl Section {
+    /// Every section, in tab order.
+    pub const ALL: [Self; 3] = [Self::Appearance, Self::Behavior, Self::Abbreviations];
+
+    /// Returns the tab title.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Behavior => "Behavior",
+            Self::Abbreviations => "Abbreviations",
+        }
+    }
+
+    /// Returns the next tab, wrapping around.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Appearance => Self::Behavior,
+            Self::Behavior => Self::Abbreviations,
+            Self::Abbreviations => Self::Appearance,
+        }
+    }
+
+    /// Returns the previous tab, wrapping around.
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Appearance => Self::Abbreviations,
+            Self::Behavior => Self::Appearance,
+            Self::Abbreviations => Self::Behavior,
+        }
+    }
+
+    /// Returns the editable fields of a settings section (none for abbreviations).
+    #[must_use]
+    pub const fn fields(self) -> &'static [Field] {
+        match self {
+            Self::Appearance => &[
+                Field::Theme,
+                Field::Icons,
+                Field::InfoPanel,
+                Field::MenuRows,
+            ],
+            Self::Behavior => &[Field::UpKey, Field::Cobra, Field::Duration],
+            Self::Abbreviations => &[],
+        }
+    }
+}
+
+/// One editable setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    /// `theme`.
+    Theme,
+    /// `icons`.
+    Icons,
+    /// `show_info_panel`.
+    InfoPanel,
+    /// `max_menu_rows`.
+    MenuRows,
+    /// `up_key_mode`.
+    UpKey,
+    /// `cobra_complete`.
+    Cobra,
+    /// `duration_threshold_ms`.
+    Duration,
+}
+
+impl Field {
+    /// Returns the row label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Theme => "Theme",
+            Self::Icons => "Icons",
+            Self::InfoPanel => "Info panel",
+            Self::MenuRows => "Menu rows",
+            Self::UpKey => "Up key",
+            Self::Cobra => "Cobra completion",
+            Self::Duration => "Duration badge",
+        }
+    }
+
+    /// Returns whether the value is an on/off toggle (drawn as a pill).
+    #[must_use]
+    pub const fn is_toggle(self) -> bool {
+        matches!(self, Self::Icons | Self::InfoPanel)
+    }
+}
+
+/// Light/dark flavor of a theme choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeTag {
+    /// Designed for dark backgrounds.
+    Dark,
+    /// Designed for light backgrounds.
+    Light,
+    /// Follows the terminal or desktop.
+    Adaptive,
+}
+
+impl ThemeTag {
+    /// Returns the short tag text.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::Adaptive => "live",
+        }
+    }
+}
+
+/// One theme the selector cycles through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThemeChoice {
+    /// Value written to `theme`.
+    pub name: String,
+    /// One-line description.
+    pub subtitle: String,
+    /// Light/dark flavor.
+    pub tag: ThemeTag,
+}
+
+impl ThemeChoice {
+    /// Builds the selector list: `auto`, `omarchy` when available, then every preset.
+    #[must_use]
+    pub fn catalog(omarchy_available: bool) -> Vec<Self> {
+        let infos = zdeck_tui::Theme::preset_infos();
+        zdeck_tui::Theme::available_theme_entries(omarchy_available)
+            .into_iter()
+            .map(|(name, subtitle)| {
+                let tag = infos.iter().find(|info| info.name == name).map_or(
+                    ThemeTag::Adaptive,
+                    |info| {
+                        if info.is_light {
+                            ThemeTag::Light
+                        } else {
+                            ThemeTag::Dark
+                        }
+                    },
+                );
+                Self {
+                    name,
+                    subtitle,
+                    tag,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Every value the settings screen edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Values {
+    /// `theme`.
+    pub theme: String,
+    /// `icons` (Nerd Font glyphs).
+    pub icons: bool,
+    /// `show_info_panel`.
+    pub show_info_panel: bool,
+    /// `max_menu_rows`.
+    pub max_menu_rows: u16,
+    /// `up_key_mode`.
+    pub up_key: UpKeySetting,
+    /// `cobra_complete`.
+    pub cobra: CobraSetting,
+    /// `duration_threshold_ms`.
+    pub duration_ms: u64,
+    /// `[abbr]`.
+    pub abbrs: BTreeMap<String, String>,
+}
+
+impl Values {
+    /// Reads the effective values of a loaded config, filling in defaults.
+    #[must_use]
+    pub fn from_config(config: &FileConfig) -> Self {
+        let mut deck = DeckConfig::default();
+        config.apply_to(&mut deck);
+        Self {
+            theme: config.theme_spec().to_owned(),
+            icons: config.nerd_font_icons(),
+            show_info_panel: deck.show_info_panel,
+            max_menu_rows: deck.max_menu_rows,
+            up_key: config.up_key_setting(),
+            cobra: config.cobra_setting(),
+            duration_ms: deck.duration_threshold_ms,
+            abbrs: config.abbr.clone(),
+        }
+    }
+}
+
+/// Which input of the abbreviation editor has focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorFocus {
+    /// The typed word.
+    Name,
+    /// The text it expands to.
+    Expansion,
+}
+
+/// Inline editor for one `[abbr]` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbbrEditor {
+    /// Typed word.
+    pub name: String,
+    /// Expansion text.
+    pub expansion: String,
+    /// Focused input.
+    pub focus: EditorFocus,
+    /// Name of the entry being edited, `None` when adding.
+    pub original: Option<String>,
+}
+
+/// Feedback line shown above the key bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    /// Settings were saved to this file.
+    Saved(String),
+    /// Something needs attention.
+    Warning(String),
+    /// Neutral information.
+    Info(String),
+}
+
+/// What the caller must do after a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Nothing beyond redrawing.
+    None,
+    /// Persist this patch, then report back with [`Model::on_saved`].
+    Save(ConfigPatch),
+    /// Leave the settings screen.
+    Quit,
+}
+
+/// Settings screen state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Model {
+    themes: Vec<ThemeChoice>,
+    /// Whether `cobra_allowlist` lists any command, which makes `allowlist` selectable.
+    allowlist_available: bool,
+    /// Values as last saved (or loaded).
+    saved: Values,
+    /// Values being edited.
+    values: Values,
+    section: Section,
+    appearance_row: usize,
+    behavior_row: usize,
+    abbr_row: usize,
+    editor: Option<AbbrEditor>,
+    notice: Option<Notice>,
+    /// The next quit key discards unsaved changes.
+    confirm_quit: bool,
+    /// Where the last successful save wrote.
+    saved_to: Option<String>,
+}
+
+impl Model {
+    /// Creates the model for a loaded config and the available theme choices.
+    #[must_use]
+    pub fn new(config: &FileConfig, themes: Vec<ThemeChoice>) -> Self {
+        let values = Values::from_config(config);
+        Self {
+            themes,
+            allowlist_available: !config.allowlist().is_empty(),
+            saved: values.clone(),
+            values,
+            section: Section::Appearance,
+            appearance_row: 0,
+            behavior_row: 0,
+            abbr_row: 0,
+            editor: None,
+            notice: None,
+            confirm_quit: false,
+            saved_to: None,
+        }
+    }
+
+    /// Returns the values being edited.
+    #[must_use]
+    pub const fn values(&self) -> &Values {
+        &self.values
+    }
+
+    /// Returns the theme choices.
+    #[cfg(test)]
+    #[must_use]
+    pub fn themes(&self) -> &[ThemeChoice] {
+        &self.themes
+    }
+
+    /// Returns the active tab.
+    #[must_use]
+    pub const fn section(&self) -> Section {
+        self.section
+    }
+
+    /// Returns the highlighted row of the active tab.
+    #[must_use]
+    pub const fn row(&self) -> usize {
+        match self.section {
+            Section::Appearance => self.appearance_row,
+            Section::Behavior => self.behavior_row,
+            Section::Abbreviations => self.abbr_row,
+        }
+    }
+
+    /// Returns the highlighted field, if the active tab has fields.
+    #[must_use]
+    pub fn selected_field(&self) -> Option<Field> {
+        self.section.fields().get(self.row()).copied()
+    }
+
+    /// Returns the abbreviation editor, while open.
+    #[must_use]
+    pub const fn editor(&self) -> Option<&AbbrEditor> {
+        self.editor.as_ref()
+    }
+
+    /// Returns the feedback line, if any.
+    #[must_use]
+    pub const fn notice(&self) -> Option<&Notice> {
+        self.notice.as_ref()
+    }
+
+    /// Returns `true` when edits are not saved yet.
+    #[must_use]
+    pub fn dirty(&self) -> bool {
+        self.values != self.saved
+    }
+
+    /// Returns the theme choice matching the edited `theme`, if it is not a custom file.
+    #[must_use]
+    pub fn current_theme(&self) -> Option<&ThemeChoice> {
+        self.themes
+            .iter()
+            .find(|choice| choice.name == self.values.theme)
+    }
+
+    /// Returns the text shown for `field`'s value.
+    #[must_use]
+    pub fn value_label(&self, field: Field) -> String {
+        let on_off = |on: bool| if on { "On" } else { "Off" }.to_owned();
+        match field {
+            Field::Theme => self.values.theme.clone(),
+            Field::Icons => if self.values.icons {
+                "Nerd Font"
+            } else {
+                "Unicode"
+            }
+            .to_owned(),
+            Field::InfoPanel => on_off(self.values.show_info_panel),
+            Field::MenuRows => format!("{} rows", self.values.max_menu_rows),
+            Field::UpKey => match self.values.up_key {
+                UpKeySetting::Search => "Search",
+                UpKeySetting::Cycle => "Cycle",
+            }
+            .to_owned(),
+            Field::Cobra => match self.values.cobra {
+                CobraSetting::Explicit => "On Tab",
+                CobraSetting::Off => "Off",
+                CobraSetting::Allowlist => "Allowlist",
+            }
+            .to_owned(),
+            Field::Duration => duration_label(self.values.duration_ms),
+        }
+    }
+
+    /// Returns the help line for `field`, reflecting its current value.
+    #[must_use]
+    pub fn description(&self, field: Field) -> String {
+        match field {
+            Field::Theme => self.current_theme().map_or_else(
+                || "Custom theme file".to_owned(),
+                |choice| choice.subtitle.clone(),
+            ),
+            Field::Icons => if self.values.icons {
+                "Nerd Font glyphs; needs a patched font"
+            } else {
+                "Portable symbols that render in any font"
+            }
+            .to_owned(),
+            Field::InfoPanel => "Command help beside completions (F1 toggles)".to_owned(),
+            Field::MenuRows => "Completion rows visible at once".to_owned(),
+            Field::UpKey => match self.values.up_key {
+                UpKeySetting::Search => "Up opens history filtered by what you typed",
+                UpKeySetting::Cycle => "Up steps through matching history in place",
+            }
+            .to_owned(),
+            Field::Cobra => match self.values.cobra {
+                CobraSetting::Explicit => "Ask trusted Go CLIs for completions on Tab",
+                CobraSetting::Off => "Never run __complete probes",
+                CobraSetting::Allowlist => "Probe only commands in cobra_allowlist",
+            }
+            .to_owned(),
+            Field::Duration => "Show how long commands took past this time".to_owned(),
+        }
+    }
+
+    /// Returns the text a successful quit should print, if any.
+    #[must_use]
+    pub fn exit_message(&self) -> Option<String> {
+        if self.dirty() {
+            return Some("zdeck settings: discarded unsaved changes".to_owned());
+        }
+        self.saved_to
+            .as_ref()
+            .map(|path| format!("zdeck settings: saved to {path}"))
+    }
+
+    /// Handles one key press.
+    pub fn handle_key(&mut self, key: Key) -> Command {
+        if self.editor.is_some() {
+            self.editor_key(key);
+            return Command::None;
+        }
+        let ctrl = key.modifiers.ctrl;
+        let quit_key = matches!(key.code, KeyCode::Escape | KeyCode::Char('q')) && !ctrl;
+        if !quit_key {
+            self.confirm_quit = false;
+        }
+        match key.code {
+            KeyCode::Char('c') if ctrl => Command::Quit,
+            KeyCode::Char('s') if ctrl => self.save(),
+            _ if ctrl => Command::None,
+            _ if quit_key => self.quit(),
+            KeyCode::Char('s') => self.save(),
+            KeyCode::Tab => self.switch_section(self.section.next()),
+            KeyCode::BackTab => self.switch_section(self.section.prev()),
+            KeyCode::Char('1') => self.switch_section(Section::Appearance),
+            KeyCode::Char('2') => self.switch_section(Section::Behavior),
+            KeyCode::Char('3') => self.switch_section(Section::Abbreviations),
+            KeyCode::Up | KeyCode::Char('k') => self.move_row(false),
+            KeyCode::Down | KeyCode::Char('j') => self.move_row(true),
+            _ if self.section == Section::Abbreviations => self.abbr_key(key.code),
+            KeyCode::Left | KeyCode::Char('h') => self.change(false),
+            KeyCode::Right | KeyCode::Char('l' | ' ') | KeyCode::Enter => self.change(true),
+            _ => Command::None,
+        }
+    }
+
+    /// Inserts pasted text into the open abbreviation editor.
+    pub fn paste(&mut self, text: &str) {
+        if let Some(editor) = &mut self.editor {
+            let field = match editor.focus {
+                EditorFocus::Name => &mut editor.name,
+                EditorFocus::Expansion => &mut editor.expansion,
+            };
+            field.extend(text.chars().filter(|c| !c.is_control()));
+        }
+    }
+
+    /// Shows a warning, for example about a config file that failed to load.
+    pub fn warn(&mut self, message: String) {
+        self.notice = Some(Notice::Warning(message));
+    }
+
+    /// Records the outcome of a [`Command::Save`].
+    pub fn on_saved(&mut self, result: Result<String, String>) {
+        match result {
+            Ok(path) => {
+                self.saved = self.values.clone();
+                self.notice = Some(Notice::Saved(path.clone()));
+                self.saved_to = Some(path);
+            }
+            Err(message) => self.notice = Some(Notice::Warning(message)),
+        }
+    }
+
+    /// Returns a patch with every value that differs from the saved one.
+    #[must_use]
+    pub fn patch(&self) -> ConfigPatch {
+        let (old, new) = (&self.saved, &self.values);
+        ConfigPatch {
+            theme: (old.theme != new.theme).then(|| new.theme.clone()),
+            up_key_mode: (old.up_key != new.up_key).then_some(new.up_key),
+            icons: (old.icons != new.icons).then_some(new.icons),
+            cobra_complete: (old.cobra != new.cobra).then_some(new.cobra),
+            show_info_panel: (old.show_info_panel != new.show_info_panel)
+                .then_some(new.show_info_panel),
+            max_menu_rows: (old.max_menu_rows != new.max_menu_rows).then_some(new.max_menu_rows),
+            duration_threshold_ms: (old.duration_ms != new.duration_ms).then_some(new.duration_ms),
+            abbrs: (old.abbrs != new.abbrs).then(|| new.abbrs.clone()),
+        }
+    }
+
+    fn save(&mut self) -> Command {
+        if self.dirty() {
+            Command::Save(self.patch())
+        } else {
+            self.notice = Some(Notice::Info("Nothing to save".to_owned()));
+            Command::None
+        }
+    }
+
+    fn quit(&mut self) -> Command {
+        if self.dirty() && !self.confirm_quit {
+            self.confirm_quit = true;
+            self.notice = Some(Notice::Warning(
+                "Unsaved changes: press Esc again to discard, or s to save".to_owned(),
+            ));
+            return Command::None;
+        }
+        Command::Quit
+    }
+
+    const fn switch_section(&mut self, section: Section) -> Command {
+        self.section = section;
+        Command::None
+    }
+
+    /// Number of rows in the active tab (abbreviations plus the "add" row).
+    fn row_count(&self) -> usize {
+        match self.section {
+            Section::Abbreviations => self.values.abbrs.len().saturating_add(1),
+            section => section.fields().len(),
+        }
+    }
+
+    fn move_row(&mut self, down: bool) -> Command {
+        let last = self.row_count().saturating_sub(1);
+        let row = self.row();
+        let next = match (down, row) {
+            (true, row) if row >= last => 0,
+            (true, row) => row.saturating_add(1),
+            (false, 0) => last,
+            (false, row) => row.saturating_sub(1),
+        };
+        self.set_row(next);
+        Command::None
+    }
+
+    const fn set_row(&mut self, row: usize) {
+        match self.section {
+            Section::Appearance => self.appearance_row = row,
+            Section::Behavior => self.behavior_row = row,
+            Section::Abbreviations => self.abbr_row = row,
+        }
+    }
+
+    /// Steps the highlighted field's value forward or backward.
+    fn change(&mut self, forward: bool) -> Command {
+        let Some(field) = self.selected_field() else {
+            return Command::None;
+        };
+        let values = &mut self.values;
+        match field {
+            Field::Theme => values.theme = step_theme(&self.themes, &values.theme, forward),
+            Field::Icons => values.icons = !values.icons,
+            Field::InfoPanel => values.show_info_panel = !values.show_info_panel,
+            Field::MenuRows => values.max_menu_rows = step_rows(values.max_menu_rows, forward),
+            Field::UpKey => {
+                values.up_key = match values.up_key {
+                    UpKeySetting::Search => UpKeySetting::Cycle,
+                    UpKeySetting::Cycle => UpKeySetting::Search,
+                };
+            }
+            Field::Cobra => {
+                let allowlist =
+                    self.allowlist_available || self.saved.cobra == CobraSetting::Allowlist;
+                values.cobra = step_cobra(values.cobra, allowlist, forward);
+            }
+            Field::Duration => values.duration_ms = step_duration(values.duration_ms, forward),
+        }
+        self.notice = None;
+        Command::None
+    }
+
+    /// Keys on the abbreviations tab: open the editor, or delete an entry.
+    fn abbr_key(&mut self, code: KeyCode) -> Command {
+        let selected = self
+            .values
+            .abbrs
+            .iter()
+            .nth(self.abbr_row)
+            .map(|(name, expansion)| (name.clone(), expansion.clone()));
+        match (code, selected) {
+            (KeyCode::Char('a' | '+'), _)
+            | (KeyCode::Enter | KeyCode::Right | KeyCode::Char(' '), None) => {
+                self.open_editor(None);
+            }
+            (KeyCode::Enter | KeyCode::Right | KeyCode::Char('e'), Some(entry)) => {
+                self.open_editor(Some(entry));
+            }
+            (KeyCode::Char('d' | 'x') | KeyCode::Delete | KeyCode::Backspace, Some((name, _))) => {
+                self.values.abbrs.remove(&name);
+                self.abbr_row = self.abbr_row.min(self.values.abbrs.len());
+                self.notice = Some(Notice::Info(format!("Removed abbreviation '{name}'")));
+            }
+            _ => {}
+        }
+        Command::None
+    }
+
+    fn open_editor(&mut self, entry: Option<(String, String)>) {
+        self.notice = None;
+        self.editor = Some(match entry {
+            Some((name, expansion)) => AbbrEditor {
+                original: Some(name.clone()),
+                name,
+                expansion,
+                focus: EditorFocus::Expansion,
+            },
+            None => AbbrEditor {
+                name: String::new(),
+                expansion: String::new(),
+                focus: EditorFocus::Name,
+                original: None,
+            },
+        });
+    }
+
+    fn editor_key(&mut self, key: Key) {
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        if key.modifiers.ctrl {
+            if key.code == KeyCode::Char('c') {
+                self.editor = None;
+            }
+            return;
+        }
+        let field = match editor.focus {
+            EditorFocus::Name => &mut editor.name,
+            EditorFocus::Expansion => &mut editor.expansion,
+        };
+        match key.code {
+            KeyCode::Escape => self.editor = None,
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                editor.focus = match editor.focus {
+                    EditorFocus::Name => EditorFocus::Expansion,
+                    EditorFocus::Expansion => EditorFocus::Name,
+                };
+            }
+            KeyCode::Enter if editor.focus == EditorFocus::Name => {
+                editor.focus = EditorFocus::Expansion;
+            }
+            KeyCode::Enter => self.commit_editor(),
+            KeyCode::Backspace => {
+                field.pop();
+            }
+            KeyCode::Char(c) if !c.is_control() => field.push(c),
+            _ => {}
+        }
+    }
+
+    /// Validates the editor and stores its entry.
+    fn commit_editor(&mut self) {
+        let Some(editor) = &self.editor else {
+            return;
+        };
+        let name = editor.name.trim().to_owned();
+        let expansion = editor.expansion.trim().to_owned();
+        if !is_abbr_name(&name) {
+            self.notice = Some(Notice::Warning(
+                "An abbreviation is one word without spaces".to_owned(),
+            ));
+            return;
+        }
+        if expansion.is_empty() {
+            self.notice = Some(Notice::Warning("The expansion cannot be empty".to_owned()));
+            return;
+        }
+        if editor.original.as_deref() != Some(name.as_str())
+            && self.values.abbrs.contains_key(&name)
+        {
+            self.notice = Some(Notice::Warning(format!("'{name}' already exists")));
+            return;
+        }
+        if let Some(original) = &editor.original {
+            self.values.abbrs.remove(original);
+        }
+        self.values.abbrs.insert(name.clone(), expansion);
+        self.abbr_row = self
+            .values
+            .abbrs
+            .keys()
+            .position(|key| *key == name)
+            .unwrap_or_default();
+        self.editor = None;
+        self.notice = None;
+    }
+}
+
+/// Formats a duration threshold as `500 ms` or `2 s`.
+#[must_use]
+pub fn duration_label(ms: u64) -> String {
+    if ms >= 1_000 && ms.is_multiple_of(1_000) {
+        format!("{} s", ms / 1_000)
+    } else {
+        format!("{ms} ms")
+    }
+}
+
+/// Returns the theme after (or before) `current`, wrapping around. A custom
+/// theme file steps onto the list's first (or last) entry.
+fn step_theme(themes: &[ThemeChoice], current: &str, forward: bool) -> String {
+    let len = themes.len();
+    let index = themes.iter().position(|choice| choice.name == current);
+    let next = match (index, forward) {
+        (Some(index), true) if index.saturating_add(1) < len => index.saturating_add(1),
+        (_, true) => 0,
+        (Some(0) | None, false) => len.saturating_sub(1),
+        (Some(index), false) => index.saturating_sub(1),
+    };
+    themes
+        .get(next)
+        .map_or_else(|| current.to_owned(), |choice| choice.name.clone())
+}
+
+/// Steps the menu row count within the offered range, wrapping at the ends.
+const fn step_rows(rows: u16, forward: bool) -> u16 {
+    if forward {
+        if rows < MENU_ROWS_MIN || rows >= MENU_ROWS_MAX {
+            MENU_ROWS_MIN
+        } else {
+            rows.saturating_add(1)
+        }
+    } else if rows <= MENU_ROWS_MIN || rows > MENU_ROWS_MAX {
+        MENU_ROWS_MAX
+    } else {
+        rows.saturating_sub(1)
+    }
+}
+
+/// Steps the duration threshold through [`DURATION_CHOICES`], wrapping around.
+fn step_duration(ms: u64, forward: bool) -> u64 {
+    let [first, .., last] = DURATION_CHOICES;
+    if forward {
+        DURATION_CHOICES
+            .into_iter()
+            .find(|choice| *choice > ms)
+            .unwrap_or(first)
+    } else {
+        DURATION_CHOICES
+            .into_iter()
+            .rev()
+            .find(|choice| *choice < ms)
+            .unwrap_or(last)
+    }
+}
+
+/// Steps the Cobra setting; `allowlist` is offered only when `allowlist` is true.
+const fn step_cobra(current: CobraSetting, allowlist: bool, forward: bool) -> CobraSetting {
+    match (current, forward, allowlist) {
+        (CobraSetting::Explicit, true, _) | (CobraSetting::Allowlist, false, _) => {
+            CobraSetting::Off
+        }
+        (CobraSetting::Off, true, true) | (CobraSetting::Explicit, false, true) => {
+            CobraSetting::Allowlist
+        }
+        _ => CobraSetting::Explicit,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(source: &str) -> Model {
+        let config = FileConfig::from_toml(source).expect("valid config");
+        Model::new(&config, ThemeChoice::catalog(false))
+    }
+
+    fn press(model: &mut Model, code: KeyCode) -> Command {
+        model.handle_key(Key::plain(code))
+    }
+
+    fn type_text(model: &mut Model, text: &str) {
+        for c in text.chars() {
+            press(model, KeyCode::Char(c));
+        }
+    }
+
+    #[test]
+    fn defaults_match_the_v0_2_config_defaults() {
+        let model = model("");
+        let values = model.values();
+        assert_eq!(values.theme, "auto");
+        assert_eq!(values.up_key, UpKeySetting::Search);
+        assert!(!values.icons);
+        assert_eq!(values.cobra, CobraSetting::Explicit);
+        assert!(values.show_info_panel);
+        assert_eq!(values.max_menu_rows, 8);
+        assert_eq!(values.duration_ms, 2_000);
+        assert!(!model.dirty());
+    }
+
+    #[test]
+    fn tab_and_arrows_navigate_sections_and_rows() {
+        let mut model = model("");
+        assert_eq!(model.selected_field(), Some(Field::Theme));
+        press(&mut model, KeyCode::Down);
+        press(&mut model, KeyCode::Char('j'));
+        assert_eq!(model.selected_field(), Some(Field::InfoPanel));
+        press(&mut model, KeyCode::Up);
+        assert_eq!(model.selected_field(), Some(Field::Icons));
+        press(&mut model, KeyCode::Tab);
+        assert_eq!(model.section(), Section::Behavior);
+        assert_eq!(model.selected_field(), Some(Field::UpKey));
+        press(&mut model, KeyCode::Char('k'));
+        assert_eq!(
+            model.selected_field(),
+            Some(Field::Duration),
+            "wraps to last"
+        );
+        press(&mut model, KeyCode::Tab);
+        assert_eq!(model.section(), Section::Abbreviations);
+        press(&mut model, KeyCode::BackTab);
+        press(&mut model, KeyCode::BackTab);
+        assert_eq!(model.section(), Section::Appearance);
+        assert_eq!(
+            model.selected_field(),
+            Some(Field::Icons),
+            "row is kept per tab"
+        );
+        press(&mut model, KeyCode::Char('3'));
+        assert_eq!(model.section(), Section::Abbreviations);
+    }
+
+    #[test]
+    fn theme_cycles_through_the_catalog_both_ways() {
+        let mut model = model("");
+        let themes: Vec<String> = model.themes().iter().map(|t| t.name.clone()).collect();
+        assert_eq!(themes.first().map(String::as_str), Some("auto"));
+        press(&mut model, KeyCode::Right);
+        assert_eq!(model.values().theme, themes[1]);
+        assert!(model.dirty());
+        press(&mut model, KeyCode::Left);
+        press(&mut model, KeyCode::Left);
+        assert_eq!(Some(&model.values().theme), themes.last());
+        press(&mut model, KeyCode::Right);
+        assert_eq!(model.values().theme, "auto");
+        assert!(!model.dirty());
+        let tags: Vec<ThemeTag> = model.themes().iter().map(|t| t.tag).collect();
+        assert!(tags.contains(&ThemeTag::Light) && tags.contains(&ThemeTag::Dark));
+    }
+
+    #[test]
+    fn custom_theme_files_step_onto_the_catalog() {
+        let mut model = model("theme = \"/home/me/mine.toml\"");
+        assert!(model.current_theme().is_none());
+        assert_eq!(model.description(Field::Theme), "Custom theme file");
+        press(&mut model, KeyCode::Enter);
+        assert_eq!(model.values().theme, "auto");
+    }
+
+    #[test]
+    fn toggles_and_steppers_change_values() {
+        let mut model = model("");
+        press(&mut model, KeyCode::Down);
+        press(&mut model, KeyCode::Char(' '));
+        assert!(model.values().icons);
+        assert_eq!(model.value_label(Field::Icons), "Nerd Font");
+        press(&mut model, KeyCode::Down);
+        press(&mut model, KeyCode::Enter);
+        assert!(!model.values().show_info_panel);
+        press(&mut model, KeyCode::Down);
+        press(&mut model, KeyCode::Right);
+        assert_eq!(model.values().max_menu_rows, 9);
+        for _ in 0..8 {
+            press(&mut model, KeyCode::Right);
+        }
+        assert_eq!(model.values().max_menu_rows, MENU_ROWS_MIN, "wraps at 16");
+
+        press(&mut model, KeyCode::Tab);
+        press(&mut model, KeyCode::Right);
+        assert_eq!(model.values().up_key, UpKeySetting::Cycle);
+        press(&mut model, KeyCode::Down);
+        press(&mut model, KeyCode::Right);
+        assert_eq!(model.values().cobra, CobraSetting::Off);
+        press(&mut model, KeyCode::Right);
+        assert_eq!(
+            model.values().cobra,
+            CobraSetting::Explicit,
+            "no allowlist configured, so it is skipped"
+        );
+        press(&mut model, KeyCode::Down);
+        press(&mut model, KeyCode::Right);
+        assert_eq!(model.values().duration_ms, 5_000);
+        press(&mut model, KeyCode::Right);
+        assert_eq!(model.values().duration_ms, 500);
+        assert_eq!(model.value_label(Field::Duration), "500 ms");
+    }
+
+    #[test]
+    fn allowlist_is_offered_when_configured() {
+        let mut model = model("cobra_allowlist = [\"kubectl\"]");
+        assert_eq!(model.values().cobra, CobraSetting::Allowlist);
+        press(&mut model, KeyCode::Tab);
+        press(&mut model, KeyCode::Down);
+        press(&mut model, KeyCode::Right);
+        assert_eq!(model.values().cobra, CobraSetting::Explicit);
+        press(&mut model, KeyCode::Right);
+        press(&mut model, KeyCode::Right);
+        assert_eq!(model.values().cobra, CobraSetting::Allowlist);
+    }
+
+    #[test]
+    fn abbreviations_can_be_added_edited_and_removed() {
+        let mut model = model("[abbr]\ngs = \"git status -sb\"\n");
+        press(&mut model, KeyCode::Char('3'));
+        // Add a new entry from the "add" row.
+        press(&mut model, KeyCode::Char('a'));
+        type_text(&mut model, "gp");
+        press(&mut model, KeyCode::Enter);
+        type_text(&mut model, "git push");
+        press(&mut model, KeyCode::Enter);
+        assert!(model.editor().is_none());
+        assert_eq!(
+            model.values().abbrs.get("gp").map(String::as_str),
+            Some("git push")
+        );
+        assert_eq!(model.row(), 0, "cursor follows the new entry");
+
+        // Edit it: the expansion has focus.
+        press(&mut model, KeyCode::Enter);
+        press(&mut model, KeyCode::Backspace);
+        type_text(&mut model, "h --force-with-lease");
+        press(&mut model, KeyCode::Enter);
+        assert_eq!(
+            model.values().abbrs.get("gp").map(String::as_str),
+            Some("git push --force-with-lease")
+        );
+
+        // Invalid names are refused with a notice.
+        press(&mut model, KeyCode::Char('a'));
+        type_text(&mut model, "two words");
+        press(&mut model, KeyCode::Tab);
+        type_text(&mut model, "x");
+        press(&mut model, KeyCode::Enter);
+        assert!(model.editor().is_some());
+        assert!(matches!(model.notice(), Some(Notice::Warning(_))));
+        press(&mut model, KeyCode::Escape);
+        assert!(model.editor().is_none());
+
+        // Delete the highlighted entry.
+        press(&mut model, KeyCode::Char('d'));
+        assert!(!model.values().abbrs.contains_key("gp"));
+        assert_eq!(model.values().abbrs.len(), 1);
+    }
+
+    #[test]
+    fn saving_produces_a_patch_of_changed_values_only() {
+        let mut model = model("theme = \"nord\"\n[abbr]\ngs = \"git status\"\n");
+        assert_eq!(press(&mut model, KeyCode::Char('s')), Command::None);
+        assert!(matches!(model.notice(), Some(Notice::Info(_))));
+        press(&mut model, KeyCode::Right);
+        press(&mut model, KeyCode::Tab);
+        press(&mut model, KeyCode::Right);
+        let Command::Save(patch) = model.handle_key(Key::ctrl('s')) else {
+            panic!("expected a save");
+        };
+        let expected_theme = model.values().theme.clone();
+        assert_eq!(
+            patch,
+            ConfigPatch {
+                theme: Some(expected_theme),
+                up_key_mode: Some(UpKeySetting::Cycle),
+                ..ConfigPatch::default()
+            }
+        );
+        model.on_saved(Ok("/cfg/zdeck/config.toml".to_owned()));
+        assert!(!model.dirty());
+        assert_eq!(
+            model.exit_message().as_deref(),
+            Some("zdeck settings: saved to /cfg/zdeck/config.toml")
+        );
+        assert_eq!(press(&mut model, KeyCode::Escape), Command::Quit);
+    }
+
+    #[test]
+    fn failed_saves_keep_the_changes_dirty() {
+        let mut model = model("");
+        press(&mut model, KeyCode::Right);
+        model.on_saved(Err("read-only file system".to_owned()));
+        assert!(model.dirty());
+        assert!(matches!(model.notice(), Some(Notice::Warning(_))));
+    }
+
+    #[test]
+    fn escape_discards_without_saving_after_a_confirmation() {
+        let mut model = model("");
+        press(&mut model, KeyCode::Right);
+        assert_eq!(press(&mut model, KeyCode::Escape), Command::None);
+        assert!(matches!(model.notice(), Some(Notice::Warning(_))));
+        assert_eq!(press(&mut model, KeyCode::Escape), Command::Quit);
+        assert_eq!(
+            model.exit_message().as_deref(),
+            Some("zdeck settings: discarded unsaved changes")
+        );
+
+        let mut clean = super::tests::model("");
+        assert_eq!(press(&mut clean, KeyCode::Char('q')), Command::Quit);
+        assert_eq!(clean.exit_message(), None);
+        assert_eq!(clean.handle_key(Key::ctrl('c')), Command::Quit);
+    }
+
+    #[test]
+    fn another_key_cancels_a_pending_quit_confirmation() {
+        let mut model = model("");
+        press(&mut model, KeyCode::Right);
+        press(&mut model, KeyCode::Escape);
+        press(&mut model, KeyCode::Down);
+        assert_eq!(press(&mut model, KeyCode::Escape), Command::None);
+    }
+
+    #[test]
+    fn paste_fills_the_focused_editor_input() {
+        let mut model = model("");
+        press(&mut model, KeyCode::Char('3'));
+        press(&mut model, KeyCode::Enter);
+        model.paste("ll\n");
+        press(&mut model, KeyCode::Tab);
+        model.paste("ls -lah");
+        press(&mut model, KeyCode::Enter);
+        assert_eq!(
+            model.values().abbrs.get("ll").map(String::as_str),
+            Some("ls -lah")
+        );
+    }
+}

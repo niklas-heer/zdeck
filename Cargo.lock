@@ -781,6 +781,7 @@ name = "zdeck-cli"
 version = "0.1.6"
 dependencies = [
  "nix",
+ "ratatui",
  "serde",
  "tempfile",
  "toml",
