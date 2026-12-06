@@ -2,7 +2,7 @@
 
 use super::OverlayState;
 use crate::proto::{
-    DirectoryEntry, HistoryEntry, OverlayKind, OverlayRowView, OverlayView, RowMeta,
+    DirectoryEntry, FileEntry, HistoryEntry, OverlayKind, OverlayRowView, OverlayView, RowMeta,
 };
 
 /// Returns the first visible row to show so `selected` stays inside a window of `max_visible` rows.
@@ -37,11 +37,15 @@ impl OverlayState {
     /// highlighted row when it falls inside the window. `OverlayView::empty_hint`
     /// carries the hint set with [`OverlayState::set_empty_hint`] only while no
     /// row matches, so it never competes with real results.
+    ///
+    /// Match highlight positions are computed only for the rows inside the window,
+    /// as `char` indices into each row's `primary` text.
     #[must_use]
     pub fn to_view(&self, max_visible: usize) -> OverlayView {
         let len = self.visible.len();
         let start = window_start(self.scroll_offset, self.selected, len, max_visible);
         let end = start.saturating_add(max_visible.max(1)).min(len);
+        let mut matcher = self.matcher();
 
         let rows = self
             .visible
@@ -51,7 +55,9 @@ impl OverlayState {
             .enumerate()
             .filter_map(|(offset, &raw)| {
                 let absolute = start.saturating_add(offset);
-                self.row_view(raw, absolute == self.selected)
+                let mut row = self.row_view(raw, absolute == self.selected)?;
+                row.match_indices = matcher.match_indices(&row.primary);
+                Some(row)
             })
             .collect();
 
@@ -66,10 +72,25 @@ impl OverlayState {
             } else {
                 None
             },
-            loading: false,
-            truncated: false,
-            marked_count: 0,
-            footer_hint: None,
+            loading: self.loading,
+            truncated: self.truncated,
+            marked_count: self.marked.len(),
+            footer_hint: Some(self.footer_hint()),
+        }
+    }
+
+    fn footer_hint(&self) -> String {
+        match self.kind {
+            OverlayKind::History => String::from("Enter edit · Up/Down navigate · Esc cancel"),
+            OverlayKind::Directory => String::from("Enter cd · Up/Down navigate · Esc cancel"),
+            OverlayKind::Files if self.marked.is_empty() => {
+                String::from("Enter insert · Tab mark · Esc cancel")
+            }
+            OverlayKind::Files => format!(
+                "{} marked · Enter insert · Tab mark · Esc cancel",
+                self.marked.len()
+            ),
+            OverlayKind::Themes => String::from("Enter apply · Up/Down preview · Esc revert"),
         }
     }
 
@@ -83,7 +104,14 @@ impl OverlayState {
                 .directories
                 .get(raw)
                 .map(|entry| directory_row(entry, selected)),
-            OverlayKind::Files | OverlayKind::Themes => None,
+            OverlayKind::Files => self
+                .files
+                .get(raw)
+                .map(|entry| file_row(entry, selected, self.marked.contains(entry.path.as_str()))),
+            OverlayKind::Themes => self
+                .themes
+                .get(raw)
+                .map(|(name, subtitle)| theme_row(name, subtitle, selected)),
         }
     }
 }
@@ -108,14 +136,46 @@ fn history_row(entry: &HistoryEntry, selected: bool) -> OverlayRowView {
 
 fn directory_row(entry: &DirectoryEntry, selected: bool) -> OverlayRowView {
     let millis = entry.score_millis;
+    let score = format!("score {}.{:03}", millis / 1000, millis % 1000);
     OverlayRowView {
         primary: single_line(&entry.path),
-        secondary: Some(format!("score {}.{:03}", millis / 1000, millis % 1000)),
+        secondary: Some(score.clone()),
+        selected,
+        match_indices: Vec::new(),
+        meta: RowMeta {
+            label: Some(score),
+            ..RowMeta::default()
+        },
+        marked: false,
+        is_dir: true,
+    }
+}
+
+fn file_row(entry: &FileEntry, selected: bool, marked: bool) -> OverlayRowView {
+    OverlayRowView {
+        primary: single_line(&entry.path),
+        secondary: None,
         selected,
         match_indices: Vec::new(),
         meta: RowMeta::default(),
+        marked,
+        is_dir: entry.is_dir,
+    }
+}
+
+fn theme_row(name: &str, subtitle: &str, selected: bool) -> OverlayRowView {
+    let subtitle = (!subtitle.is_empty()).then(|| single_line(subtitle));
+    OverlayRowView {
+        primary: single_line(name),
+        secondary: subtitle.clone(),
+        selected,
+        match_indices: Vec::new(),
+        meta: RowMeta {
+            label: subtitle,
+            ..RowMeta::default()
+        },
         marked: false,
-        is_dir: true,
+        is_dir: false,
     }
 }
 

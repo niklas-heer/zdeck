@@ -1,7 +1,10 @@
 //! Pure tests for `OverlayState`: filtering, navigation, scroll windows, acceptance, and view output.
 
-use zdeck_core::overlay::{OverlayAccept, OverlayState, quote_word};
-use zdeck_core::proto::{DirectoryEntry, HistoryEntry, OverlayKind};
+use zdeck_core::overlay::matcher::OverlayMatcher;
+use zdeck_core::overlay::{OverlayAccept, OverlayState, file_seed, quote_for_insert, quote_word};
+use zdeck_core::proto::{
+    ByteSpan, DirectoryEntry, FileEntry, Generation, HistoryEntry, OverlayKind,
+};
 
 fn hist(command: &str) -> HistoryEntry {
     HistoryEntry {
@@ -60,13 +63,17 @@ fn empty_query_shows_all_history_in_provider_order() {
 }
 
 #[test]
-fn history_filter_is_case_insensitive_substring() {
+fn history_filter_uses_smart_case() {
     let mut overlay = history_overlay(&["Cargo Build", "git status", "cargo test --all"]);
-    overlay.insert_str("CARGO");
+    overlay.insert_str("cargo");
     assert_eq!(
         visible_commands(&overlay),
         vec!["Cargo Build".to_owned(), "cargo test --all".to_owned()]
     );
+    // An uppercase letter makes the term case-sensitive.
+    overlay.clear_query();
+    overlay.insert_str("Cargo");
+    assert_eq!(visible_commands(&overlay), vec!["Cargo Build".to_owned()]);
 }
 
 #[test]
@@ -538,4 +545,568 @@ fn empty_hint_can_be_cleared() {
     assert_eq!(overlay.to_view(5).empty_hint, None);
     overlay.set_empty_hint(Some(String::new()));
     assert_eq!(overlay.empty_hint(), None);
+}
+
+// --- Unified fuzzy matcher -------------------------------------------------
+
+fn score(query: &str, text: &str) -> Option<u32> {
+    OverlayMatcher::new(query).score_text(text)
+}
+
+fn indices(query: &str, text: &str) -> Vec<usize> {
+    OverlayMatcher::new(query).match_indices(text)
+}
+
+#[test]
+fn matcher_requires_every_whitespace_separated_term() {
+    assert!(score("crg tst", "cargo test").is_some());
+    assert!(score("tst crg", "cargo test").is_some());
+    assert!(score("crg bld", "cargo test").is_none());
+    assert_eq!(score("", "anything"), Some(0));
+    assert_eq!(score("   ", "anything"), Some(0));
+    assert!(OverlayMatcher::new("  ").is_empty());
+}
+
+#[test]
+fn matcher_is_fuzzy_by_default() {
+    assert!(score("gtpsh", "git push").is_some());
+    assert!(score("hsup", "git push").is_none());
+}
+
+#[test]
+fn matcher_uses_smart_case() {
+    assert!(score("readme", "README.md").is_some());
+    assert!(score("README", "README.md").is_some());
+    assert!(score("README", "readme.md").is_none());
+    assert!(score("Readme", "readme.md").is_none());
+}
+
+#[test]
+fn matcher_supports_exact_prefix_suffix_and_negation() {
+    // 'exact requires a contiguous substring.
+    assert!(score("'push", "git push").is_some());
+    assert!(score("'psh", "git push").is_none());
+    assert!(score("psh", "git push").is_some());
+    // ^prefix and suffix$.
+    assert!(score("^git", "git push").is_some());
+    assert!(score("^push", "git push").is_none());
+    assert!(score("push$", "git push").is_some());
+    assert!(score("git$", "git push").is_none());
+    // !not excludes rows containing the term.
+    assert!(score("git !push", "git pull").is_some());
+    assert!(score("git !push", "git push").is_none());
+    assert!(score("!push", "ls").is_some());
+}
+
+#[test]
+fn matcher_indices_are_sorted_unique_char_positions() {
+    assert_eq!(indices("gp", "git push"), vec![0, 4]);
+    assert_eq!(indices("'push", "git push"), vec![4, 5, 6, 7]);
+    // Overlapping terms report each position once.
+    assert_eq!(indices("git gi", "git"), vec![0, 1, 2]);
+    // Negated terms contribute no highlight.
+    assert_eq!(indices("git !zzz", "git"), vec![0, 1, 2]);
+    assert_eq!(indices("", "git"), Vec::<usize>::new());
+    assert_eq!(indices("zzz", "git"), Vec::<usize>::new());
+}
+
+#[test]
+fn matcher_indices_stay_in_bounds_for_unicode_and_combining_marks() {
+    let cases = [
+        ("über", "größer-überall"),
+        ("cafe", "cafe\u{301} au lait"),
+        ("e", "e\u{301}e\u{301}e\u{301}"),
+        ("n", "日本語 名前 n"),
+        ("ok", "👍🏽 ok 👍🏽"),
+        ("a b", "ä b"),
+    ];
+    for (query, text) in cases {
+        let found = indices(query, text);
+        let len = text.chars().count();
+        assert!(!found.is_empty(), "{query:?} should match {text:?}");
+        assert!(
+            found.iter().all(|&i| i < len),
+            "{query:?} in {text:?}: {found:?}"
+        );
+        assert!(
+            found.windows(2).all(|w| w[0] < w[1]),
+            "{found:?} not sorted"
+        );
+    }
+    // Highlights land on the matching characters, not on byte offsets.
+    let text = "größer-überall";
+    let chars: Vec<char> = text.chars().collect();
+    for i in indices("über", text) {
+        assert!("über".contains(chars[i]), "index {i} -> {:?}", chars[i]);
+    }
+}
+
+#[test]
+fn matcher_normalizes_accents_for_plain_queries() {
+    assert!(score("uber", "über").is_some());
+    assert!(score("cafe", "café").is_some());
+}
+
+#[test]
+fn view_reports_match_indices_for_visible_rows_against_primary() {
+    let mut overlay = history_overlay(&["echo\nüber", "git push"]);
+    overlay.insert_str("über");
+    let view = overlay.to_view(5);
+    assert_eq!(view.rows.len(), 1);
+    let row = &view.rows[0];
+    assert_eq!(row.primary, "echo über");
+    assert_eq!(row.match_indices, vec![5, 6, 7, 8]);
+}
+
+#[test]
+fn history_ranks_better_matches_first_then_recency() {
+    let mut overlay = history_overlay(&["grep -rn status src", "git status", "git status -s"]);
+    overlay.insert_str("gst");
+    let ranked = visible_commands(&overlay);
+    assert_eq!(ranked.len(), 3);
+    // Equal-quality matches keep provider (recency) order.
+    let mut overlay = history_overlay(&["make a", "make b", "make c"]);
+    overlay.insert_str("make");
+    assert_eq!(
+        visible_commands(&overlay),
+        vec!["make a", "make b", "make c"]
+    );
+}
+
+#[test]
+fn directory_ties_break_by_frecency() {
+    let mut overlay = OverlayState::new(OverlayKind::Directory);
+    overlay.set_directories(vec![
+        dir("/a/proj", 10),
+        dir("/b/proj", 900),
+        dir("/c/proj", 50),
+    ]);
+    assert_eq!(overlay.visible_indices(), &[1, 2, 0]);
+    overlay.insert_str("proj");
+    assert_eq!(overlay.visible_indices(), &[1, 2, 0]);
+}
+
+#[test]
+fn late_replies_keep_a_moved_selection_by_identity() {
+    let mut overlay = history_overlay(&["a1", "a2", "a3"]);
+    overlay.select_next(10);
+    assert_eq!(overlay.selected_key(), Some("a2"));
+    overlay.set_history(vec![hist("new"), hist("a3"), hist("a2"), hist("a1")]);
+    assert_eq!(overlay.selected_key(), Some("a2"));
+    assert_eq!(overlay.selected(), 2);
+}
+
+#[test]
+fn late_replies_keep_an_untouched_selection_on_top() {
+    let mut overlay = history_overlay(&["a1", "a2"]);
+    overlay.set_history(vec![hist("new"), hist("a1")]);
+    assert_eq!(overlay.selected(), 0);
+    assert_eq!(overlay.selected_key(), Some("new"));
+}
+
+// --- Files overlay -----------------------------------------------------------
+
+fn file(path: &str) -> FileEntry {
+    FileEntry {
+        path: path.to_owned(),
+        is_dir: path.ends_with('/'),
+    }
+}
+
+fn files(paths: &[&str]) -> Vec<FileEntry> {
+    paths.iter().map(|p| file(p)).collect()
+}
+
+fn visible_paths(overlay: &OverlayState) -> Vec<String> {
+    overlay
+        .visible_indices()
+        .iter()
+        .filter_map(|&i| overlay.file_entries().get(i))
+        .map(|entry| entry.path.clone())
+        .collect()
+}
+
+#[test]
+fn files_overlay_starts_loading_and_appends_streamed_batches() {
+    let mut overlay = OverlayState::files(Generation(7), None);
+    assert_eq!(overlay.kind(), OverlayKind::Files);
+    assert_eq!(overlay.open_generation(), Generation(7));
+    assert!(overlay.is_loading());
+    assert!(overlay.to_view(5).loading);
+
+    overlay.append_files(files(&["src/lib.rs", "Cargo.toml"]), false, false);
+    assert!(overlay.is_loading());
+    overlay.append_files(files(&["a.rs"]), true, true);
+    assert!(!overlay.is_loading());
+    assert!(overlay.is_truncated());
+    assert_eq!(overlay.file_entries().len(), 3);
+
+    let view = overlay.to_view(5);
+    assert!(!view.loading);
+    assert!(view.truncated);
+    // Empty query: shorter paths first, then lexicographic.
+    assert_eq!(
+        visible_paths(&overlay),
+        vec!["a.rs", "Cargo.toml", "src/lib.rs"]
+    );
+}
+
+#[test]
+fn files_truncation_latches_across_batches() {
+    let mut overlay = OverlayState::files(Generation(1), None);
+    overlay.append_files(files(&["a"]), false, true);
+    overlay.append_files(files(&["b"]), true, false);
+    assert!(overlay.is_truncated());
+}
+
+#[test]
+fn files_ties_break_shorter_then_lexicographic() {
+    let mut overlay = OverlayState::files(Generation(1), None);
+    overlay.append_files(files(&["zz/x.rs", "b/x.rs", "a/x.rs", "x.rs"]), true, false);
+    overlay.insert_str("x.rs");
+    let ranked = visible_paths(&overlay);
+    assert_eq!(ranked.first().map(String::as_str), Some("x.rs"));
+    let pos = |p: &str| ranked.iter().position(|r| r == p).unwrap();
+    assert!(pos("a/x.rs") < pos("b/x.rs"));
+    assert!(pos("b/x.rs") < pos("zz/x.rs"));
+}
+
+#[test]
+fn files_streaming_preserves_moved_selection_by_path() {
+    let mut overlay = OverlayState::files(Generation(1), None);
+    overlay.append_files(files(&["bbb", "ccc", "ddd"]), false, false);
+    overlay.select_next(10);
+    assert_eq!(overlay.selected_key(), Some("ccc"));
+    overlay.append_files(files(&["a", "aa", "aaa"]), true, false);
+    assert_eq!(overlay.selected_key(), Some("ccc"));
+}
+
+#[test]
+fn files_tab_marks_and_advances_without_wrapping() {
+    let mut overlay = OverlayState::files(Generation(1), None);
+    overlay.append_files(files(&["a", "b", "c"]), true, false);
+    assert!(overlay.toggle_mark(10));
+    assert_eq!(overlay.selected_key(), Some("b"));
+    assert!(overlay.toggle_mark(10));
+    assert!(overlay.toggle_mark(10));
+    assert_eq!(overlay.selected_key(), Some("c"));
+    assert_eq!(overlay.marked().len(), 3);
+    // Toggling again unmarks.
+    assert!(overlay.toggle_mark(10));
+    assert!(!overlay.marked().contains("c"));
+
+    let view = overlay.to_view(10);
+    assert_eq!(view.marked_count, 2);
+    let marked: Vec<&str> = view
+        .rows
+        .iter()
+        .filter(|r| r.marked)
+        .map(|r| r.primary.as_str())
+        .collect();
+    assert_eq!(marked, vec!["a", "b"]);
+    assert_eq!(
+        view.footer_hint.as_deref(),
+        Some("2 marked · Enter insert · Tab mark · Esc cancel")
+    );
+}
+
+#[test]
+fn files_marks_survive_refiltering() {
+    let mut overlay = OverlayState::files(Generation(1), None);
+    overlay.append_files(files(&["main.rs", "lib.rs", "notes.md"]), true, false);
+    overlay.insert_str("main");
+    assert!(overlay.toggle_mark(10));
+    overlay.clear_query();
+    overlay.insert_str("md");
+    assert!(overlay.toggle_mark(10));
+    overlay.clear_query();
+    assert_eq!(overlay.marked().len(), 2);
+    let view = overlay.to_view(10);
+    assert_eq!(view.rows.iter().filter(|r| r.marked).count(), 2);
+    // Marked rows filtered out of view still get inserted.
+    overlay.insert_str("lib");
+    assert_eq!(
+        overlay.accept(),
+        Some(OverlayAccept::InsertAtCursor("main.rs notes.md".to_owned()))
+    );
+}
+
+#[test]
+fn files_toggle_mark_is_ignored_elsewhere() {
+    let mut overlay = history_overlay(&["ls"]);
+    assert!(!overlay.toggle_mark(5));
+    let mut empty = OverlayState::files(Generation(1), None);
+    assert!(!empty.toggle_mark(5));
+}
+
+#[test]
+fn files_accept_quotes_paths_safely() {
+    let mut overlay = OverlayState::files(Generation(1), None);
+    overlay.append_files(files(&["-rf"]), true, false);
+    assert_eq!(
+        overlay.accept(),
+        Some(OverlayAccept::InsertAtCursor("./-rf".to_owned()))
+    );
+
+    let mut overlay = OverlayState::files(Generation(1), None);
+    overlay.append_files(files(&["it's $(here)"]), true, false);
+    assert_eq!(
+        overlay.accept(),
+        Some(OverlayAccept::InsertAtCursor(
+            "'it'\\''s $(here)'".to_owned()
+        ))
+    );
+
+    let mut overlay = OverlayState::files(Generation(1), None);
+    overlay.append_files(files(&["bad\nname"]), true, false);
+    assert_eq!(overlay.accept(), None);
+}
+
+#[test]
+fn files_view_flags_directories_and_has_footer() {
+    let mut overlay = OverlayState::files(Generation(1), None);
+    overlay.append_files(
+        vec![
+            FileEntry {
+                path: "src".into(),
+                is_dir: true,
+            },
+            file("a.rs"),
+        ],
+        true,
+        false,
+    );
+    let view = overlay.to_view(5);
+    let dirs: Vec<bool> = view.rows.iter().map(|r| r.is_dir).collect();
+    assert_eq!(dirs, vec![true, false]);
+    assert_eq!(view.marked_count, 0);
+    assert_eq!(
+        view.footer_hint.as_deref(),
+        Some("Enter insert · Tab mark · Esc cancel")
+    );
+}
+
+#[test]
+fn files_seed_sets_query_prefix_and_replacement_span() {
+    let seed = file_seed("vim src/de", 10).unwrap();
+    let mut overlay = OverlayState::files(Generation(2), Some(&seed));
+    assert_eq!(overlay.query(), "de");
+    assert_eq!(overlay.replace_span(), ByteSpan::new(4, 10));
+    overlay.append_files(files(&["deck.rs", "other.rs"]), true, false);
+    assert_eq!(
+        overlay.accept(),
+        Some(OverlayAccept::ReplaceSpan {
+            span: ByteSpan::new(4, 10).unwrap(),
+            text: "src/deck.rs".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn file_seed_recognizes_path_prefixes_only() {
+    let seed = file_seed("cat ./", 6).unwrap();
+    assert_eq!((seed.root.as_str(), seed.query.as_str()), ("./", ""));
+    let seed = file_seed("ls ~/Doc", 8).unwrap();
+    assert_eq!((seed.root.as_str(), seed.query.as_str()), ("~/", "Doc"));
+    let seed = file_seed("ls ~", 4).unwrap();
+    assert_eq!((seed.root.as_str(), seed.query.as_str()), ("~/", ""));
+    let seed = file_seed("vim .gi", 7).unwrap();
+    assert_eq!((seed.root.as_str(), seed.query.as_str()), ("", ".gi"));
+    let seed = file_seed("/usr/lo", 7).unwrap();
+    assert_eq!((seed.root.as_str(), seed.span.start), ("/usr/", 0));
+    let seed = file_seed("cat dé/ü", 10).unwrap();
+    assert_eq!((seed.root.as_str(), seed.query.as_str()), ("dé/", "ü"));
+
+    // Not path-like, empty, mid-word, quoted, or off a char boundary.
+    assert_eq!(file_seed("git commit", 10), None);
+    assert_eq!(file_seed("ls ", 3), None);
+    assert_eq!(file_seed("vim src/de", 8), None);
+    assert_eq!(file_seed("cat 'a b/c", 10), None);
+    assert_eq!(file_seed("cat a\\ b/c", 10), None);
+    assert_eq!(file_seed("cat $HOME/x", 11), None);
+    assert_eq!(file_seed("cat dé/", 6), None);
+    assert_eq!(file_seed("x", 9), None);
+}
+
+#[test]
+fn quote_for_insert_guards_flags_and_keeps_tilde_expansion() {
+    assert_eq!(quote_for_insert("-rf").as_deref(), Some("./-rf"));
+    assert_eq!(
+        quote_for_insert("--help me").as_deref(),
+        Some("'./--help me'")
+    );
+    assert_eq!(quote_for_insert("src/-x").as_deref(), Some("src/-x"));
+    assert_eq!(quote_for_insert("~").as_deref(), Some("~"));
+    assert_eq!(quote_for_insert("~/").as_deref(), Some("~/"));
+    assert_eq!(
+        quote_for_insert("~/My Docs").as_deref(),
+        Some("~/'My Docs'")
+    );
+    assert_eq!(quote_for_insert("~user").as_deref(), Some("'~user'"));
+    assert_eq!(quote_for_insert("*.rs").as_deref(), Some("'*.rs'"));
+    assert_eq!(quote_for_insert(""), None);
+    assert_eq!(quote_for_insert("a\tb"), None);
+}
+
+// --- Themes overlay ----------------------------------------------------------
+
+fn theme_list() -> Vec<(String, String)> {
+    [
+        ("nord", "cool blue"),
+        ("dracula", "dark"),
+        ("solarized", ""),
+    ]
+    .iter()
+    .map(|(n, s)| ((*n).to_owned(), (*s).to_owned()))
+    .collect()
+}
+
+#[test]
+fn themes_overlay_preselects_the_active_theme_in_registry_order() {
+    let overlay = OverlayState::themes(&theme_list(), "dracula");
+    assert_eq!(overlay.kind(), OverlayKind::Themes);
+    assert!(!overlay.is_loading());
+    assert_eq!(overlay.visible_indices(), &[0, 1, 2]);
+    assert_eq!(overlay.selected_theme(), Some("dracula"));
+    let view = overlay.to_view(5);
+    assert!(view.rows[1].selected);
+    assert_eq!(view.rows[0].meta.label.as_deref(), Some("cool blue"));
+    assert_eq!(view.rows[2].meta.label, None);
+    assert_eq!(
+        view.footer_hint.as_deref(),
+        Some("Enter apply · Up/Down preview · Esc revert")
+    );
+}
+
+#[test]
+fn themes_overlay_with_unknown_active_selects_first() {
+    let overlay = OverlayState::themes(&theme_list(), "missing");
+    assert_eq!(overlay.selected_theme(), Some("nord"));
+}
+
+#[test]
+fn themes_overlay_navigation_and_accept() {
+    let mut overlay = OverlayState::themes(&theme_list(), "dracula");
+    overlay.select_next(5);
+    assert_eq!(overlay.selected_theme(), Some("solarized"));
+    assert_eq!(
+        overlay.accept(),
+        Some(OverlayAccept::CommitTheme("solarized".to_owned()))
+    );
+    overlay.insert_str("zzz");
+    assert_eq!(overlay.selected_theme(), None);
+    assert_eq!(overlay.accept(), None);
+}
+
+#[test]
+fn selected_theme_is_none_for_other_overlays() {
+    let overlay = history_overlay(&["ls"]);
+    assert_eq!(overlay.selected_theme(), None);
+    assert_eq!(overlay.selected_key(), Some("ls"));
+}
+
+// --- Footer hints and metadata -------------------------------------------
+
+#[test]
+fn history_and_directory_views_carry_structured_meta_and_footer() {
+    let mut overlay = OverlayState::new(OverlayKind::History);
+    overlay.set_history(vec![HistoryEntry {
+        command: "make".into(),
+        cwd: Some("/w".into()),
+        exit_code: Some(2),
+        duration_ms: Some(5),
+        age_secs: Some(60),
+    }]);
+    let view = overlay.to_view(5);
+    let meta = &view.rows[0].meta;
+    assert_eq!(
+        (
+            meta.exit_code,
+            meta.duration_ms,
+            meta.cwd.as_deref(),
+            meta.age_secs
+        ),
+        (Some(2), Some(5), Some("/w"), Some(60))
+    );
+    assert_eq!(
+        view.footer_hint.as_deref(),
+        Some("Enter edit · Up/Down navigate · Esc cancel")
+    );
+
+    let mut overlay = OverlayState::new(OverlayKind::Directory);
+    overlay.set_directories(vec![dir("/a", 1500)]);
+    let view = overlay.to_view(5);
+    assert_eq!(view.rows[0].meta.label.as_deref(), Some("score 1.500"));
+    assert_eq!(
+        view.footer_hint.as_deref(),
+        Some("Enter cd · Up/Down navigate · Esc cancel")
+    );
+}
+
+// --- Seeded simulation over the Files overlay --------------------------------
+
+#[test]
+fn seeded_file_streaming_preserves_invariants() {
+    const NAMES: &[&str] = &["src/", "lib", "mod.rs", "é", "-x", "a b", "日本"];
+    const QUERY: &[&str] = &["s", "r", " ", "!m", "^s", "$", "é", "'"];
+    for seed in 1..=24u64 {
+        let mut rng = Lcg(seed);
+        let mut overlay = OverlayState::files(Generation(seed), None);
+        let mut streamed = 0usize;
+        for step in 0..300 {
+            let pick = |rng: &mut Lcg, n: usize| {
+                usize::try_from(rng.below(u64::try_from(n).unwrap())).unwrap()
+            };
+            match rng.below(8) {
+                0 => {
+                    let batch: Vec<FileEntry> = (0..pick(&mut rng, 4))
+                        .map(|i| {
+                            let a = NAMES[pick(&mut rng, NAMES.len())];
+                            let b = NAMES[pick(&mut rng, NAMES.len())];
+                            file(&format!("{a}{b}{step}{i}"))
+                        })
+                        .collect();
+                    streamed += batch.len();
+                    overlay.append_files(batch, false, false);
+                }
+                1 => overlay.insert_str(QUERY[pick(&mut rng, QUERY.len())]),
+                2 => {
+                    overlay.backspace();
+                }
+                3 => {
+                    overlay.toggle_mark(4);
+                }
+                4 => overlay.select_next(4),
+                5 => overlay.select_prev(4),
+                6 => overlay.page_down(4),
+                _ => {
+                    let _ = overlay.accept();
+                }
+            }
+
+            assert_eq!(overlay.file_entries().len(), streamed, "seed {seed}");
+            let visible = overlay.visible_count();
+            if visible == 0 {
+                assert_eq!(overlay.selected(), 0, "seed {seed}");
+            } else {
+                assert!(overlay.selected() < visible, "seed {seed}");
+                assert!(overlay.scroll_offset() <= overlay.selected(), "seed {seed}");
+            }
+            let view = overlay.to_view(4);
+            assert!(view.rows.len() <= 4, "seed {seed}");
+            assert_eq!(view.marked_count, overlay.marked().len(), "seed {seed}");
+            for row in &view.rows {
+                let len = row.primary.chars().count();
+                assert!(row.match_indices.iter().all(|&i| i < len), "seed {seed}");
+                assert!(
+                    row.match_indices.windows(2).all(|w| w[0] < w[1]),
+                    "seed {seed}"
+                );
+            }
+            if let Some(OverlayAccept::InsertAtCursor(text)) = overlay.accept() {
+                assert!(!text.starts_with('-'), "seed {seed}: {text}");
+                assert!(!text.contains(" -"), "seed {seed}: {text}");
+            }
+        }
+    }
 }

@@ -1,18 +1,27 @@
-//! Interactive overlay state for Atuin history (`Ctrl-R`) and Zoxide directory jump (`Alt-C`).
+//! Interactive overlay state for Atuin history (`Ctrl-R`), Zoxide directory jump (`Alt-C`),
+//! the fuzzy file picker (`Ctrl-T`), and the live-preview theme picker (`F2`).
 //!
-//! Provider entries are stored exactly as received. Every query edit re-runs a local,
-//! case-insensitive term filter so the list reacts before any asynchronous provider reply.
+//! Provider entries are stored exactly as received. Every query edit re-ranks them with the
+//! shared fuzzy [`matcher`] so the list reacts before any asynchronous provider reply.
 //! Selection and the scroll window are expressed in visible-row indices, so navigation
 //! never touches the raw entries.
+//!
+//! Once the user moves the selection, it follows the selected row by identity (command,
+//! path, or theme name) when late provider replies or streamed file batches re-rank the
+//! list. Until then the selection stays pinned to the best match at the top.
 
 mod filter;
 pub mod matcher;
 mod shell;
 mod view;
 
-use crate::proto::{DirectoryEntry, HistoryEntry, OverlayKind};
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
 
-pub use shell::quote_word;
+use crate::proto::{ByteSpan, DirectoryEntry, FileEntry, Generation, HistoryEntry, OverlayKind};
+use matcher::OverlayMatcher;
+
+pub use shell::{FileSeed, file_seed, quote_for_insert, quote_word};
 
 /// Result of accepting the highlighted overlay row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +30,17 @@ pub enum OverlayAccept {
     ReplaceBuffer(String),
     /// Submit this command line to the persistent Zsh session.
     SubmitCommand(String),
+    /// Insert this shell-quoted text at the editor cursor without submitting it.
+    InsertAtCursor(String),
+    /// Replace `span` of the editor buffer (the seed word) with this shell-quoted text.
+    ReplaceSpan {
+        /// Byte span of the editor buffer to replace.
+        span: ByteSpan,
+        /// Replacement text, already shell-quoted.
+        text: String,
+    },
+    /// Apply and persist the named theme.
+    CommitTheme(String),
 }
 
 /// Pure state for an active interactive search overlay.
@@ -32,12 +52,28 @@ pub struct OverlayState {
     query: String,
     history: Vec<HistoryEntry>,
     directories: Vec<DirectoryEntry>,
-    /// Indices into the raw entry list for `kind`, in provider order.
+    files: Vec<FileEntry>,
+    themes: Vec<(String, String)>,
+    /// Indices into the raw entry list for `kind`, best match first.
     visible: Vec<usize>,
     selected: usize,
     scroll_offset: usize,
+    /// Whether the selection follows its row by identity across re-ranking.
+    track_selection: bool,
     /// Status shown instead of rows when nothing matches, e.g. `"atuin not installed"`.
     empty_hint: Option<String>,
+    /// Generation under which the overlay's provider query was issued.
+    open_generation: Generation,
+    /// Whether the provider is still streaming entries.
+    loading: bool,
+    /// Whether the provider stopped early at its entry limit.
+    truncated: bool,
+    /// Paths marked for multi-select in the `Files` overlay, kept across refiltering.
+    marked: BTreeSet<String>,
+    /// Prefix joined to every accepted file path (the seed's walk root as typed).
+    path_prefix: String,
+    /// Editor span replaced on accept, when the overlay was seeded from a word.
+    replace_span: Option<ByteSpan>,
 }
 
 impl OverlayState {
@@ -49,11 +85,69 @@ impl OverlayState {
             query: String::new(),
             history: Vec::new(),
             directories: Vec::new(),
+            files: Vec::new(),
+            themes: Vec::new(),
             visible: Vec::new(),
             selected: 0,
             scroll_offset: 0,
+            track_selection: false,
             empty_hint: None,
+            open_generation: Generation(0),
+            loading: false,
+            truncated: false,
+            marked: BTreeSet::new(),
+            path_prefix: String::new(),
+            replace_span: None,
         }
+    }
+
+    /// Creates a `Files` overlay awaiting the walk started under `open_generation`.
+    ///
+    /// With a `seed`, accepted paths are prefixed with the seed's root and replace
+    /// the seed's span, and the seed's query becomes the initial filter.
+    ///
+    /// ```
+    /// use zdeck_core::overlay::{OverlayAccept, OverlayState, file_seed};
+    /// use zdeck_core::proto::{FileEntry, Generation};
+    ///
+    /// let seed = file_seed("vim src/ma", 10);
+    /// let mut overlay = OverlayState::files(Generation(3), seed.as_ref());
+    /// assert_eq!(overlay.query(), "ma");
+    /// overlay.append_files(vec![FileEntry { path: "main.rs".into(), is_dir: false }], true, false);
+    /// assert!(matches!(
+    ///     overlay.accept(),
+    ///     Some(OverlayAccept::ReplaceSpan { text, .. }) if text == "src/main.rs"
+    /// ));
+    /// ```
+    #[must_use]
+    pub fn files(open_generation: Generation, seed: Option<&FileSeed>) -> Self {
+        let mut overlay = Self::new(OverlayKind::Files);
+        overlay.open_generation = open_generation;
+        overlay.loading = true;
+        if let Some(seed) = seed {
+            overlay.path_prefix.clone_from(&seed.root);
+            overlay.replace_span = Some(seed.span);
+            overlay.insert_str(&seed.query);
+        }
+        overlay
+    }
+
+    /// Creates a `Themes` overlay listing `(name, subtitle)` pairs with `active` preselected.
+    #[must_use]
+    pub fn themes(themes: &[(String, String)], active: &str) -> Self {
+        let mut overlay = Self::new(OverlayKind::Themes);
+        overlay.themes = themes.to_vec();
+        overlay.refresh();
+        if let Some(position) = overlay
+            .visible
+            .iter()
+            .position(|&raw| overlay.key(raw) == Some(active))
+        {
+            overlay.selected = position;
+            overlay.scroll_offset = position;
+            overlay.track_selection = true;
+        }
+        overlay
     }
 
     /// Returns the overlay kind.
@@ -86,10 +180,48 @@ impl OverlayState {
         self.visible.len()
     }
 
-    /// Returns raw indices of matching rows, in provider order.
+    /// Returns raw indices of matching rows, best match first.
     #[must_use]
     pub fn visible_indices(&self) -> &[usize] {
         &self.visible
+    }
+
+    /// Returns the generation under which the overlay's provider query was issued.
+    ///
+    /// Streamed `Files` batches are matched against this value, not the live
+    /// typing generation, so local filtering never orphans the walk.
+    #[must_use]
+    pub const fn open_generation(&self) -> Generation {
+        self.open_generation
+    }
+
+    /// Returns whether the provider is still streaming entries.
+    #[must_use]
+    pub const fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    /// Returns whether the provider stopped early at its entry limit.
+    #[must_use]
+    pub const fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Stops the loading indicator, for example after a provider error.
+    pub const fn finish_loading(&mut self) {
+        self.loading = false;
+    }
+
+    /// Returns the paths marked for multi-select, in lexicographic order.
+    #[must_use]
+    pub const fn marked(&self) -> &BTreeSet<String> {
+        &self.marked
+    }
+
+    /// Returns the editor span replaced on accept, when the overlay was seeded.
+    #[must_use]
+    pub const fn replace_span(&self) -> Option<ByteSpan> {
+        self.replace_span
     }
 
     /// Returns the hint shown when no row matches, if one is set.
@@ -127,6 +259,36 @@ impl OverlayState {
         &self.directories
     }
 
+    /// Returns all file entries streamed so far.
+    #[must_use]
+    pub fn file_entries(&self) -> &[FileEntry] {
+        &self.files
+    }
+
+    /// Returns all `(name, subtitle)` theme pairs.
+    #[must_use]
+    pub fn theme_entries(&self) -> &[(String, String)] {
+        &self.themes
+    }
+
+    /// Returns the identity of the selected row: command, path, or theme name.
+    #[must_use]
+    pub fn selected_key(&self) -> Option<&str> {
+        self.visible
+            .get(self.selected)
+            .and_then(|&raw| self.key(raw))
+    }
+
+    /// Returns the selected theme name, or `None` outside the `Themes` overlay.
+    #[must_use]
+    pub fn selected_theme(&self) -> Option<&str> {
+        if self.kind == OverlayKind::Themes {
+            self.selected_key()
+        } else {
+            None
+        }
+    }
+
     /// Appends a character to the query and refilters.
     pub fn insert_char(&mut self, ch: char) {
         self.query.push(ch);
@@ -162,16 +324,52 @@ impl OverlayState {
         true
     }
 
-    /// Replaces the history entries and refilters, keeping the selection in range.
+    /// Replaces the history entries and re-ranks, keeping the selection by identity.
     pub fn set_history(&mut self, entries: Vec<HistoryEntry>) {
+        let anchor = self.anchor();
         self.history = entries;
-        self.refresh();
+        self.refresh_from(anchor);
     }
 
-    /// Replaces the directory entries and refilters, keeping the selection in range.
+    /// Replaces the directory entries and re-ranks, keeping the selection by identity.
     pub fn set_directories(&mut self, entries: Vec<DirectoryEntry>) {
+        let anchor = self.anchor();
         self.directories = entries;
-        self.refresh();
+        self.refresh_from(anchor);
+    }
+
+    /// Appends one streamed batch of the file walk and re-ranks, keeping the selection.
+    ///
+    /// `done` stops the loading indicator; `truncated` latches once any batch reports it.
+    pub fn append_files(&mut self, entries: Vec<FileEntry>, done: bool, truncated: bool) {
+        let anchor = self.anchor();
+        self.files.extend(entries);
+        self.loading = !done;
+        self.truncated |= truncated;
+        self.refresh_from(anchor);
+    }
+
+    /// Toggles the mark on the selected file and moves the selection down one row,
+    /// like fzf's `Tab`. The selection stops at the last row instead of wrapping.
+    ///
+    /// Returns `false` outside the `Files` overlay or when no row is selected.
+    pub fn toggle_mark(&mut self, max_visible: usize) -> bool {
+        if self.kind != OverlayKind::Files {
+            return false;
+        }
+        let Some(path) = self.selected_key().map(str::to_owned) else {
+            return false;
+        };
+        if !self.marked.remove(&path) {
+            self.marked.insert(path);
+        }
+        self.selected = self
+            .selected
+            .saturating_add(1)
+            .min(self.visible.len().saturating_sub(1));
+        self.track_selection = true;
+        self.sync_scroll(max_visible);
+        true
     }
 
     /// Moves the selection down one row, wrapping from the last row to the first.
@@ -187,6 +385,7 @@ impl OverlayState {
             .saturating_add(1)
             .checked_rem(len)
             .unwrap_or(0);
+        self.track_selection = true;
         self.sync_scroll(max_visible);
     }
 
@@ -200,6 +399,7 @@ impl OverlayState {
             .selected
             .checked_sub(1)
             .unwrap_or_else(|| len.saturating_sub(1));
+        self.track_selection = true;
         self.sync_scroll(max_visible);
     }
 
@@ -214,6 +414,7 @@ impl OverlayState {
             .selected
             .saturating_add(step)
             .min(len.saturating_sub(1));
+        self.track_selection = true;
         self.sync_scroll(max_visible);
     }
 
@@ -224,15 +425,21 @@ impl OverlayState {
         }
         let step = max_visible.max(1);
         self.selected = self.selected.saturating_sub(step);
+        self.track_selection = true;
         self.sync_scroll(max_visible);
     }
 
     /// Returns the action for the highlighted row, or `None` when nothing can be accepted.
     ///
     /// A directory whose path contains control characters yields `None`, because
-    /// submitting it would split the command across several lines.
+    /// submitting it would split the command across several lines. In the `Files`
+    /// overlay, marked paths win over the highlighted row; paths that cannot be
+    /// quoted safely are skipped.
     #[must_use]
     pub fn accept(&self) -> Option<OverlayAccept> {
+        if self.kind == OverlayKind::Files {
+            return self.accept_files();
+        }
         let raw = *self.visible.get(self.selected)?;
         match self.kind {
             OverlayKind::History => self
@@ -243,35 +450,120 @@ impl OverlayState {
                 let entry = self.directories.get(raw)?;
                 shell::cd_command(&entry.path).map(OverlayAccept::SubmitCommand)
             }
-            OverlayKind::Files | OverlayKind::Themes => None,
+            OverlayKind::Themes => self
+                .themes
+                .get(raw)
+                .map(|(name, _)| OverlayAccept::CommitTheme(name.clone())),
+            OverlayKind::Files => None,
+        }
+    }
+
+    fn accept_files(&self) -> Option<OverlayAccept> {
+        let quote = |path: &str| quote_for_insert(&format!("{}{path}", self.path_prefix));
+        let words: Vec<String> = if self.marked.is_empty() {
+            vec![quote(self.selected_key()?)?]
+        } else {
+            self.marked.iter().filter_map(|path| quote(path)).collect()
+        };
+        if words.is_empty() {
+            return None;
+        }
+        let text = words.join(" ");
+        Some(match self.replace_span {
+            Some(span) => OverlayAccept::ReplaceSpan { span, text },
+            None => OverlayAccept::InsertAtCursor(text),
+        })
+    }
+
+    /// Returns the identity of raw entry `raw`: command, path, or theme name.
+    fn key(&self, raw: usize) -> Option<&str> {
+        match self.kind {
+            OverlayKind::History => self.history.get(raw).map(|entry| entry.command.as_str()),
+            OverlayKind::Directory => self.directories.get(raw).map(|entry| entry.path.as_str()),
+            OverlayKind::Files => self.files.get(raw).map(|entry| entry.path.as_str()),
+            OverlayKind::Themes => self.themes.get(raw).map(|(name, _)| name.as_str()),
+        }
+    }
+
+    /// Builds a matcher for the current query, tuned for paths where rows are paths.
+    fn matcher(&self) -> OverlayMatcher {
+        match self.kind {
+            OverlayKind::Directory | OverlayKind::Files => OverlayMatcher::for_paths(&self.query),
+            OverlayKind::History | OverlayKind::Themes => OverlayMatcher::new(&self.query),
+        }
+    }
+
+    /// Ranks every raw entry: best score first, then the kind's tie-break.
+    ///
+    /// Ties fall back to recency for history (earlier is newer), frecency for
+    /// directories, shorter-then-lexicographic paths for files, and registry
+    /// order for themes.
+    fn ranked(&self) -> Vec<usize> {
+        let mut matcher = self.matcher();
+        match self.kind {
+            OverlayKind::History => filter::rank(
+                &mut matcher,
+                self.history.iter().map(|entry| entry.command.as_str()),
+                |_, _| Ordering::Equal,
+            ),
+            OverlayKind::Directory => filter::rank(
+                &mut matcher,
+                self.directories.iter().map(|entry| entry.path.as_str()),
+                |a, b| {
+                    let score = |raw: usize| self.directories.get(raw).map(|e| e.score_millis);
+                    score(b).cmp(&score(a))
+                },
+            ),
+            OverlayKind::Files => filter::rank(
+                &mut matcher,
+                self.files.iter().map(|entry| entry.path.as_str()),
+                |a, b| {
+                    let path = |raw: usize| self.files.get(raw).map(|e| e.path.as_str());
+                    let len = |raw: usize| path(raw).map(str::len);
+                    len(a).cmp(&len(b)).then_with(|| path(a).cmp(&path(b)))
+                },
+            ),
+            OverlayKind::Themes => filter::rank(
+                &mut matcher,
+                self.themes.iter().map(|(name, _)| name.as_str()),
+                |_, _| Ordering::Equal,
+            ),
         }
     }
 
     fn on_query_changed(&mut self) {
         self.selected = 0;
         self.scroll_offset = 0;
+        self.track_selection = false;
         self.refresh();
     }
 
+    /// Returns the selected row's identity when the selection follows it.
+    ///
+    /// Capture it before replacing entries: raw indices change meaning afterwards.
+    fn anchor(&self) -> Option<String> {
+        if self.track_selection {
+            self.selected_key().map(str::to_owned)
+        } else {
+            None
+        }
+    }
+
     fn refresh(&mut self) {
-        let terms = filter::terms(&self.query);
-        self.visible = match self.kind {
-            OverlayKind::History => self
-                .history
+        self.refresh_from(None);
+    }
+
+    /// Re-ranks the rows, then moves the selection onto `anchor` when it is still visible.
+    fn refresh_from(&mut self, anchor: Option<String>) {
+        self.visible = self.ranked();
+
+        if let Some(position) = anchor.and_then(|anchor| {
+            self.visible
                 .iter()
-                .enumerate()
-                .filter(|(_, entry)| filter::matches(&terms, &entry.command))
-                .map(|(index, _)| index)
-                .collect(),
-            OverlayKind::Directory => self
-                .directories
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| filter::matches(&terms, &entry.path))
-                .map(|(index, _)| index)
-                .collect(),
-            OverlayKind::Files | OverlayKind::Themes => Vec::new(),
-        };
+                .position(|&raw| self.key(raw) == Some(anchor.as_str()))
+        }) {
+            self.selected = position;
+        }
 
         let len = self.visible.len();
         if len == 0 {
@@ -279,7 +571,7 @@ impl OverlayState {
             self.scroll_offset = 0;
         } else {
             self.selected = self.selected.min(len.saturating_sub(1));
-            self.scroll_offset = self.scroll_offset.min(len.saturating_sub(1));
+            self.scroll_offset = self.scroll_offset.min(self.selected);
         }
     }
 
