@@ -707,3 +707,62 @@ fn uniform_random_bytes_never_panic() {
         assert!(decoder.buffered_len() <= MAX_PASTE_BYTES + MAX_SEQUENCE_BYTES);
     }
 }
+
+/// Decodes `bytes` through repeated `feed_step` calls, recording consumption.
+fn decode_stepwise(bytes: &[u8], expecting_report: bool) -> (Vec<InputEvent>, Vec<usize>) {
+    let mut decoder = InputDecoder::new();
+    decoder.set_expecting_cursor_report(expecting_report);
+    let mut events = Vec::new();
+    let mut used = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (out, n) = decoder.feed_step(rest);
+        assert!(n >= 1 && n <= rest.len());
+        assert!(
+            out.events.len() <= 2,
+            "one step emits at most one event burst"
+        );
+        events.extend(out.events);
+        used.push(n);
+        rest = rest.get(n..).unwrap_or_default();
+    }
+    (events, used)
+}
+
+#[test]
+fn feed_step_matches_feed_for_every_fixture() {
+    for (bytes, expecting_report, expected) in fixtures() {
+        let (events, used) = decode_stepwise(bytes, expecting_report);
+        assert_eq!(
+            events,
+            decode_chunks([bytes], expecting_report),
+            "{bytes:?}"
+        );
+        assert_eq!(events, expected, "{bytes:?}");
+        assert_eq!(used.iter().sum::<usize>(), bytes.len());
+    }
+}
+
+#[test]
+fn feed_step_stops_right_after_each_event() {
+    let mut decoder = InputDecoder::new();
+    let input = b"a\r\x1b[Aanswer\r";
+    let (out, used) = decoder.feed_step(input);
+    assert_eq!(used, 1);
+    assert_eq!(
+        out.events,
+        [InputEvent::Key(Key::plain(KeyCode::Char('a')))]
+    );
+    let (out, used) = decoder.feed_step(&input[1..]);
+    assert_eq!(used, 1);
+    assert_eq!(out.events, [InputEvent::Key(Key::plain(KeyCode::Enter))]);
+    let (out, used) = decoder.feed_step(&input[2..]);
+    assert_eq!(used, 3);
+    assert_eq!(out.events, [InputEvent::Key(Key::plain(KeyCode::Up))]);
+    assert_eq!(decoder.feed_step(&[]), (DecodeOutput::default(), 0));
+    // A trailing lone ESC consumes the rest and arms the timer.
+    let (out, used) = decoder.feed_step(b"\x1b");
+    assert_eq!(used, 1);
+    assert_eq!(out.events, []);
+    assert!(out.arm_esc_timer);
+}

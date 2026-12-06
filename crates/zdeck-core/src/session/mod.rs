@@ -42,6 +42,19 @@ pub struct Session {
     /// Multiline buffer (`submitted_text + "\n"`) to restore once the `Abort`
     /// cycle finishes and `Prompt` reopens.
     pub restore_after_abort: Option<String>,
+    /// Draft line to restore when the next prompt opens (for example, after
+    /// an `Alt-C` `cd` replaced the visible buffer).
+    pub restore_draft: Option<String>,
+    /// Whether Zsh finished echoing the submitted line (`Marker::Echoed`) in
+    /// the current `Submitting` cycle.
+    pub echoed_seen: bool,
+    /// Whether one leading `\r\r\n` / `\r\n` should be stripped from the
+    /// next PTY bytes after `Marker::Echoed`.
+    pub strip_echo_newline: bool,
+    /// Whether the Zsh history seed was requested.
+    pub history_requested: bool,
+    /// Whether the boot-timeout warning was already printed.
+    pub degraded_warned: bool,
 }
 
 impl Session {
@@ -83,6 +96,33 @@ impl Session {
     #[must_use]
     pub const fn is_passthrough(&self) -> bool {
         matches!(self.mode, Mode::Booting | Mode::Running | Mode::Degraded)
+    }
+
+    /// Resets per-submission echo tracking when a new line is handed to Zsh.
+    pub const fn begin_submit(&mut self) {
+        self.echoed_seen = false;
+        self.strip_echo_newline = false;
+        self.set_mode(Mode::Submitting);
+    }
+
+    /// Records `Marker::Echoed`: later PTY bytes are shell output, not ZLE echo.
+    pub const fn mark_echoed(&mut self) {
+        if matches!(self.mode, Mode::Submitting) && !self.echoed_seen {
+            self.echoed_seen = true;
+            self.strip_echo_newline = true;
+        }
+    }
+
+    /// Strips the newline ZLE prints right after the echoed line, once.
+    #[must_use]
+    pub fn strip_after_echo<'a>(&mut self, chunk: &'a [u8]) -> &'a [u8] {
+        if !std::mem::take(&mut self.strip_echo_newline) {
+            return chunk;
+        }
+        chunk
+            .strip_prefix(b"\r\r\n")
+            .or_else(|| chunk.strip_prefix(b"\r\n"))
+            .unwrap_or(chunk)
     }
 
     /// Takes the held stdin bytes.

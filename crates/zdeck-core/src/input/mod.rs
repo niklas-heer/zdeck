@@ -148,6 +148,46 @@ impl InputDecoder {
         out
     }
 
+    /// Feeds bytes only until the first decoded event, returning the output
+    /// and the number of bytes consumed.
+    ///
+    /// Callers that must stop decoding the instant an event changes who owns
+    /// the keyboard (for example, `Enter` handing input to a running command)
+    /// call this in a loop and route the unconsumed tail elsewhere. Feeding a
+    /// stream through repeated `feed_step` calls yields the same events as one
+    /// [`InputDecoder::feed`] call.
+    ///
+    /// ```
+    /// use zdeck_core::input::InputDecoder;
+    ///
+    /// let mut decoder = InputDecoder::new();
+    /// let (out, used) = decoder.feed_step(b"a\rrest");
+    /// assert_eq!(out.events.len(), 1);
+    /// assert_eq!(used, 1);
+    /// ```
+    pub fn feed_step(&mut self, bytes: &[u8]) -> (DecodeOutput, usize) {
+        let mut out = DecodeOutput::default();
+        if bytes.is_empty() {
+            return (out, 0);
+        }
+        let was_armed = std::mem::take(&mut self.esc_timer_armed);
+        let mut consumed = 0_usize;
+        for &byte in bytes {
+            consumed = consumed.saturating_add(1);
+            self.step(byte, &mut out.events);
+            if !out.events.is_empty() {
+                break;
+            }
+        }
+        if self.state.awaits_esc_timeout() {
+            self.esc_timer_armed = true;
+            out.arm_esc_timer = true;
+        } else if was_armed {
+            out.cancel_esc_timer = true;
+        }
+        (out, consumed)
+    }
+
     /// Flushes a pending lone `ESC` byte after the disambiguation timer fires.
     pub fn on_esc_timeout(&mut self) -> DecodeOutput {
         self.esc_timer_armed = false;

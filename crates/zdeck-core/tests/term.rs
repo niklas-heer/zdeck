@@ -397,3 +397,21 @@ fn prompt_filter_separates_background_output_from_zle_noise() {
         assert_eq!(lines, expected, "split at {split}");
     }
 }
+
+#[test]
+fn echoed_marker_is_authenticated_and_parsed() {
+    let mut input = b"ls".to_vec();
+    input.extend(marker("echoed", false));
+    input.extend_from_slice(b"\r\n");
+    assert_eq!(
+        scan(&input),
+        [
+            PtyItem::Bytes(b"ls".to_vec()),
+            PtyItem::Marker(Marker::Echoed),
+            PtyItem::Bytes(b"\r\n".to_vec()),
+        ]
+    );
+    // Extra arguments are rejected and pass through verbatim.
+    let bad = marker("echoed;1", true);
+    assert_eq!(passthrough(&scan(&bad)), bad);
+}

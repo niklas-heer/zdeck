@@ -60,6 +60,57 @@ impl LocalHistory {
         self.entries.push(line.to_owned());
     }
 
+    /// Seeds older entries (oldest first) from the shell's own history,
+    /// keeping lines pushed during this session as the newest.
+    ///
+    /// ```
+    /// use zdeck_core::session::LocalHistory;
+    ///
+    /// let mut history = LocalHistory::new();
+    /// history.push("now");
+    /// history.seed(vec!["old".into(), "old".into(), " ".into(), "older".into()]);
+    /// assert_eq!(history.entries(), ["old", "older", "now"]);
+    /// ```
+    pub fn seed(&mut self, entries: Vec<String>) {
+        let mut seeded: Vec<String> =
+            Vec::with_capacity(entries.len().saturating_add(self.entries.len()));
+        for line in entries.into_iter().chain(std::mem::take(&mut self.entries)) {
+            if line.trim().is_empty() || seeded.last().is_some_and(|last| *last == line) {
+                continue;
+            }
+            seeded.push(line);
+        }
+        let excess = seeded.len().saturating_sub(MAX_LOCAL_HISTORY);
+        seeded.drain(..excess);
+        self.entries = seeded;
+        self.index = None;
+        self.draft.clear();
+    }
+
+    /// Returns the newest entry that strictly extends `prefix`.
+    ///
+    /// ```
+    /// use zdeck_core::session::LocalHistory;
+    ///
+    /// let mut history = LocalHistory::new();
+    /// history.push("git status");
+    /// history.push("git push");
+    /// assert_eq!(history.latest_with_prefix("git s"), Some("git status"));
+    /// assert_eq!(history.latest_with_prefix("git push"), None);
+    /// assert_eq!(history.latest_with_prefix(""), None);
+    /// ```
+    #[must_use]
+    pub fn latest_with_prefix(&self, prefix: &str) -> Option<&str> {
+        if prefix.is_empty() {
+            return None;
+        }
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.len() > prefix.len() && entry.starts_with(prefix))
+            .map(String::as_str)
+    }
+
     /// Ends navigation without changing entries.
     pub fn stop(&mut self) {
         self.index = None;

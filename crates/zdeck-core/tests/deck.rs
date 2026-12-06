@@ -2,9 +2,9 @@
 
 use zdeck_core::{
     Candidate, CandidateKind, CursorPos, Deck, DeckConfig, DirectoryEntry, DrawerView, Effect,
-    Event, Generation, HistoryEntry, Marker, Micros, Mode, PresentOp, QueryData, QueryKind,
-    QueryReply, ShellFrame, ShellMeta, ShellRequest, SignalKind, Size, SourceId, StyledLine,
-    Suffix, TimerId,
+    Event, Generation, HistoryEntry, Marker, Micros, Mode, PresentOp, QueryData, QueryError,
+    QueryKind, QueryReply, Seq, ShellFrame, ShellMeta, ShellNames, ShellRequest, SignalKind, Size,
+    SourceId, StyledLine, Suffix, TimerId,
 };
 
 const NONCE: &str = "3f2a9c1e7b6d4058a1c2e3f4a5b6c7d8";
@@ -76,8 +76,10 @@ impl H {
         self.feed(Event::Pty(bytes.to_vec()))
     }
 
+    /// Sends the state report that precedes the next `end` marker.
     fn meta(&mut self, cwd: &str) -> Vec<Effect> {
         self.feed(Event::Shell(ShellFrame::State(ShellMeta {
+            seq: Seq(self.seq.saturating_add(1)),
             cwd: cwd.into(),
             ..ShellMeta::default()
         })))
@@ -227,8 +229,13 @@ fn full_lifecycle_cycle() {
     h.seq = 1;
     let fx = h.pty(&end(1, 0, "1000.000000"));
     assert_eq!(h.deck.mode(), Mode::Syncing);
-    assert!(has(&fx, &Effect::CancelTimer(TimerId::BOOT_TIMEOUT)));
+    // The boot timer stays armed until the first prompt actually opens.
+    assert!(!has(&fx, &Effect::CancelTimer(TimerId::BOOT_TIMEOUT)));
     assert!(has(&fx, &Effect::SendShell(ShellRequest::Sync)));
+    assert!(has(
+        &fx,
+        &Effect::SendShell(ShellRequest::History { limit: 500 })
+    ));
     assert!(has(&fx, &Effect::SendShell(ShellRequest::Names)));
     let term = terminal_bytes(&fx);
     assert!(contains(&term, b"\x1b]133;D;0\x1b\\"));
@@ -251,6 +258,7 @@ fn full_lifecycle_cycle() {
     let fx = h.stdin(b"\x1b[10;1R");
     assert_eq!(h.deck.mode(), Mode::Prompt);
     assert_eq!(h.deck.cursor_anchor(), Some(CursorPos { row: 9, col: 0 }));
+    assert!(has(&fx, &Effect::CancelTimer(TimerId::BOOT_TIMEOUT)));
     assert!(has(
         &fx,
         &Effect::CancelTimer(TimerId::CURSOR_QUERY_TIMEOUT)
@@ -332,11 +340,21 @@ fn boot_timeout_degrades_to_passthrough() {
         terminal_bytes(&h.pty(b"\x1b[?1049hfull")),
         b"\x1b[?1049hfull"
     );
-    // Late integration markers never pull a degraded session back.
-    h.pty(&end(1, 0, "1.0"));
+    // A slow `.zshrc` that finishes late recovers into a real prompt.
+    let fx = h.pty(&end(1, 0, "1.0"));
+    assert_eq!(h.deck.mode(), Mode::Syncing);
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::SetTimer {
+            id: TimerId::BOOT_TIMEOUT,
+            ..
+        }
+    )));
     h.pty(&ready(1));
-    assert_eq!(h.deck.mode(), Mode::Degraded);
-    assert_eq!(pty_bytes(&h.stdin(b"\r")), b"\r");
+    h.feed(Event::Shell(ShellFrame::Sync { typeahead: vec![] }));
+    let fx = h.stdin(b"\x1b[3;1R");
+    assert_eq!(h.deck.mode(), Mode::Prompt);
+    assert!(has(&fx, &Effect::CancelTimer(TimerId::BOOT_TIMEOUT)));
 }
 
 #[test]
@@ -953,8 +971,22 @@ fn ctrl_c_while_running_goes_to_pty() {
 fn ctrl_z_at_empty_prompt_submits_fg() {
     let mut h = H::new();
     h.boot();
+    h.feed(Event::Shell(ShellFrame::State(ShellMeta {
+        seq: Seq(1),
+        jobs: 1,
+        ..ShellMeta::default()
+    })));
     let fx = h.stdin(b"\x1a");
     assert_eq!(submits(&fx), ["fg"]);
+}
+
+#[test]
+fn ctrl_z_without_jobs_is_a_noop() {
+    let mut h = H::new();
+    h.boot();
+    let fx = h.stdin(b"\x1a");
+    assert_eq!(submits(&fx), NO_SUBMITS);
+    assert_eq!(h.deck.mode(), Mode::Prompt);
 }
 
 #[test]
@@ -1082,4 +1114,506 @@ fn shell_end_marker_is_parsed_with_epoch() {
             at_micros: Micros(12_000_500),
         })]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3 council hardening
+// ---------------------------------------------------------------------------
+
+fn cand_with(value: &str, kind: CandidateKind, suffix: Suffix) -> Candidate {
+    Candidate {
+        kind,
+        suffix,
+        ..cand(value, SourceId::Filesystem)
+    }
+}
+
+fn opens(effects: &[Effect]) -> Vec<Option<CursorPos>> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Present(PresentOp::Open { anchor, .. }) => Some(*anchor),
+            _ => None,
+        })
+        .collect()
+}
+
+fn overlay_hint(h: &H) -> Option<String> {
+    match &h.deck.view().drawer {
+        DrawerView::Overlay(view) => view.empty_hint.clone(),
+        _ => None,
+    }
+}
+
+fn unavailable(h: &mut H, source: SourceId) -> Vec<Effect> {
+    let generation = h.deck.generation();
+    h.feed(Event::Query(QueryReply {
+        generation,
+        source,
+        outcome: Err(QueryError::Unavailable),
+    }))
+}
+
+#[test]
+fn bytes_after_enter_in_one_chunk_reach_the_command_raw() {
+    let mut h = H::new();
+    h.boot();
+    let fx = h.stdin(b"read x\ranswer\r");
+    assert_eq!(submits(&fx), ["read x"]);
+    assert_eq!(pty_bytes(&fx), b"");
+    assert_eq!(h.deck.editor_text(), "");
+    let fx = h.pty(&start(1, "1.0"));
+    assert_eq!(pty_bytes(&fx), b"answer\r");
+
+    let mut h = H::new();
+    h.boot();
+    let fx = h.stdin(b"sleep 5\r\x03");
+    assert_eq!(submits(&fx), ["sleep 5"]);
+    assert_eq!(pty_bytes(&h.pty(&start(1, "1.0"))), b"\x03");
+}
+
+#[test]
+fn echoed_marker_shows_parse_errors_and_routes_keys_to_zsh() {
+    let mut h = H::new();
+    h.boot();
+    h.stdin(b"echo )\r");
+    assert_eq!(terminal_bytes(&h.pty(b"echo )")), b"");
+    assert_eq!(pty_bytes(&h.stdin(b"y")), b"");
+    let mut bytes = marker(NONCE, "echoed");
+    bytes.extend_from_slice(b"\r\nzsh: parse error near `)'\r\n");
+    let fx = h.pty(&bytes);
+    assert_eq!(pty_bytes(&fx), b"y");
+    assert_eq!(terminal_bytes(&fx), b"zsh: parse error near `)'\r\n");
+    assert_eq!(h.deck.mode(), Mode::Submitting);
+    assert_eq!(pty_bytes(&h.stdin(b"n")), b"n");
+
+    // The next submission drops ZLE echo again until its own `echoed`.
+    h.cycle(1, "2.0");
+    h.stdin(b"ls\r");
+    assert_eq!(terminal_bytes(&h.pty(b"ls\r\n")), b"");
+}
+
+#[test]
+fn ctrl_c_reaches_zsh_after_echo_even_while_aborting_ps2() {
+    let mut h = H::new();
+    h.boot();
+    h.stdin(b"echo hi\r");
+    // Before the echo, keys (Ctrl-C included) are held.
+    assert_eq!(pty_bytes(&h.stdin(b"\x03")), b"");
+    h.pty(&marker(NONCE, "echoed"));
+    h.pty(&marker(NONCE, "cont"));
+    let fx = h.stdin(b"a\x03b");
+    assert_eq!(pty_bytes(&fx), b"\x03");
+}
+
+#[test]
+fn boot_timeout_during_initial_syncing_degrades() {
+    let mut h = H::new();
+    h.pty(b"motd\r\n");
+    h.pty(&end(1, 0, "1.0"));
+    assert_eq!(h.deck.mode(), Mode::Syncing);
+    h.stdin(b"ls\r");
+    // `ready` never arrives (for example, `unsetopt zle`).
+    let fx = h.feed(Event::Timer(TimerId::BOOT_TIMEOUT));
+    assert_eq!(h.deck.mode(), Mode::Degraded);
+    assert!(contains(&terminal_bytes(&fx), b"zdeck:"));
+    assert_eq!(pty_bytes(&fx), b"ls\r");
+    assert_eq!(pty_bytes(&h.stdin(b"x")), b"x");
+}
+
+#[test]
+fn quoted_completion_keeps_the_opening_quote() {
+    let cases: [(&[u8], Candidate, &str); 4] = [
+        (
+            b"cat \"my f",
+            cand_with("my file.txt", CandidateKind::File, Suffix::Space),
+            "cat \"my file.txt\" ",
+        ),
+        (
+            b"cd \"my d",
+            cand_with("my dir/", CandidateKind::Directory, Suffix::Slash),
+            "cd \"my dir/",
+        ),
+        (
+            b"cat 'it",
+            cand_with("it's", CandidateKind::File, Suffix::Space),
+            "cat 'it'\\''s' ",
+        ),
+        (
+            b"cat \"a",
+            cand_with("a\"b", CandidateKind::File, Suffix::None),
+            "cat \"a\\\"b",
+        ),
+    ];
+    for (typed, candidate, expected) in cases {
+        let mut h = H::new();
+        h.boot();
+        h.stdin(typed);
+        h.stdin(b"\t");
+        h.reply(SourceId::Filesystem, QueryData::Candidates(vec![candidate]));
+        assert!(h.deck.is_menu_open(), "{expected}");
+        h.stdin(b"\t");
+        assert_eq!(h.deck.editor_text(), expected);
+    }
+}
+
+#[test]
+fn shutdown_always_resets_leaked_modes() {
+    let mut h = H::new();
+    h.boot();
+    h.stdin(b"vim\r");
+    h.pty(&start(1, "1.0"));
+    h.pty(b"\x1b[?1049h\x1b[?25l");
+    let fx = h.feed(Event::Signal(SignalKind::SigTerm));
+    let term = terminal_bytes(&fx);
+    assert!(contains(&term, b"\x1b[?1049l"));
+    assert!(contains(&term, b"\x1b[?25h"));
+    assert!(matches!(fx.last(), Some(Effect::Exit { code: 143 })));
+
+    let mut h = H::new();
+    h.feed(Event::Timer(TimerId::BOOT_TIMEOUT));
+    h.pty(b"loading");
+    h.feed(Event::Timer(TimerId::BOOT_TIMEOUT));
+    assert_eq!(h.deck.mode(), Mode::Degraded);
+    h.pty(b"\x1b[?1049h");
+    let fx = h.feed(Event::PtyClosed { exit_code: Some(1) });
+    assert!(contains(&terminal_bytes(&fx), b"\x1b[?1049l"));
+    assert!(matches!(fx.last(), Some(Effect::Exit { code: 1 })));
+}
+
+#[test]
+fn viewport_anchor_is_owned_by_core() {
+    let mut h = H::new();
+    h.meta("/");
+    h.sync(0, "1.0", b"");
+    let fx = h.stdin(b"\x1b[7;3R");
+    assert_eq!(opens(&fx), [Some(CursorPos { row: 6, col: 2 })]);
+    h.stdin(b"ls");
+    let fx = h.stdin(b"\x03");
+    assert_eq!(opens(&fx), [None]);
+    let fx = h.stdin(b"\x0c");
+    assert_eq!(opens(&fx), [Some(CursorPos { row: 0, col: 0 })]);
+}
+
+#[test]
+fn osc7_and_git_wait_for_state_matching_end() {
+    let mut h = H::new();
+    h.boot();
+    h.stdin(b"cd /tmp\r");
+    h.pty(&start(1, "1.0"));
+    // Stale state (previous seq) arrives; `end` must not report its cwd.
+    let fx = h.sync(0, "2.0", b"");
+    assert!(!contains(&terminal_bytes(&fx), b"\x1b]7;"));
+    let fx = h.stdin(b"\x1b[3;1R");
+    assert!(
+        started_queries(&fx)
+            .iter()
+            .all(|(s, _)| *s != SourceId::Git)
+    );
+    assert_eq!(h.deck.mode(), Mode::Prompt);
+
+    let fx = h.feed(Event::Shell(ShellFrame::State(ShellMeta {
+        seq: Seq(2),
+        cwd: "/tmp".into(),
+        ..ShellMeta::default()
+    })));
+    assert!(contains(&terminal_bytes(&fx), b"\x1b]7;file:///tmp\x1b\\"));
+    assert!(started_queries(&fx).iter().any(|(source, kind)| {
+        *source == SourceId::Git && *kind == QueryKind::GitStatus { cwd: "/tmp".into() }
+    }));
+    // A duplicate report neither re-emits OSC 7 nor re-queries Git.
+    let fx = h.feed(Event::Shell(ShellFrame::State(ShellMeta {
+        seq: Seq(2),
+        cwd: "/tmp".into(),
+        ..ShellMeta::default()
+    })));
+    assert!(!contains(&terminal_bytes(&fx), b"\x1b]7;"));
+    assert_eq!(started_queries(&fx), []);
+}
+
+#[test]
+fn moving_to_another_word_closes_the_menu() {
+    let mut h = H::new();
+    h.boot();
+    open_menu(&mut h, b"git ch", &["checkout", "cherry-pick"]);
+    assert!(h.deck.is_menu_open());
+    let generation = h.deck.generation();
+    // Moving within the same word keeps the menu.
+    h.stdin(b"\x02");
+    assert!(h.deck.is_menu_open());
+    let fx = h.stdin(b"\x01");
+    assert!(!h.deck.is_menu_open());
+    assert_eq!(h.deck.generation(), generation.next());
+    assert!(fx.iter().any(|e| matches!(e, Effect::CancelQueries { .. })));
+    // Late replies for the old word never reopen the menu.
+    h.reply_at(
+        generation,
+        SourceId::Carapace,
+        QueryData::Candidates(vec![cand("checkout", SourceId::Carapace)]),
+    );
+    assert!(!h.deck.is_menu_open());
+    assert_eq!(h.deck.editor_text(), "git ch");
+}
+
+#[test]
+fn tab_on_speculative_menu_still_asks_zsh_once() {
+    let mut h = H::new();
+    h.boot();
+    h.stdin(b"git ch");
+    let fx = h.feed(Event::Timer(TimerId::COMPLETION_DEBOUNCE));
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e, Effect::SendShell(ShellRequest::Complete { .. })))
+    );
+    h.reply(
+        SourceId::Carapace,
+        QueryData::Candidates(vec![cand("checkout", SourceId::Carapace)]),
+    );
+    assert!(h.deck.is_menu_open());
+    let fx = h.stdin(b"\t");
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, Effect::SendShell(ShellRequest::Complete { .. })))
+    );
+    // The buffer is untouched so Zsh's answer can still merge in.
+    assert_eq!(h.deck.editor_text(), "git ch");
+    assert_eq!(h.deck.menu().selected(), Some(0));
+    let fx = h.stdin(b"\t");
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e, Effect::SendShell(ShellRequest::Complete { .. })))
+    );
+    assert_eq!(h.deck.editor_text(), "git checkout ");
+}
+
+#[test]
+fn overlay_edits_requery_providers() {
+    let mut h = H::new();
+    h.boot();
+    h.stdin(b"\x12");
+    let before = h.deck.generation();
+    let fx = h.stdin(b"x");
+    assert!(h.deck.generation() > before);
+    assert!(started_queries(&fx).iter().any(|(source, kind)| {
+        *source == SourceId::Atuin
+            && matches!(kind, QueryKind::HistorySearch { query, .. } if query == "x")
+    }));
+    let fx = h.stdin(b"\x7f");
+    assert!(started_queries(&fx).iter().any(|(source, kind)| {
+        *source == SourceId::Atuin
+            && matches!(kind, QueryKind::HistorySearch { query, .. } if query.is_empty())
+    }));
+    h.stdin(b"\x1b");
+    h.feed(Event::Timer(TimerId::ESC_DISAMBIGUATE));
+
+    h.stdin(b"\x1bc");
+    let fx = h.stdin(b"pr");
+    assert!(started_queries(&fx).iter().any(|(source, kind)| {
+        *source == SourceId::Zoxide
+            && matches!(kind, QueryKind::Directories { query, .. } if query == "pr")
+    }));
+}
+
+#[test]
+fn missing_overlay_tools_show_an_empty_hint() {
+    let mut h = H::new();
+    h.boot();
+    h.stdin(b"\x12");
+    unavailable(&mut h, SourceId::Atuin);
+    assert_eq!(overlay_hint(&h).as_deref(), Some("atuin not installed"));
+    h.stdin(b"\x1b");
+    h.feed(Event::Timer(TimerId::ESC_DISAMBIGUATE));
+    assert!(h.deck.overlay().is_none());
+
+    h.stdin(b"\x1bc");
+    assert_eq!(overlay_hint(&h), None);
+    unavailable(&mut h, SourceId::Zoxide);
+    assert_eq!(overlay_hint(&h).as_deref(), Some("zoxide not installed"));
+}
+
+#[test]
+fn directory_jump_preserves_the_draft_line() {
+    let mut h = H::new();
+    h.boot();
+    h.stdin(b"make test");
+    h.stdin(b"\x1bc");
+    h.reply(
+        SourceId::Zoxide,
+        QueryData::Directories(vec![DirectoryEntry {
+            path: "/srv/app".into(),
+            score_millis: 1,
+        }]),
+    );
+    let fx = h.stdin(b"\r");
+    assert_eq!(submits(&fx).len(), 1);
+    assert_eq!(h.deck.mode(), Mode::Submitting);
+    h.pty(&start(1, "1.0"));
+    h.cycle(0, "1.1");
+    assert_eq!(h.deck.editor_text(), "make test");
+}
+
+#[test]
+fn zsh_history_seeds_navigation_and_ghost_fallback() {
+    let mut h = H::new();
+    h.boot();
+    h.feed(Event::Shell(ShellFrame::History(vec![
+        "git status".into(),
+        "cargo test".into(),
+    ])));
+    assert_eq!(h.deck.history(), ["git status", "cargo test"]);
+    // Ghost text comes from local history before (or without) Atuin.
+    h.stdin(b"git s");
+    assert_eq!(h.deck.ghost(), Some("git status"));
+    unavailable(&mut h, SourceId::Atuin);
+    assert_eq!(h.deck.ghost(), Some("git status"));
+    // An empty Atuin answer also falls back to local history.
+    h.reply(SourceId::Atuin, QueryData::History(vec![]));
+    assert_eq!(h.deck.ghost(), Some("git status"));
+    h.stdin(b"\x15");
+    h.stdin(b"\x1b[A");
+    assert_eq!(h.deck.editor_text(), "cargo test");
+}
+
+#[test]
+fn ctrl_d_on_empty_prompt_exits() {
+    let mut h = H::new();
+    h.boot();
+    h.stdin(b"ab\x01");
+    let fx = h.stdin(b"\x04");
+    assert_eq!(submits(&fx), NO_SUBMITS);
+    assert_eq!(h.deck.editor_text(), "b");
+    h.stdin(b"\x15\x0b");
+    let fx = h.stdin(b"\x04");
+    assert_eq!(submits(&fx), ["exit"]);
+}
+
+#[test]
+fn command_position_offers_shell_names() {
+    let mut h = H::new();
+    h.boot();
+    h.feed(Event::Shell(ShellFrame::Names(ShellNames {
+        aliases: vec!["ll".into()],
+        functions: vec!["lsx".into()],
+        builtins: vec!["local".into()],
+        named_dirs: vec![],
+    })));
+    h.stdin(b"l");
+    h.stdin(b"\t");
+    assert!(h.deck.is_menu_open());
+    let kinds: Vec<_> = h
+        .deck
+        .menu()
+        .items()
+        .iter()
+        .map(|ranked| (ranked.candidate.value.clone(), ranked.candidate.kind))
+        .collect();
+    assert!(kinds.contains(&("ll".into(), CandidateKind::Alias)));
+    assert!(kinds.contains(&("lsx".into(), CandidateKind::Function)));
+    assert!(kinds.contains(&("local".into(), CandidateKind::Command)));
+    assert!(
+        h.deck
+            .menu()
+            .items()
+            .iter()
+            .all(|ranked| ranked.candidate.source == SourceId::Builtin)
+    );
+}
+
+#[test]
+fn status_cwd_is_shortened_with_home() {
+    let config = DeckConfig {
+        session_nonce: NONCE.into(),
+        show_info_panel: false,
+        home: Some("/home/me".into()),
+        ..DeckConfig::default()
+    };
+    let mut h = H::new();
+    h.deck = Deck::new(config, Size::new(80, 24));
+    h.meta("/home/me/src");
+    h.cycle(0, "1.0");
+    assert_eq!(h.deck.view().status.cwd, "~/src");
+}
+
+#[test]
+fn git_errors_clear_stale_status() {
+    let mut h = H::new();
+    h.boot();
+    h.reply(
+        SourceId::Git,
+        QueryData::GitStatus(Some(zdeck_core::GitStatusInfo {
+            branch: "main".into(),
+            ..zdeck_core::GitStatusInfo::default()
+        })),
+    );
+    assert!(h.deck.view().status.git.is_some());
+    h.feed(Event::Query(QueryReply {
+        generation: h.deck.generation(),
+        source: SourceId::Git,
+        outcome: Err(QueryError::Io("not a repo".into())),
+    }));
+    assert!(h.deck.view().status.git.is_none());
+}
+
+#[test]
+fn info_panel_data_is_dropped_when_the_command_changes() {
+    let info = zdeck_core::CommandInfoData {
+        synopsis: "git <cmd>".into(),
+        summary: "the stupid content tracker".into(),
+        active_flag: None,
+        expected_arg: None,
+        examples: vec![],
+    };
+    let with_info = |typed: &[u8], reply: bool| {
+        let mut h = H::new();
+        h.deck = Deck::new(
+            DeckConfig {
+                session_nonce: NONCE.into(),
+                show_info_panel: true,
+                ..DeckConfig::default()
+            },
+            Size::new(80, 24),
+        );
+        h.boot();
+        h.stdin(b"git ");
+        let fx = h.feed(Event::Timer(TimerId::COMPLETION_DEBOUNCE));
+        assert!(
+            started_queries(&fx)
+                .iter()
+                .any(|(_, kind)| matches!(kind, QueryKind::CommandInfo { .. }))
+        );
+        if reply {
+            h.reply(
+                SourceId::Carapace,
+                QueryData::CommandInfo(Some(info.clone())),
+            );
+        }
+        h.stdin(typed);
+        h.deck.view().drawer.clone()
+    };
+    // Same command keeps the panel; a different command drops stale data.
+    assert_ne!(with_info(b"c", true), with_info(b"c", false));
+    assert_eq!(with_info(b"\x01x", true), with_info(b"\x01x", false));
+
+    // Carapace errors clear the panel data too.
+    let mut h = H::new();
+    h.deck = Deck::new(
+        DeckConfig {
+            session_nonce: NONCE.into(),
+            show_info_panel: true,
+            ..DeckConfig::default()
+        },
+        Size::new(80, 24),
+    );
+    h.boot();
+    h.stdin(b"git ");
+    h.feed(Event::Timer(TimerId::COMPLETION_DEBOUNCE));
+    let empty = h.deck.view().drawer.clone();
+    h.reply(SourceId::Carapace, QueryData::CommandInfo(Some(info)));
+    assert_ne!(h.deck.view().drawer, empty);
+    h.feed(Event::Query(QueryReply {
+        generation: h.deck.generation(),
+        source: SourceId::Carapace,
+        outcome: Err(QueryError::Timeout),
+    }));
+    assert_eq!(h.deck.view().drawer, empty);
 }

@@ -41,6 +41,7 @@ pub fn parse_marker_payload(payload: &[u8], nonce: &[u8]) -> Option<Marker> {
             seq: parse_seq(seq)?,
         }),
         (b"accept", []) => Some(Marker::Accept),
+        (b"echoed", []) => Some(Marker::Echoed),
         (b"start", [seq, at]) => Some(Marker::Start {
             seq: parse_seq(seq)?,
             at_micros: parse_epoch(at)?,
@@ -161,6 +162,10 @@ mod tests {
             parse_marker_payload(&payload("cont"), NONCE),
             Some(Marker::Continuation)
         );
+        assert_eq!(
+            parse_marker_payload(&payload("echoed"), NONCE),
+            Some(Marker::Echoed)
+        );
     }
 
     #[test]
@@ -171,6 +176,7 @@ mod tests {
         assert_eq!(parse_marker_payload(b";accept", b""), None);
         for bad in [
             "accept;1",
+            "echoed;1",
             "cont;",
             "ready",
             "ready;",
