@@ -4,11 +4,19 @@
 //! format. Output is NUL-separated records of tab-separated fields so that
 //! multi-line commands survive the round trip. All parsing lives in pure
 //! functions so it can be tested without a real `atuin` installation.
+//!
+//! Each record starts with an `@`-prefixed age field from Atuin's
+//! `{relativetime}` key. Atuin computes that age against its own clock, so no
+//! time zone handling is needed here. Atuin versions without that key reject
+//! the format; the provider then retries with the age-less legacy format and
+//! keeps using it.
 
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,10 +35,15 @@ pub const OUTPUT_CAP_BYTES: usize = 1_048_576;
 /// Number of newest records scanned when searching for ghost text.
 pub const GHOST_SCAN_LIMIT: usize = 256;
 
-/// Output format: exit status, duration, directory, command (tab-separated).
+/// Output format: `@`-prefixed age, exit status, duration, directory, and
+/// command (tab-separated).
 ///
 /// The command is last so that any tab characters inside it stay in one field.
-const RECORD_FORMAT: &str = "{exit}\t{duration}\t{directory}\t{command}";
+/// The `@` marks the age field, which a legacy record never starts with.
+const RECORD_FORMAT: &str = "@{relativetime}\t{exit}\t{duration}\t{directory}\t{command}";
+
+/// Age-less output format for Atuin versions without the `{relativetime}` key.
+const LEGACY_RECORD_FORMAT: &str = "{exit}\t{duration}\t{directory}\t{command}";
 
 /// Sleep between `try_wait` polls while a child process is running.
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
@@ -40,8 +53,10 @@ const POLL_INTERVAL: Duration = Duration::from_millis(2);
 pub enum SearchMode {
     /// Match commands that begin with the query (ghost text).
     Prefix,
-    /// Match commands containing every whitespace-separated term (overlay).
+    /// Match commands containing every whitespace-separated term.
     Fulltext,
+    /// Match commands fuzzily, keeping loose matches for local re-ranking (overlay).
+    Fuzzy,
 }
 
 impl SearchMode {
@@ -49,6 +64,7 @@ impl SearchMode {
         match self {
             Self::Prefix => "prefix",
             Self::Fulltext => "fulltext",
+            Self::Fuzzy => "fuzzy",
         }
     }
 }
@@ -58,6 +74,8 @@ impl SearchMode {
 pub struct AtuinProvider {
     binary: PathBuf,
     env: Vec<(String, String)>,
+    /// Set once the installed Atuin proved unable to print record ages.
+    legacy_format: Arc<AtomicBool>,
 }
 
 impl AtuinProvider {
@@ -67,6 +85,7 @@ impl AtuinProvider {
         Self {
             binary: PathBuf::from("atuin"),
             env: Vec::new(),
+            legacy_format: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -171,6 +190,36 @@ impl AtuinProvider {
         Err(QueryError::Io(failure_message(&stderr_bytes, status)))
     }
 
+    /// Runs one `atuin search` and decodes its records.
+    ///
+    /// When the age-carrying format fails with an I/O error, the search is
+    /// retried once in the legacy format. If that succeeds, the installed Atuin
+    /// lacks `{relativetime}` and later searches use the legacy format directly.
+    fn search_records(
+        &self,
+        mode: SearchMode,
+        query: &str,
+        cwd: Option<&str>,
+        limit: usize,
+        deadline: Instant,
+        cancel: &CancelToken,
+    ) -> Result<Vec<HistoryEntry>, QueryError> {
+        if !self.legacy_format.load(Ordering::Relaxed) {
+            let args = build_args(mode, query, cwd, limit);
+            match self.run_atuin(&args, deadline, cancel) {
+                Ok(bytes) => return parse_records(&bytes),
+                Err(QueryError::Io(_)) => {}
+                Err(err) => return Err(err),
+            }
+            let args = build_args_with_format(LEGACY_RECORD_FORMAT, mode, query, cwd, limit);
+            let bytes = self.run_atuin(&args, deadline, cancel)?;
+            self.legacy_format.store(true, Ordering::Relaxed);
+            return parse_records(&bytes);
+        }
+        let args = build_args_with_format(LEGACY_RECORD_FORMAT, mode, query, cwd, limit);
+        parse_records(&self.run_atuin(&args, deadline, cancel)?)
+    }
+
     /// Resolves ghost text for `prefix`, preferring matches recorded in `cwd`.
     fn ghost(
         &self,
@@ -184,19 +233,35 @@ impl AtuinProvider {
         let deadline = deadline_from_now();
 
         if !cwd.is_empty() {
-            let args = build_args(SearchMode::Prefix, prefix, Some(cwd), GHOST_SCAN_LIMIT);
-            let local = parse_records(&self.run_atuin(&args, deadline, cancel)?)?;
+            let local = self.search_records(
+                SearchMode::Prefix,
+                prefix,
+                Some(cwd),
+                GHOST_SCAN_LIMIT,
+                deadline,
+                cancel,
+            )?;
             if let Some(suggestion) = ghost_suggestion(prefix, &local) {
                 return Ok(QueryData::Ghost(Some(suggestion)));
             }
         }
 
-        let args = build_args(SearchMode::Prefix, prefix, None, GHOST_SCAN_LIMIT);
-        let global = parse_records(&self.run_atuin(&args, deadline, cancel)?)?;
+        let global = self.search_records(
+            SearchMode::Prefix,
+            prefix,
+            None,
+            GHOST_SCAN_LIMIT,
+            deadline,
+            cancel,
+        )?;
         Ok(QueryData::Ghost(ghost_suggestion(prefix, &global)))
     }
 
     /// Runs the `Ctrl-R` overlay search for `query`, newest first, deduplicated.
+    ///
+    /// An empty `query` loads a snapshot of the `limit` most recent distinct
+    /// commands, which the overlay then filters locally. A non-empty `query`
+    /// uses Atuin's fuzzy mode so loose matches survive for local re-ranking.
     fn search(
         &self,
         query: &str,
@@ -206,8 +271,9 @@ impl AtuinProvider {
         if limit == 0 {
             return Ok(QueryData::History(Vec::new()));
         }
-        let args = build_args(SearchMode::Fulltext, query, None, limit);
-        let mut entries = parse_records(&self.run_atuin(&args, deadline_from_now(), cancel)?)?;
+        let mode = overlay_search_mode(query);
+        let mut entries =
+            self.search_records(mode, query, None, limit, deadline_from_now(), cancel)?;
         entries.truncate(limit);
         Ok(QueryData::History(entries))
     }
@@ -238,16 +304,39 @@ impl Provider for AtuinProvider {
     }
 }
 
+/// Search mode for a `Ctrl-R` overlay query.
+///
+/// An empty query matches every command in every mode; full-text mode is used
+/// then because it applies no fuzzy scoring and keeps Atuin's recency order.
+#[must_use]
+pub fn overlay_search_mode(query: &str) -> SearchMode {
+    if query.trim().is_empty() {
+        SearchMode::Fulltext
+    } else {
+        SearchMode::Fuzzy
+    }
+}
+
 /// Builds the `atuin search` argument vector for a non-interactive query.
 ///
 /// The query follows `--` so a prefix beginning with `-` is never read as a flag.
 #[must_use]
 pub fn build_args(mode: SearchMode, query: &str, cwd: Option<&str>, limit: usize) -> Vec<String> {
+    build_args_with_format(RECORD_FORMAT, mode, query, cwd, limit)
+}
+
+fn build_args_with_format(
+    format: &str,
+    mode: SearchMode,
+    query: &str,
+    cwd: Option<&str>,
+    limit: usize,
+) -> Vec<String> {
     let mut args = vec![
         "search".to_owned(),
         "--print0".to_owned(),
         "--format".to_owned(),
-        RECORD_FORMAT.to_owned(),
+        format.to_owned(),
         "--search-mode".to_owned(),
         mode.as_flag_value().to_owned(),
         "--limit".to_owned(),
@@ -269,6 +358,9 @@ pub fn build_args(mode: SearchMode, query: &str, cwd: Option<&str>, limit: usize
 /// recent occurrence is kept. Records with fewer than four fields or an empty
 /// command are skipped. Unparseable exit codes or durations become `None`.
 ///
+/// A record may start with an `@`-prefixed age field (see [`parse_age_secs`]);
+/// legacy records without it get `age_secs: None`.
+///
 /// # Errors
 ///
 /// Returns [`QueryError::InvalidOutput`] if `output` is not valid UTF-8.
@@ -280,6 +372,7 @@ pub fn parse_records(output: &[u8]) -> Result<Vec<HistoryEntry>, QueryError> {
     let mut entries = Vec::new();
     // Walk backwards so the first time a command is seen is its most recent run.
     for record in text.split('\0').rev() {
+        let (age_secs, record) = split_age(record);
         let fields: Vec<&str> = record.splitn(4, '\t').collect();
         let [exit, duration, directory, command] = fields.as_slice() else {
             continue;
@@ -292,7 +385,7 @@ pub fn parse_records(output: &[u8]) -> Result<Vec<HistoryEntry>, QueryError> {
             cwd: non_empty(directory),
             exit_code: exit.parse::<i32>().ok(),
             duration_ms: parse_duration_ms(duration),
-            age_secs: None,
+            age_secs,
         });
     }
     Ok(entries)
@@ -325,6 +418,48 @@ pub fn parse_duration_ms(raw: &str) -> Option<u64> {
         "us" | "µs" => Some(amount / 1_000),
         "ns" => Some(amount / 1_000_000),
         _ => None,
+    }
+}
+
+/// Parses an Atuin relative time such as `42s`, `3h`, `2mo`, or `1y` into whole seconds.
+///
+/// Atuin prints only the largest non-zero unit, so the result is a lower bound.
+/// Sub-second values become zero. Unknown units and overflow return `None`.
+#[must_use]
+pub fn parse_age_secs(raw: &str) -> Option<u64> {
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 3_600;
+    const DAY: u64 = 86_400;
+    const WEEK: u64 = 604_800;
+    // Atuin's own month and year lengths (30.44 and 365.25 days).
+    const MONTH: u64 = 2_630_016;
+    const YEAR: u64 = 31_557_600;
+
+    let raw = raw.trim();
+    let split = raw.find(|c: char| !c.is_ascii_digit())?;
+    let amount = raw.get(..split)?.parse::<u64>().ok()?;
+    let unit = match raw.get(split..)? {
+        "ns" | "us" | "µs" | "ms" => return Some(0),
+        "s" => 1,
+        "m" => MINUTE,
+        "h" => HOUR,
+        "d" => DAY,
+        "w" => WEEK,
+        "mo" => MONTH,
+        "y" => YEAR,
+        _ => return None,
+    };
+    amount.checked_mul(unit)
+}
+
+/// Splits a leading `@age` field off `record`, if present.
+fn split_age(record: &str) -> (Option<u64>, &str) {
+    let Some(rest) = record.strip_prefix('@') else {
+        return (None, record);
+    };
+    match rest.split_once('\t') {
+        Some((age, fields)) => (parse_age_secs(age), fields),
+        None => (None, rest),
     }
 }
 
@@ -393,4 +528,89 @@ fn read_capped(mut stdout: impl Read) -> std::io::Result<(Vec<u8>, bool)> {
         }
     }
     Ok((buf, over_cap))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_age_secs_understands_relative_time_units() {
+        assert_eq!(parse_age_secs("42s"), Some(42));
+        assert_eq!(parse_age_secs("5m"), Some(300));
+        assert_eq!(parse_age_secs("3h"), Some(10_800));
+        assert_eq!(parse_age_secs("2d"), Some(172_800));
+        assert_eq!(parse_age_secs("1w"), Some(604_800));
+        assert_eq!(parse_age_secs("1mo"), Some(2_630_016));
+        assert_eq!(parse_age_secs("1y"), Some(31_557_600));
+        assert_eq!(parse_age_secs("92ms"), Some(0));
+        assert_eq!(parse_age_secs("10ns"), Some(0));
+        assert_eq!(parse_age_secs(""), None);
+        assert_eq!(parse_age_secs("soon"), None);
+        assert_eq!(parse_age_secs("3x"), None);
+        assert_eq!(parse_age_secs("99999999999999999y"), None);
+    }
+
+    #[test]
+    fn parse_records_reads_the_age_field() {
+        let out = b"@3h\t0\t1ms\t/a\tolder\0@2s\t1\t5ms\t/b\tprintf\tx\0";
+        let entries = parse_records(out).expect("valid utf-8");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].command, "printf\tx");
+        assert_eq!(entries[0].age_secs, Some(2));
+        assert_eq!(entries[0].exit_code, Some(1));
+        assert_eq!(entries[1].command, "older");
+        assert_eq!(entries[1].age_secs, Some(10_800));
+        assert_eq!(entries[1].cwd.as_deref(), Some("/a"));
+    }
+
+    #[test]
+    fn overlay_search_uses_fuzzy_mode_only_for_real_queries() {
+        assert_eq!(overlay_search_mode(""), SearchMode::Fulltext);
+        assert_eq!(overlay_search_mode("  "), SearchMode::Fulltext);
+        assert_eq!(overlay_search_mode("gst"), SearchMode::Fuzzy);
+        let args = build_args(SearchMode::Fuzzy, "gst", None, 5);
+        assert!(args.contains(&"fuzzy".to_owned()));
+        assert!(args.contains(&RECORD_FORMAT.to_owned()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn falls_back_to_legacy_format_when_relativetime_is_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("atuin");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+case "$*" in
+  *relativetime*) echo "error: format string caused a formatting error" >&2; exit 1 ;;
+  *) printf '0\t1ms\t/a\techo legacy\000' ;;
+esac
+"#,
+        )
+        .expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let provider = AtuinProvider::new().with_binary(&script);
+        let request = QueryRequest {
+            generation: zdeck_core::Generation(1),
+            source: SourceId::Atuin,
+            kind: QueryKind::HistorySearch {
+                query: String::new(),
+                cwd: String::new(),
+                limit: 5,
+            },
+        };
+        for _ in 0..2 {
+            let reply = provider.run(&request, &CancelToken::new());
+            let Ok(QueryData::History(entries)) = reply.outcome else {
+                panic!("expected history, got {:?}", reply.outcome);
+            };
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].command, "echo legacy");
+            assert_eq!(entries[0].age_secs, None);
+        }
+        assert!(provider.legacy_format.load(Ordering::Relaxed));
+    }
 }
