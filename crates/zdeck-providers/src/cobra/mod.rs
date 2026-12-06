@@ -1,28 +1,211 @@
 //! Cobra `__complete` completion probe for Go CLIs without Carapace specs.
 //!
-//! A probe runs only on an explicit `Tab`, and only after the binary passed a
-//! non-executing inspection and strict `PATH` trust checks. This stub reports
-//! every request as unavailable.
+//! A probe runs only on an explicit `Tab`, and only after the binary passed
+//! strict `PATH` trust checks ([`trust`]) and a non-executing inspection
+//! ([`detect`]) that found the Cobra markers. Inspection verdicts and recent
+//! responses are cached ([`cache`]); the output is parsed by [`parse`].
+//!
+//! The probe runs `<canonical binary> __complete <args...> <current word>`
+//! with stdin on `/dev/null`, a 300 ms budget, and a 256 KiB output cap. It
+//! inherits zdeck's environment (not variables exported later in the Zsh
+//! session), with colour, paging, prompts, and Cobra active help turned off.
 
-mod cache;
-mod detect;
-mod parse;
-mod trust;
+pub mod cache;
+pub mod detect;
+pub mod parse;
+pub mod trust;
 
-use zdeck_core::{QueryError, QueryReply, QueryRequest, SourceId};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
+use zdeck_core::{
+    Candidate, CursorContext, QueryData, QueryError, QueryKind, QueryReply, QueryRequest, SourceId,
+};
+
+use crate::pool::run_subprocess_bounded;
 use crate::{CancelToken, Provider};
 
+use self::cache::{ResponseCache, ResponseKey, VerdictCache, VerdictKey};
+pub use self::trust::CobraMode;
+use self::trust::TrustedBinary;
+
+/// Deadline for one `__complete` probe, cleanup included.
+pub const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Largest probe stdout accepted before the child is killed.
+pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+
+/// Hidden Cobra command that prints completions.
+const COMPLETE_COMMAND: &str = "__complete";
+
+/// Variables set for every probe so it prints plain, non-interactive output.
+const PROBE_ENV: &[(&str, &str)] = &[
+    ("COBRA_ACTIVE_HELP", "0"),
+    ("NO_COLOR", "1"),
+    ("TERM", "dumb"),
+    ("PAGER", "cat"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+];
+
+/// Settings for [`CobraProvider`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CobraConfig {
+    /// Which commands may be probed.
+    pub mode: CobraMode,
+    /// Directory for the persisted verdicts file; `None` keeps them in memory.
+    pub cache_dir: Option<PathBuf>,
+    /// `PATH` used to resolve commands; `None` reads zdeck's `PATH` per query.
+    pub path: Option<OsString>,
+    /// Deadline for one probe.
+    pub timeout: Duration,
+}
+
+impl Default for CobraConfig {
+    fn default() -> Self {
+        Self {
+            mode: CobraMode::default(),
+            cache_dir: cache::default_cache_dir(),
+            path: None,
+            timeout: PROBE_TIMEOUT,
+        }
+    }
+}
+
 /// Provider asking trusted Cobra binaries for their own completions.
-#[derive(Debug, Clone, Default)]
-pub struct CobraProvider;
+#[derive(Debug)]
+pub struct CobraProvider {
+    mode: CobraMode,
+    path: Option<OsString>,
+    timeout: Duration,
+    verdicts: VerdictCache,
+    responses: Mutex<ResponseCache>,
+}
+
+impl Default for CobraProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl CobraProvider {
-    /// Creates a Cobra completion provider.
+    /// Creates a provider with the default [`CobraConfig`].
     #[must_use]
-    pub const fn new() -> Self {
-        Self
+    pub fn new() -> Self {
+        Self::with_config(CobraConfig::default())
     }
+
+    /// Creates a provider with explicit settings.
+    #[must_use]
+    pub fn with_config(config: CobraConfig) -> Self {
+        Self {
+            mode: config.mode,
+            path: config.path,
+            timeout: config.timeout,
+            verdicts: VerdictCache::new(config.cache_dir),
+            responses: Mutex::new(ResponseCache::new()),
+        }
+    }
+
+    /// Answers a completion request.
+    ///
+    /// Speculative (non-`Tab`) requests and the command position return no
+    /// candidates without touching the filesystem. Commands that fail a trust
+    /// check, or are not Cobra binaries, also return no candidates.
+    fn complete(
+        &self,
+        context: &CursorContext,
+        cwd: &str,
+        explicit: bool,
+        cancel: &CancelToken,
+    ) -> Result<Vec<Candidate>, QueryError> {
+        if !explicit || context.word_index == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(binary) = self.trusted_binary(context, cwd) else {
+            return Ok(Vec::new());
+        };
+        if !self.is_cobra(&binary, cancel)? {
+            return Ok(Vec::new());
+        }
+        let key = ResponseKey {
+            path: binary.path_str.clone(),
+            argv: probe_args(context),
+            cwd: cwd.to_owned(),
+        };
+        let hit = self.lock_responses().get(&key, Instant::now());
+        if let Some(hit) = hit {
+            return Ok(hit);
+        }
+        // Refuse a binary replaced since it was checked and inspected.
+        if !binary.unchanged() {
+            return Ok(Vec::new());
+        }
+        let candidates = self.probe(&binary, &key, context.word_index, cancel)?;
+        self.lock_responses()
+            .insert(key, candidates.clone(), Instant::now());
+        Ok(candidates)
+    }
+
+    /// Resolves the command word and runs every trust check on it.
+    fn trusted_binary(&self, context: &CursorContext, cwd: &str) -> Option<TrustedBinary> {
+        let command = trust::check_command_words(context).ok()?;
+        if !self.mode.permits(command) {
+            return None;
+        }
+        let path_var = self.path.clone().or_else(|| std::env::var_os("PATH"))?;
+        trust::resolve_trusted(command, &path_var, Path::new(cwd), trust::current_uid()).ok()
+    }
+
+    /// Returns the cached Cobra verdict for `binary`, scanning it on a miss.
+    fn is_cobra(&self, binary: &TrustedBinary, cancel: &CancelToken) -> Result<bool, QueryError> {
+        let key = VerdictKey::from(binary);
+        if let Some(verdict) = self.verdicts.get(&key) {
+            return Ok(verdict);
+        }
+        let verdict = detect::is_cobra_binary(&binary.path, cancel)?;
+        self.verdicts.insert(&key, verdict);
+        Ok(verdict)
+    }
+
+    /// Runs the probe and parses its output.
+    fn probe(
+        &self,
+        binary: &TrustedBinary,
+        key: &ResponseKey,
+        word_index: usize,
+        cancel: &CancelToken,
+    ) -> Result<Vec<Candidate>, QueryError> {
+        let args: Vec<&str> = key.argv.iter().map(String::as_str).collect();
+        let stdout = run_subprocess_bounded(
+            &binary.path_str,
+            &args,
+            Some(Path::new(&key.cwd)),
+            PROBE_ENV,
+            self.timeout,
+            MAX_OUTPUT_BYTES,
+            cancel,
+        )?;
+        let text =
+            String::from_utf8(stdout).map_err(|err| QueryError::InvalidOutput(err.to_string()))?;
+        Ok(parse::parse_cobra_output(&text, word_index)?.candidates)
+    }
+
+    fn lock_responses(&self) -> std::sync::MutexGuard<'_, ResponseCache> {
+        self.responses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Builds `__complete <words after the command> <current word>`.
+fn probe_args(context: &CursorContext) -> Vec<String> {
+    let middle = context.words.get(1..context.word_index).unwrap_or_default();
+    std::iter::once(COMPLETE_COMMAND.to_owned())
+        .chain(middle.iter().cloned())
+        .chain(std::iter::once(context.current_word.clone()))
+        .collect()
 }
 
 impl Provider for CobraProvider {
@@ -30,11 +213,21 @@ impl Provider for CobraProvider {
         SourceId::Cobra
     }
 
-    fn run(&self, request: &QueryRequest, _cancel: &CancelToken) -> QueryReply {
+    fn run(&self, request: &QueryRequest, cancel: &CancelToken) -> QueryReply {
+        let outcome = match &request.kind {
+            QueryKind::Complete {
+                context,
+                cwd,
+                explicit,
+            } if self.mode != CobraMode::Off => self
+                .complete(context, cwd, *explicit, cancel)
+                .map(QueryData::Candidates),
+            _ => Err(QueryError::Unavailable),
+        };
         QueryReply {
             generation: request.generation,
             source: SourceId::Cobra,
-            outcome: Err(QueryError::Unavailable),
+            outcome,
         }
     }
 }
