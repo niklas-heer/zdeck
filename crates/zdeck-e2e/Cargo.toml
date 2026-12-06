@@ -13,5 +13,8 @@ portable-pty.workspace = true
 tempfile.workspace = true
 vt100.workspace = true
 
+[dev-dependencies]
+zdeck-tui.workspace = true
+
 [lints]
 workspace = true

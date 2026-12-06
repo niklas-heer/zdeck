@@ -809,6 +809,7 @@ dependencies = [
  "portable-pty",
  "tempfile",
  "vt100",
+ "zdeck-tui",
 ]
 
 [[package]]

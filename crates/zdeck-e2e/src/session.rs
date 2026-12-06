@@ -400,6 +400,17 @@ impl Session {
         history_of(&self.terminal)
     }
 
+    /// The foreground color of the visible cell at zero-based `(row, col)`, or
+    /// `None` outside the screen.
+    #[must_use]
+    pub fn fg_color_at(&self, row: u16, col: u16) -> Option<vt100::Color> {
+        lock(&self.terminal)
+            .parser
+            .screen()
+            .cell(row, col)
+            .map(vt100::Cell::fgcolor)
+    }
+
     /// The cursor position as zero-based `(row, col)`.
     #[must_use]
     pub fn cursor_position(&self) -> (u16, u16) {
