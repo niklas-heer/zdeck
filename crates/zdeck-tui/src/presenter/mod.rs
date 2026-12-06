@@ -92,6 +92,20 @@ impl Presenter {
         &self.theme
     }
 
+    /// Replaces the theme used for every later operation.
+    ///
+    /// Writes nothing. A changed theme drops the diff cache, so the next
+    /// [`PresentOp::Draw`] repaints every cell of the open viewport with the new
+    /// palette instead of diffing against cells styled by the old one. Callers
+    /// should only follow up with a draw in `Mode::Prompt`, so running command
+    /// output is never touched.
+    pub fn set_theme(&mut self, theme: Theme) {
+        if self.theme != theme {
+            self.theme = theme;
+            self.terminal = None;
+        }
+    }
+
     /// Applies one [`PresentOp`] against `view` and writes ANSI output to `out`.
     ///
     /// All bytes for one operation are written with a single `write_all` call.
