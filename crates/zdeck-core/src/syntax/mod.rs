@@ -87,7 +87,9 @@ pub fn check_completeness(input: &str) -> Completeness {
         lexer.stack.last().map(|block| match block {
             Block::Subshell => IncompleteReason::UnclosedSubshell,
             Block::Brace => IncompleteReason::UnclosedBrace,
-            Block::If | Block::Loop | Block::Case => IncompleteReason::UnclosedKeyword,
+            Block::If | Block::Loop | Block::ForHead | Block::Case | Block::Cond => {
+                IncompleteReason::UnclosedKeyword
+            }
         })
     };
     reason.map_or(Completeness::Complete, Completeness::Incomplete)

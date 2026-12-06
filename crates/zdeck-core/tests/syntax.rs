@@ -1,4 +1,4 @@
-//! Golden corpus and property tests for the Zsh syntax layer.
+//! Golden corpus and property tests for the Zsh and Bash syntax layer.
 
 #![allow(
     clippy::unwrap_used,
@@ -858,6 +858,455 @@ fn names_lookup_stays_fast_with_many_commands() {
     );
 }
 
+// ------------------------------------------------------------ bash syntax
+
+#[test]
+fn bash_arithmetic_for_loop_is_complete() {
+    for input in [
+        "for (( i = 0; i < 3; i++ )); do echo $i; done",
+        "for ((i=0; i<3; i++)); do echo $i; done",
+        "for((i=0;i<3;i++)); do echo $i; done",
+        "for ((i=0; i<3; i++))\ndo\n  echo $i\ndone",
+        "for ((i=0; i<3; i++)); do\n  echo $i\ndone",
+        "for ((;;)); do break; done",
+        "for (( i = 10; i > 0; i-- )); do echo $i; done",
+        "for (( i = 0; i < 3; i++ )) do echo $i; done",
+        "for ((i=0; i<3; i++)) { echo $i; }",
+        "for ((i=0; i<3; i++)); { echo $i; }",
+        "for ((i=0; i<2; i++)); do for ((j=0; j<2; j++)); do echo $i$j; done; done",
+        "for ((i=0; i<3; i++)); do case $i in 1) echo one ;;& *) echo any ;; esac; done",
+    ] {
+        assert_eq!(
+            check_completeness(input),
+            Completeness::Complete,
+            "{input:?}"
+        );
+    }
+}
+
+#[test]
+fn bash_arithmetic_for_loop_without_done_is_incomplete() {
+    for (input, reason) in [
+        ("for ((i=0; i<3; i++)); do echo $i", UnclosedKeyword),
+        ("for (( i = 0; i < 3; i++ )); do", UnclosedKeyword),
+        ("for ((i=0; i<3; i++))\ndo\n  echo $i\n", UnclosedKeyword),
+        ("for ((i=0; i<3; i++))", UnclosedKeyword),
+        ("for ((i=0; i<3; i++)) {", UnclosedBrace),
+        ("for ((i=0; i<3", UnclosedSubshell),
+        (
+            "for ((i=0; i<2; i++)); do for ((j=0; j<2; j++)); do echo; done",
+            UnclosedKeyword,
+        ),
+    ] {
+        assert_eq!(
+            check_completeness(input),
+            Completeness::Incomplete(reason),
+            "{input:?}"
+        );
+    }
+}
+
+#[test]
+fn bash_arithmetic_for_header_is_one_arithmetic_token() {
+    assert_eq!(
+        tokens("for (( i = 0; i < 3; i++ )); do echo $i; done"),
+        [
+            ("for", Operator),
+            ("(( i = 0; i < 3; i++ ))", Variable),
+            (";", Operator),
+            ("do", Operator),
+            ("echo", Command),
+            ("$i", Variable),
+            (";", Operator),
+            ("done", Operator),
+        ]
+    );
+    // The `i` inside the header is never a command, so it is never flagged invalid.
+    let input = "for ((i=0; i<3; i++)); do echo $i; done";
+    for (word, role) in command_roles(input, None, &shell_names()) {
+        assert_eq!(word, "echo", "{input:?}");
+        assert_eq!(role, Role::SyntaxCommand);
+    }
+}
+
+#[test]
+fn bash_case_fallthrough_operators_lex_as_single_operators() {
+    let input = "case x in a) echo 1 ;;& b) echo 2 ;& c) echo 3 ;; esac";
+    assert_eq!(
+        tokens(input),
+        [
+            ("case", Operator),
+            ("x", Argument),
+            ("in", Operator),
+            ("a", Argument),
+            (")", Operator),
+            ("echo", Command),
+            ("1", Argument),
+            (";;&", Operator),
+            ("b", Argument),
+            (")", Operator),
+            ("echo", Command),
+            ("2", Argument),
+            (";&", Operator),
+            ("c", Argument),
+            (")", Operator),
+            ("echo", Command),
+            ("3", Argument),
+            (";;", Operator),
+            ("esac", Operator),
+        ]
+    );
+    for input in [
+        "case x in a) echo 1 ;;& b) echo 2 ;; esac",
+        "case x in a) echo 1 ;& b) echo 2 ;; esac",
+        "case x in\n  a) echo 1 ;;&\n  b) echo 2 ;&\n  *) echo 3 ;;\nesac",
+        "case x in a) echo 1;;&b) echo 2;;esac",
+        "case $1 in (a|b) echo ab ;;& (*) echo any ;; esac",
+    ] {
+        assert_eq!(
+            check_completeness(input),
+            Completeness::Complete,
+            "{input:?}"
+        );
+    }
+    for input in [
+        "case x in a) echo 1 ;;&",
+        "case x in a) echo 1 ;&",
+        "case x in a) echo 1 ;;& b) echo 2",
+    ] {
+        assert_eq!(
+            check_completeness(input),
+            Completeness::Incomplete(UnclosedKeyword),
+            "{input:?}"
+        );
+    }
+}
+
+#[test]
+fn bash_conditional_expression_completeness() {
+    for input in [
+        "[[ a == a ]]",
+        "[[ a < b ]]",
+        "[[ a > b ]]",
+        "[[ $x =~ ^a(b|c)$ ]]",
+        "[[ $x =~ (foo|bar) ]]",
+        "[[ $x =~ [0-9]+ ]] && echo num",
+        "[[ -n $x && -z $y ]]",
+        "[[ -n $x || -z $y ]] && echo y",
+        "[[ ! -f x ]]",
+        "[[ ( a == a ) && ( b != c ) ]]",
+        "[[ a<b ]]",
+        "[[ 1 -lt 2 ]]",
+        "[[ \"]]\" == x ]]",
+        "[[ -f x ]]; echo $?",
+        "if [[ a < b ]]; then echo y; fi",
+        "while [[ $i -lt 3 ]]; do i=$((i+1)); done",
+        "[[ a == a\n]]",
+        "[[ -n $x &&\n   -z $y ]]",
+        "f() { [[ $1 > $2 ]]; }",
+    ] {
+        assert_eq!(
+            check_completeness(input),
+            Completeness::Complete,
+            "{input:?}"
+        );
+    }
+    for input in [
+        "[[ a == a",
+        "[[ a < b",
+        "[[ a == b]]",
+        "[[ -n $x\n",
+        "if [[ a == a; then echo; fi",
+    ] {
+        assert_eq!(
+            check_completeness(input),
+            Completeness::Incomplete(UnclosedKeyword),
+            "{input:?}"
+        );
+    }
+    assert_eq!(
+        check_completeness("[[ -n $x &&"),
+        Completeness::Incomplete(TrailingOperator)
+    );
+    // Bash rejects a lone `]` at once instead of prompting for more input, so
+    // Enter must submit and let the shell report the error.
+    assert_eq!(check_completeness("[[ a == a ]"), Completeness::Complete);
+}
+
+#[test]
+fn bash_conditional_operators_are_not_redirects_or_commands() {
+    assert_eq!(
+        tokens("[[ a < b ]] && ls"),
+        [
+            ("[[", Operator),
+            ("a", Argument),
+            ("<", Operator),
+            ("b", Argument),
+            ("]]", Operator),
+            ("&&", Operator),
+            ("ls", Command),
+        ]
+    );
+    assert_eq!(
+        tokens("[[ -n $x && -z $y ]]"),
+        [
+            ("[[", Operator),
+            ("-n", Flag),
+            ("$x", Variable),
+            ("&&", Operator),
+            ("-z", Flag),
+            ("$y", Variable),
+            ("]]", Operator),
+        ]
+    );
+    // No operand inside `[[ ... ]]` is ever classified (or flagged) as a command.
+    for input in [
+        "[[ ( a == a ) ]]",
+        "[[ -n $x && -z $y ]]",
+        "[[ $x =~ (a|b) ]]",
+        "[[ a > b ]]",
+    ] {
+        assert!(
+            lex(input).iter().all(|t| t.kind != Command),
+            "{input:?}: {:?}",
+            tokens(input)
+        );
+    }
+}
+
+#[test]
+fn bash_empty_quoted_heredoc_delimiter_ends_at_empty_line() {
+    for input in [
+        "cat <<''\nhello\n",
+        "cat <<''\nhello\n\n",
+        "cat <<\"\"\nhello\n",
+        "cat <<''\n",
+        "cat <<''\nhello\nworld\n\necho after",
+        "cat <<-''\n\thello\n\t",
+        "cat <<'' <<EOF\na\n\nb\nEOF",
+    ] {
+        assert_eq!(
+            check_completeness(input),
+            Completeness::Complete,
+            "{input:?}"
+        );
+    }
+    for input in [
+        "cat <<''",
+        "cat <<\"\"",
+        "cat <<''\nhello",
+        "cat <<''\nhello\nworld",
+        "cat <<'' <<EOF\na\n\nb\n",
+    ] {
+        assert_eq!(
+            check_completeness(input),
+            Completeness::Incomplete(PendingHeredoc),
+            "{input:?}"
+        );
+    }
+    // The body is a string, never a command, and the trailing command is lexed normally.
+    assert_eq!(
+        tokens("cat <<''\nhello\n\necho after"),
+        [
+            ("cat", Command),
+            ("<<", Redirect),
+            ("''", StringSingle),
+            ("\n", Operator),
+            ("hello\n", StringSingle),
+            ("\n", Operator),
+            ("echo", Command),
+            ("after", Subcommand),
+        ]
+    );
+}
+
+#[test]
+fn bash_brace_bodies_for_for_and_select_are_complete() {
+    for input in [
+        "for i in a b; { echo $i; }",
+        "for i in a b\n{\n  echo $i\n}",
+        "select x in a b; { echo $x; break; }",
+        "for x (a b) { echo $x; }",
+    ] {
+        assert_eq!(
+            check_completeness(input),
+            Completeness::Complete,
+            "{input:?}"
+        );
+    }
+    assert_eq!(
+        check_completeness("for i in a b; { echo $i"),
+        Completeness::Incomplete(UnclosedBrace)
+    );
+    assert_eq!(
+        check_completeness("for i in a b;"),
+        Completeness::Incomplete(UnclosedKeyword)
+    );
+}
+
+#[test]
+fn bash_reserved_words_are_never_invalid_commands() {
+    let names = shell_names();
+    for input in [
+        "coproc ls",
+        "coproc { ls; }",
+        "coproc NAME { ls; }",
+        "coproc worker ( ls )",
+        "coproc pipeline while ls; do echo $l; done",
+        "select x in a b; do echo $x; done",
+        "time ls",
+        "time -p ls",
+        "time -p -- ls",
+        "! ls",
+        "[[ -f x ]]",
+        "[[ a ]] && ls",
+        "(( x++ ))",
+        "for ((i=0; i<3; i++)); do ls; done",
+        "function f { ls; }",
+        "function f() { ls; }",
+        "if ls; then ls; elif ls; then ls; else ls; fi",
+        "while ls; do ls; done",
+        "until ls; do ls; done",
+        "case a in a) ls ;;& b) ls ;& *) ls ;; esac",
+        "in",
+        "]]",
+        "))",
+        "{ ls; }",
+    ] {
+        let spans = highlight_with_names(input, &names);
+        assert_tiles(input, &spans);
+        assert!(
+            spans.iter().all(|s| s.role != Role::SyntaxCommandInvalid),
+            "{input:?}: {:?}",
+            command_roles(input, None, &names)
+        );
+    }
+    // The command after a reserved word is still checked.
+    assert_eq!(
+        command_roles("coproc nosuchcmd", None, &names),
+        [("nosuchcmd".to_owned(), Role::SyntaxCommandInvalid)]
+    );
+    assert_eq!(
+        command_roles("time -p nosuchcmd", None, &names),
+        [("nosuchcmd".to_owned(), Role::SyntaxCommandInvalid)]
+    );
+    assert_eq!(
+        tokens("time -p ls"),
+        [("time", Operator), ("-p", Flag), ("ls", Command)]
+    );
+    assert_eq!(
+        tokens("coproc NAME { cat; }"),
+        [
+            ("coproc", Operator),
+            ("NAME", Argument),
+            ("{", Operator),
+            ("cat", Command),
+            (";", Operator),
+            ("}", Operator),
+        ]
+    );
+}
+
+#[test]
+fn zsh_constructs_are_unchanged_by_bash_support() {
+    for input in [
+        "for f in *.txt; do echo $f; done",
+        "for f (a b c) { echo $f }",
+        "repeat 3 { echo hi }",
+        "case $x in a) echo a ;| b) echo b ;; esac",
+        "echo ${(j:,:)array}",
+        "ls *(.)",
+        "print -l **/*.rs(om[1,3])",
+        "[[ -o extendedglob ]] && echo on",
+        "if [[ $a == (foo|bar) ]]; then echo m; fi",
+        "x=$(( 2 ** 8 ))",
+        "() { echo anon; }",
+        "cat <<EOF\n\nEOF",
+    ] {
+        assert_eq!(
+            check_completeness(input),
+            Completeness::Complete,
+            "{input:?}"
+        );
+        check_invariants(input, input.len());
+    }
+}
+
+/// Builds a random syntactically complete Bash command of bounded depth.
+fn complete_bash(rng: &mut Rng, depth: usize) -> String {
+    const SIMPLE: &[&str] = &[
+        "echo hi",
+        "ls -la /tmp",
+        "x=1",
+        "(( i++ ))",
+        "[[ $a < $b ]]",
+        "[[ $x =~ ^(a|b)$ ]]",
+        "[[ -n $x && -z $y ]]",
+        // Heredocs sit inside a brace group so the closer starts a fresh line.
+        "{ cat <<''\nbody\n\n}",
+        "{ cat <<'EOF'\n$body\nEOF\n}",
+        "echo \"$(date)\" 'q' $'a\\tb'",
+        "time -p sleep 0",
+        "coproc cat",
+        "! false",
+        "printf '%s' \"${arr[@]}\"",
+    ];
+    if depth == 0 || rng.below(3) == 0 {
+        return SIMPLE[rng.below(SIMPLE.len())].to_owned();
+    }
+    let inner = complete_bash(rng, depth - 1);
+    let other = complete_bash(rng, depth - 1);
+    let sep = ["; ", "\n", " && ", " || ", " | "][rng.below(5)];
+    match rng.below(10) {
+        0 => format!("for (( i = 0; i < 3; i++ )); do {inner}\ndone"),
+        1 => format!("for ((i=0;i<2;i++)) {{ {inner}\n}}"),
+        2 => format!("if {inner}\nthen {other}\nfi"),
+        3 => format!("while {inner}\ndo {other}\ndone"),
+        4 => format!("case $x in a) {inner} ;;& b) {other} ;& *) : ;; esac"),
+        5 => format!("{{ {inner}\n}}"),
+        6 => format!("( {inner}\n)"),
+        7 => format!("select s in a b; do {inner}\nbreak; done"),
+        8 => format!("coproc NAME {{ {inner}\n}}"),
+        _ => format!("{inner}{sep}{other}"),
+    }
+}
+
+#[test]
+fn property_composed_bash_is_never_falsely_incomplete() {
+    let mut rng = Rng(0xB45E_5EED_0000_0001);
+    for _ in 0..3_000 {
+        let input = complete_bash(&mut rng, 4);
+        assert_eq!(
+            check_completeness(&input),
+            Completeness::Complete,
+            "{input:?}"
+        );
+        check_invariants(&input, rng.below(input.len() + 1));
+    }
+}
+
+#[test]
+fn property_truncated_bash_loops_are_incomplete() {
+    let mut rng = Rng(0xB45E_5EED_0000_0002);
+    for _ in 0..1_000 {
+        let body = complete_bash(&mut rng, 3);
+        for (input, reason) in [
+            (
+                format!("for (( i = 0; i < 3; i++ )); do {body}\n"),
+                UnclosedKeyword,
+            ),
+            (format!("[[ -n $x ]] && {{ {body}\n"), UnclosedBrace),
+            (format!("if {body}\nthen :\n"), UnclosedKeyword),
+        ] {
+            assert_eq!(
+                check_completeness(&input),
+                Completeness::Incomplete(reason),
+                "{input:?}"
+            );
+        }
+    }
+}
+
 // ------------------------------------------------------- property tests
 
 /// Small deterministic xorshift PRNG so the property test needs no extra crates.
@@ -941,6 +1390,17 @@ const ALPHABET: &[&str] = &[
     "case",
     "esac",
     "while",
+    "[[",
+    "]]",
+    "((",
+    "))",
+    ";;&",
+    ";&",
+    "<<''",
+    "select",
+    "coproc",
+    "time",
+    "-p",
     "EOF",
     "cd",
     "git",
