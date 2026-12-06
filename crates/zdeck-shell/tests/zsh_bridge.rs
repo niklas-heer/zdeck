@@ -500,7 +500,7 @@ fn nonce_and_control_fds_do_not_reach_children() {
     let (mut shell, _) = Shell::boot(no_user_files);
     let home = shell.home().to_path_buf();
     let (_, end, _) = shell.run(&format!(
-        "env > {0}/env.txt; if [ -d /proc/self/fd ]; then ls -l /proc/self/fd/; else lsof -p $$ 2>/dev/null || ls -l /dev/fd/; fi > {0}/fds.txt",
+        "env > {0}/env.txt; if [ -d /proc/self/fd ]; then ls -l /proc/self/fd/; else sh -c 'lsof -p $$' 2>/dev/null || ls -l /dev/fd/; fi > {0}/fds.txt",
         home.display()
     ));
     assert_eq!(end.args[1], "0");
