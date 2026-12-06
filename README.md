@@ -30,9 +30,17 @@ Most modern shells ask you to leave Zsh behind and rewrite your setup. Plain Zsh
 
 ## What you get
 
+### Live command tags and alias expansions
+
+Type any command prefix to see grouped completions tagged by kind (`alias`, `builtin`, `function`, `user command`, and `system`). Aliases show their expansion (`→ git status -s`). Tools you installed under `$HOME` (`~/.local/bin`, `~/.cargo/bin`) rank ahead of generic system binaries.
+
+<p align="center">
+  <img src="docs/assets/screenshot-commands.png" alt="zdeck command-position completion showing aliases, builtins, functions, user commands, and system tools with right-aligned color tags" width="90%">
+</p>
+
 ### Live completions paired with a command info panel
 
-As you type, `zdeck` highlights commands, flags, strings, variables, and paths. Completions group by category and highlight matched characters. A side-by-side info panel shows the command summary, expected arguments, active flag help, and short examples.
+As you type, `zdeck` highlights commands, flags, strings, variables, and paths. Completions group by category, tag each candidate (`subcmd`, `flag`, `branch`, `dir`, `file`), and highlight matched characters. A side-by-side info panel shows the command summary, expected arguments, active flag help, and short examples.
 
 <p align="center">
   <img src="docs/assets/screenshot-completion.png" alt="zdeck completion menu grouped by command category next to the contextual info panel for git checkout" width="90%">
@@ -68,6 +76,31 @@ Press `Ctrl-R` to filter your history in a rounded overlay, or `Alt-C` to jump t
 
 ## Install and quickstart
 
+`zdeck` ships prebuilt binaries for Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`), a Nix flake, and an Arch Linux package.
+
+### Arch Linux and Omarchy (`[nheer]`)
+
+If you use the [`[nheer]` repository](https://github.com/niklas-heer/arch-repo):
+
+```sh
+sudo pacman -S nheer/zdeck
+# or on Omarchy:
+omarchy pkg add zdeck
+```
+
+### NixOS and Nix
+
+Run without installing or add to your profile:
+
+```sh
+nix run github:niklas-heer/zdeck
+nix profile install github:niklas-heer/zdeck
+```
+
+In a NixOS flake, add `inputs.zdeck.url = "github:niklas-heer/zdeck";` and use `inputs.zdeck.packages.${system}.default` (or `inputs.zdeck.overlays.default`).
+
+### From source (Cargo)
+
 You need `zsh` and a stable Rust toolchain (pinned in [rust-toolchain.toml](rust-toolchain.toml)).
 
 ```sh
@@ -84,11 +117,7 @@ zdeck --theme tokyo-night
 zdeck doctor
 ```
 
-Or run straight from a checkout without installing:
-
-```sh
-cargo run -- --theme tokyo-night
-```
+Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](https://github.com/niklas-heer/zdeck/releases).
 
 ### Command-line options
 
@@ -146,10 +175,11 @@ See [docs/configuration.md](docs/configuration.md) for custom TOML theme overrid
 
 The interactive state machine, lexer, input decoder, PTY scanner, and completion ranker live in `zdeck-core`. That crate performs zero OS I/O and never reads a wall clock. Terminal frames render through a custom byte-deterministic Ratatui backend (`DeckBackend`) without `crossterm`, so tests drive the real renderer into a `vt100` virtual terminal.
 
-Two test suites check the system on every change:
+Two test suites and automated soak/benchmark jobs verify every change:
 
-- **Deterministic simulation (`mise run test-sim`):** runs 2,000 seeded fault schedules against 13 terminal and keybinding rules. Faults include 1-byte stream splits, resize storms, alt-screen crashes, late providers, spoofed markers, and continuation races.
+- **Deterministic simulation (`mise run test-sim` / `mise run soak`):** runs 2,000 seeded fault schedules on every PR and a daily 20,000-seed rotating soak campaign in CI (~3 simulated usage hours per run). Any failure is automatically minimized and filed as a GitHub issue with a reproducer trace.
 - **Real Zsh end-to-end tests (`mise run test-e2e`):** spawns the compiled `zdeck` binary inside an outer PTY with real Zsh. It verifies 100 KB pastes, `Ctrl-C`/`Ctrl-Z`/`Ctrl-D`, alt-screen recovery, disowned jobs, `ZDOTDIR` profiles, and completion menus.
+- **Release hot-path benchmarks (`mise run bench-check`):** measures input decoding, PTY scanning, syntax highlighting, 1,000-candidate ranking, and full keystroke-to-ANSI frame latency (sub-100 µs p95 in release builds).
 
 ### Workspace crates
 
@@ -179,6 +209,8 @@ Prerequisites: Rust (`stable`, pinned in `rust-toolchain.toml`), [mise](https://
 mise run check       # format, strict Clippy (-D warnings), all tests + doctests, vrdx validate
 mise run test-sim    # 2,000-seed deterministic simulation suite
 mise run test-e2e    # real-Zsh outer PTY end-to-end suite
+mise run bench-check # release hot-path latency benchmarks with p95 budget checks
+mise run soak        # 20,000-seed release DST soak campaign
 mise run clean-debug # clear Rust debug build artifacts
 ```
 
