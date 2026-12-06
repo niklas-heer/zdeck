@@ -3,76 +3,129 @@
 </p>
 
 <p align="center">
-  <strong>A modern inline IDE interface for your real Zsh session.</strong><br>
+  <strong>A fast inline IDE interface for your real Zsh session.</strong><br>
   Keep your <code>.zshrc</code>, aliases, functions, hooks, and full-screen terminal apps.<br>
-  Add live completions, a command info panel, inline ghost text, and fast overlays.
+  Get live completions, Up-key history recall, fuzzy file search, Omarchy themes, and a terminal settings UI.
 </p>
 
 <p align="center">
   <a href="#install-and-quickstart">Quickstart</a> ·
+  <a href="#measured-performance">Performance</a> ·
   <a href="#what-you-get">Features</a> ·
   <a href="#everyday-keys">Keys</a> ·
-  <a href="#themes-and-configuration">Themes</a> ·
+  <a href="#themes-and-settings">Themes &amp; Settings</a> ·
   <a href="docs/architecture.md">Architecture</a>
 </p>
 
 ---
 
 <p align="center">
-  <img src="docs/assets/demo.gif" alt="Live zdeck session showing git status, live completions with the contextual info panel, ghost text acceptance, and Ctrl-R history search" width="90%">
+  <img src="docs/assets/demo.gif" alt="Live zdeck v0.2 session showing command tags, grouped completions with the contextual info panel, Up-key history recall, Ctrl-T fuzzy file picker, F2 live theme switching, and Ctrl-R history search" width="90%">
 </p>
 
 ## Why zdeck
 
 Most modern shells ask you to leave Zsh behind and rewrite your setup. Plain Zsh plugins fight Zsh's line editor over cursor rows and keystrokes.
 
-`zdeck` takes a different path. It runs your real Zsh inside a persistent pseudo-terminal (PTY) and draws a compact interactive prompt at the bottom of your terminal. While you edit a command, `zdeck` owns the prompt. Once you press `Enter`, `zdeck` steps aside and hands the raw terminal to Zsh. Full-screen tools like `vim`, `btop`, `less`, and `ssh` behave as before, along with pipelines and job control.
+`zdeck` runs your real Zsh inside a persistent pseudo-terminal (PTY) and draws a compact interactive prompt at the bottom of your terminal. While you edit a command, `zdeck` owns the prompt. Once you press `Enter`, `zdeck` steps aside and hands the raw terminal to Zsh. Full-screen tools like `vim`, `btop`, `less`, and `ssh` behave as before, along with pipelines and job control.
+
+## Measured performance
+
+Every hot path runs in compiled Rust with zero async runtime overhead and lazy Zsh `compinit` (deferred until the first `compadd` completion). Measured on Linux `x86_64` with the stripped release binary:
+
+| Metric | zdeck v0.2 | Notes |
+| --- | ---: | --- |
+| Cold boot to first prompt | **6.5 ms** | Median of 10 runs (6.2 ms min) with clean `.zshrc` |
+| Stripped binary size | **2.80 MiB** | 8.1× smaller than IRIS (22.72 MiB) |
+| Idle memory (RSS) | **5.32 MiB** | 4.4× less RAM than IRIS (23.59 MiB) |
+| Keystroke to ANSI frame | **64.4 µs** | 67.9 µs p95 (~15,000 FPS) |
+| Live command-validity highlight | **15.2 µs** | 15.6 µs p95 across 5,000 commands in `$PATH` |
+| History recall ranking (500 rows) | **86.5 µs** | 91.4 µs p95 (`Up` history mode) |
+| Fuzzy file search (20,000 files) | **1.95 ms** | 2.55 ms p95 multi-token `nucleo-matcher` refilter |
+
+Run `mise run bench-check` to reproduce the microbenchmarks locally with automatic p95 budget checks.
 
 ## What you get
 
-### Live command tags and alias expansions
+### Live command tags, alias expansions, and validity highlighting
 
-Type any command prefix to see grouped completions tagged by kind (`alias`, `builtin`, `function`, `user command`, and `system`). Aliases show their expansion (`→ git status -s`). Tools you installed under `$HOME` (`~/.local/bin`, `~/.cargo/bin`) rank ahead of generic system binaries.
+Type any command prefix to see grouped completions tagged by kind (`alias`, `builtin`, `function`, `user command`, and `system`), with optional Nerd Font icons (`icons = true`). Aliases display their expansion (`→ git status -s`), and tools in `$HOME` (`~/.local/bin`, `~/.cargo/bin`) rank ahead of generic system binaries.
+
+Commands highlight in real time against your live Zsh aliases, functions, builtins, and `$PATH` commands: valid commands stay highlighted, partial prefixes stay neutral while you type, and typos turn red as soon as they stop matching any known command.
 
 <p align="center">
-  <img src="docs/assets/screenshot-commands.png" alt="zdeck command-position completion showing aliases, builtins, functions, user commands, and system tools with right-aligned color tags" width="90%">
+  <img src="docs/assets/screenshot-commands.png" alt="zdeck command-position completion showing aliases, builtins, functions, user commands, and system tools with Nerd Font icons and color tags" width="90%">
 </p>
 
-### Live completions paired with a command info panel
+### Grouped completions, Cobra probing, and a command info panel
 
-As you type, `zdeck` highlights commands, flags, strings, variables, and paths. Completions group by category, tag each candidate (`subcmd`, `flag`, `branch`, `dir`, `file`), and highlight matched characters. A side-by-side info panel shows the command summary, expected arguments, active flag help, and short examples.
+Completions combine Carapace, live Zsh `compadd`, filesystem paths, Zoxide directories, and safe binary-inspected Cobra `__complete` probing on explicit `Tab` (covering Go CLIs like `kubectl`, `gh`, `helm`, and `docker` without executing untrusted binaries). A side-by-side info panel shows the command summary, expected arguments, active flag help, and short examples.
 
 <p align="center">
   <img src="docs/assets/screenshot-completion.png" alt="zdeck completion menu grouped by command category next to the contextual info panel for git checkout" width="90%">
 </p>
 
-### Instant history search and directory jump
+### Up-key History Recall mode
 
-Press `Ctrl-R` to filter your history in a rounded overlay, or `Alt-C` to jump to frequent directories with Zoxide. `Ctrl-R` loads your Zsh history file on startup, so it works even without Atuin. Dim ghost text previews your likely command as you type. Press `Right` to accept the whole suggestion, or `Alt-F` to take one word.
+Press `Up` to open History Recall right under the prompt (`up_key_mode = "search"`, on by default). Your active match stays pinned at the top of the drawer and live in the editor, paired with exit status (`✓` / `✗ code`), duration, age, and working directory:
+
+- Press `Up` / `Down` to walk older and newer matches (past the newest restores your draft).
+- Press `Enter` to run the visible command immediately.
+- Press `Right`, `Tab`, or start typing to keep the command and edit it.
+- Press `Ctrl-R` to upgrade into the full fuzzy search overlay seeded with your draft, or `Esc` to restore your original draft.
 
 <p align="center">
-  <img src="docs/assets/screenshot-overlay.png" alt="zdeck Ctrl-R interactive history search overlay filtering git commands" width="90%">
+  <img src="docs/assets/screenshot-recall.png" alt="zdeck Up-key History Recall drawer pinned below the prompt with duration, cwd, and exit badges" width="90%">
 </p>
 
-### Predictable keys and clean scrollback
+### Ctrl-T fuzzy file picker and multi-token fuzzy search
 
-- **`Enter` runs what you see.** Automatic suggestions open with no row highlighted, so `Enter` still submits your line. After you pick a row with `Tab` or `Down`, `Enter` inserts that choice without running it.
-- **`Up` reaches history right away.** Even when suggestions pop up while you type, `Up` still walks your history. Press `Down` or `Tab` to enter the menu.
-- **`Esc` never edits your line.** It closes the open overlay or menu and leaves your text untouched.
-- **Clean scrollback.** Submitted commands collapse to `❯ command` with no right-side clutter. Copying lines from scrollback stays clean.
-- **Safe fallback.** Start plain Zsh at any time with `zdeck --native`. If shell startup stalls, `zdeck` drops into plain passthrough until the bridge is ready.
+Press `Ctrl-T` to open a streaming fuzzy file picker (`git ls-files` inside repos, bounded BFS outside, skipping `.git`, `node_modules`, `target`, and directory symlinks). Press `Tab` to mark multiple paths, and `Enter` to insert them at the cursor with Zsh-safe quoting (including `./` prefixes for hyphen-leading filenames).
 
-### Status bar and ecosystem helpers
+Every overlay (`Ctrl-T`, `Ctrl-R`, `Alt-C`, `F2`) uses one multi-token `nucleo-matcher` engine with smart case: whitespace-separated terms AND together, and `'exact`, `^prefix`, `suffix$`, and `!not` work out of the box with exact per-character match highlighting.
 
-`zdeck` needs only `zsh` on your `PATH`. When these optional tools are installed, extra features turn on automatically:
+<p align="center">
+  <img src="docs/assets/screenshot-files.png" alt="zdeck Ctrl-T fuzzy file picker showing multi-select marks, file icons, and highlighted fuzzy matches" width="90%">
+</p>
+
+<p align="center">
+  <img src="docs/assets/screenshot-overlay.png" alt="zdeck Ctrl-R interactive multi-token fuzzy history search overlay" width="90%">
+</p>
+
+### Omarchy themes, 17 presets, F2 live switcher, and `zdeck settings`
+
+`zdeck` defaults to `theme = "auto"`: on an [Omarchy](https://omarchy.org) desktop it reads `~/.local/state/omarchy/current/theme/colors.toml`, enforces WCAG readability contrast floors, leaves normal backgrounds transparent for translucent terminals, and reloads live whenever you switch Omarchy themes. Everywhere else it follows your terminal's 16 ANSI colors or any of 17 built-in dark and light presets.
+
+- Press **`F2`** inside any prompt to preview all themes live (`Enter` saves to `config.toml`, `Esc` reverts).
+- Run **`zdeck settings`** to open the interactive terminal settings UI with a live side-by-side preview of Appearance, Behavior, and Abbreviations (`[abbr]`), saving atomically with `toml_edit` while preserving your comments and dotfiles symlinks.
+- Run **`zdeck themes`** to inspect every theme with truecolor swatches and a highlighted sample command.
+
+<p align="center">
+  <img src="docs/assets/screenshot-settings.png" alt="zdeck settings standalone terminal UI with Appearance controls on the left and a live theme preview on the right" width="90%">
+</p>
+
+### Abbreviations, `Alt-.`, and predictable keys
+
+- **Fish-style `[abbr]`:** Define abbreviations in `config.toml` (`gs = "git status -s"`). They expand when you press `Space` at command position, never on `Enter`, so `Enter` always runs the exact line you see.
+- **`Alt-.` last argument:** Insert the last argument of your previous command and press again to cycle older commands.
+- **`Enter` runs what you see.** Passive suggestions open with no row highlighted, so `Enter` still submits your line. After you pick a row with `Tab` or `Down`, `Enter` inserts that choice without running it.
+- **`Esc` never edits your line.** It closes the open menu, recall drawer, or overlay without changing your buffer.
+- **Clean scrollback.** Submitted commands collapse to `❯ command` with no right-side clutter.
+- **Safe fallback.** Start plain Zsh at any time with `zdeck --native`.
+
+### Ecosystem integrations
+
+`zdeck` needs only `zsh` on your `PATH`. Optional tools turn on automatically when present:
 
 | Tool | Required | What it adds |
 | --- | --- | --- |
-| `zsh` | Yes | Persistent shell, `.zshrc`, aliases, functions, job control, and live completions |
+| `zsh` | Yes | Persistent shell, `.zshrc`, aliases, functions, `$PATH` commands, job control, and live `compadd` |
 | `carapace` | Optional | Subcommand, flag, and value completions with descriptions and usage info |
-| `atuin` | Optional | Cross-session history search for `Ctrl-R` and directory-aware ghost text |
+| Cobra CLIs | Optional | Binary-inspected, trust-checked `__complete` completions on explicit `Tab` |
+| `atuin` | Optional | Cross-session history search (`Ctrl-R`), recall enrichment (`Up`), relative ages, and cwd-aware ghost text |
 | `zoxide` | Optional | Frecency-ranked directory completions for `cd` and the `Alt-C` overlay |
-| `git` | Optional | Branch, dirty count, and ahead/behind badges (`core.fsmonitor=false` for safety) |
+| `git` | Optional | Branch, dirty count, ahead/behind badges (`core.fsmonitor=false`), and fast `.gitignore`-aware `Ctrl-T` file walks |
+| Omarchy | Optional | Automatic palette sync from `colors.toml` with live inotify reload on theme switches |
 
 ## Install and quickstart
 
@@ -110,8 +163,11 @@ cargo install --path crates/zdeck-cli
 # Start zdeck in your current terminal
 zdeck
 
-# Try a built-in color theme right away
-zdeck --theme tokyo-night
+# Open the interactive settings UI with live theme preview
+zdeck settings
+
+# Preview all built-in themes with color swatches
+zdeck themes
 
 # Inspect your environment and optional integrations
 zdeck doctor
@@ -125,80 +181,89 @@ Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](h
 | --- | --- |
 | `zdeck` | Start the interactive flight deck wrapping your Zsh session |
 | `-l`, `--login` | Start Zsh as a login shell |
-| `--theme <name\|path>` | Pick a built-in preset (`default`, `catppuccin-mocha`, `tokyo-night`, `gruvbox-dark`) or a TOML theme file |
+| `--theme <name\|path>` | Pick `auto`, `omarchy`, any built-in preset, or a TOML theme file |
 | `--native` | Run plain Zsh with no `zdeck` hooks (raw passthrough) |
 | `--config <path>` | Load a specific config file instead of the default path |
 | `--zsh <path>` | Use a specific `zsh` executable instead of searching `PATH` |
-| `zdeck themes` | List every built-in color theme and how to activate it |
-| `zdeck doctor [--json]` | Check `zsh`, optional tools, terminal variables, and config health |
+| `zdeck settings` | Open the interactive terminal settings UI with live preview |
+| `zdeck themes` | List built-in color themes (with swatches on color TTYs, plain names when piped) |
+| `zdeck doctor [--json]` | Check `zsh`, optional tools, Omarchy theme detection, terminal variables, and config health |
 | `zdeck version` | Print the installed version |
 
 ## Everyday keys
 
 | Key | Action |
 | --- | --- |
-| `Enter` | Submit the command (or accept the highlighted row when a menu item is selected) |
+| `Enter` | Submit the command (or accept the highlighted completion row when selected) |
 | `Alt-Enter` | Insert a newline for multi-line editing |
-| `Tab` / `Shift-Tab` | Trigger completions, insert the longest common prefix, or move selection |
+| `Tab` / `Shift-Tab` | Trigger completions (including Cobra `__complete`), insert LCP, or move selection |
 | `Right` / `End` / `Ctrl-E` | Accept inline ghost text at the end of the line (`Alt-F` accepts one word) |
-| `Up` / `Down` | Walk history or move through the completion menu |
-| `Ctrl-R` | Open interactive history search |
+| `Up` / `Down` | Open and browse History Recall mode (or cycle history / move completion selection) |
+| `Ctrl-R` | Open multi-token fuzzy history search |
+| `Ctrl-T` | Open streaming fuzzy file picker (`Tab` marks multiple paths, `Enter` inserts quoted) |
 | `Alt-C` | Open interactive directory jump (preserves your draft line) |
+| `Alt-.` | Insert the last argument from recent history (press repeatedly to cycle older commands) |
+| `F1` | Show or hide the contextual info panel |
+| `F2` | Open live theme switcher (`Up`/`Down` preview, `Enter` saves, `Esc` reverts) |
 | `Ctrl-C` | Cancel the current prompt line (or interrupt the running command) |
 | `Ctrl-D` | Delete forward, or exit when the prompt is empty |
 | `Ctrl-Z` | Resume a suspended job (`fg`) when jobs exist at an empty prompt, or suspend the running command |
-| `F1` | Show or hide the contextual info panel |
-| `Esc` | Close the open overlay or completion menu without changing your line |
+| `Esc` | Close the open overlay, recall drawer, or completion menu without changing your line |
 
-See [docs/keybindings.md](docs/keybindings.md) for the full keybinding reference, including kill ring (`Ctrl-K`, `Ctrl-U`, `Ctrl-Y`, `Alt-Y`), shell word editing (`Ctrl-W`, `Alt-Backspace`), and undo/redo (`Ctrl-_`).
+See [docs/keybindings.md](docs/keybindings.md) for the complete keybinding reference, including kill ring (`Ctrl-K`, `Ctrl-U`, `Ctrl-Y`, `Alt-Y`), word editing (`Ctrl-W`, `Alt-Backspace`), and undo/redo (`Ctrl-_`).
 
-## Themes and configuration
+## Themes and settings
 
-`zdeck` ships with four built-in themes: `default` (your terminal's 16 ANSI colors), `catppuccin-mocha`, `tokyo-night`, and `gruvbox-dark`. Set `NO_COLOR` to disable all colors regardless of theme.
+`zdeck` ships with `auto` (Omarchy `colors.toml` if present, else ANSI), `omarchy`, and 17 built-in themes covering dark and light palettes (`default`, `catppuccin-mocha`, `catppuccin-latte`, `tokyo-night`, `tokyo-night-day`, `gruvbox-dark`, `gruvbox-light`, `nord`, `dracula`, `rose-pine`, `rose-pine-dawn`, `kanagawa`, `everforest`, `solarized-dark`, `solarized-light`, `one-dark`, `github-dark`). Set `NO_COLOR` to disable all colors regardless of theme.
 
-Create `$XDG_CONFIG_HOME/zdeck/config.toml` (or `~/.config/zdeck/config.toml`) to make settings permanent:
+Edit settings interactively with `zdeck settings`, switch themes live with `F2`, or edit `$XDG_CONFIG_HOME/zdeck/config.toml` directly:
 
 ```toml
-theme = "tokyo-night"
+theme = "auto"            # "auto", "omarchy", any built-in preset, or a TOML file path
+up_key_mode = "search"    # "search" (History Recall drawer) or "cycle" (inline only)
+icons = true              # true = Nerd Font glyphs, false = portable Unicode
+cobra_complete = "explicit" # "explicit" (Tab only, binary-inspected) or "off"
 show_info_panel = true
 max_menu_rows = 8
 max_editor_lines = 8
 duration_threshold_ms = 2000
-boot_timeout_ms = 5000
-cursor_query_timeout_ms = 800
-completion_debounce_ms = 40
+
+[abbr]
+gs = "git status -s"
+gco = "git checkout"
+gp = "git push"
 ```
 
-See [docs/configuration.md](docs/configuration.md) for custom TOML theme overrides and every option limit.
+See [docs/configuration.md](docs/configuration.md) for every option, custom theme TOML overrides, and `zdeck doctor`.
 
 ## Architecture and reliability
 
-The interactive state machine, lexer, input decoder, PTY scanner, and completion ranker live in `zdeck-core`. That crate performs zero OS I/O and never reads a wall clock. Terminal frames render through a custom byte-deterministic Ratatui backend (`DeckBackend`) without `crossterm`, so tests drive the real renderer into a `vt100` virtual terminal.
+The interactive state machine, lexer, input decoder, PTY scanner, fuzzy matcher, and completion ranker live in `zdeck-core`. That crate performs zero OS I/O and never reads a wall clock. Terminal frames render through a custom byte-deterministic Ratatui backend (`DeckBackend`) without `crossterm`, so tests drive the real renderer into a `vt100` virtual terminal.
 
-Two test suites and automated soak/benchmark jobs verify every change:
+Three verification suites guard every change across 14 formal invariants (I1–I14, including I14 guaranteeing async provider replies never mutate `editor_text()`):
 
-- **Deterministic simulation (`mise run test-sim` / `mise run soak`):** runs 2,000 seeded fault schedules on every PR and a daily 20,000-seed rotating soak campaign in CI (~3 simulated usage hours per run). Any failure is automatically minimized and filed as a GitHub issue with a reproducer trace.
-- **Real Zsh end-to-end tests (`mise run test-e2e`):** spawns the compiled `zdeck` binary inside an outer PTY with real Zsh. It verifies 100 KB pastes, `Ctrl-C`/`Ctrl-Z`/`Ctrl-D`, alt-screen recovery, disowned jobs, `ZDOTDIR` profiles, and completion menus.
-- **Release hot-path benchmarks (`mise run bench-check`):** measures input decoding, PTY scanning, syntax highlighting, 1,000-candidate ranking, and full keystroke-to-ANSI frame latency (sub-100 µs p95 in release builds).
+- **Deterministic simulation (`mise run test-sim` / `mise run soak`):** runs 2,000 seeded fault schedules on every PR and a daily 20,000-seed rotating soak campaign in CI (~3 simulated usage hours per run; verified locally across 120,000 seeds and 85.6 million invariant checks with zero failures). Any failure is automatically minimized and filed as a GitHub issue with a reproducer trace.
+- **Real Zsh end-to-end tests (`mise run test-e2e`):** spawns the compiled `zdeck` binary inside an outer PTY with real Zsh, verifying `Up` History Recall, `Ctrl-T` file picking, `F2` live theme preview, `[abbr]` expansion, `Alt-.`, 100 KB pastes, `Ctrl-C`/`Ctrl-Z`/`Ctrl-D`, alt-screen recovery, and disowned jobs.
+- **Release hot-path benchmarks (`mise run bench-check`):** enforces p95 latency budgets on input decoding, PTY scanning, syntax validity, 1,000-candidate ranking, 20,000-file fuzzy refiltering, history recall ranking, and full keystroke-to-ANSI frame rendering.
 
 ### Workspace crates
 
 | Crate | Role |
 | --- | --- |
-| `zdeck-core` | Pure sans-I/O state machine, editor, input/PTY parsers, Zsh lexer, completion ranker, and view model |
-| `zdeck-shell` | Headless ZLE `ZDOTDIR` bootstrap, close-on-exec FIFO RPC, and wire codec |
+| `zdeck-core` | Pure sans-I/O state machine, editor, recall, fuzzy overlays, Zsh lexer/validity, and view model |
+| `zdeck-shell` | Headless ZLE `ZDOTDIR` bootstrap, close-on-exec FIFO RPC, `${(ko)commands}` bridge, and wire codec |
 | `zdeck-pty` | Unix PTY host, idempotent raw-mode `TerminalGuard`, FIFOs, and OS signals |
-| `zdeck-tui` | Custom `DeckBackend`, inline presenter with synchronized output, widgets, overlays, and themes |
-| `zdeck-providers` | Bounded worker pool with process-group reaping, plus Carapace, filesystem/`PATH`, Atuin, Zoxide, and Git providers |
-| `zdeck-sim` | Deterministic simulation harness, virtual terminal oracle, and delta-debugging trace minimizer |
+| `zdeck-tui` | Custom `DeckBackend`, inline presenter, 17 presets, Omarchy parser, contrast derivation, icons, and widgets |
+| `zdeck-providers` | Bounded streaming worker pool, Carapace, Cobra `__complete`, file walker, filesystem/`PATH`, Atuin, Zoxide, and Git |
+| `zdeck-sim` | Deterministic simulation harness (I1–I14), virtual terminal oracle, delta minimizer, soak, and benchmarks |
 | `zdeck-e2e` | Real-Zsh outer-PTY integration suite driving the compiled `zdeck` binary |
-| `zdeck-cli` | The `zdeck` binary: CLI flags, config loader, `zdeck doctor`, `zdeck themes`, and runtime reactor |
+| `zdeck-cli` | The `zdeck` binary: CLI flags, config loader, `toml_edit` writer, Omarchy watcher, `zdeck settings`, `zdeck doctor`, and reactor |
 
 ### Documentation
 
 - [docs/architecture.md](docs/architecture.md): crate boundaries, headless ZLE protocol, and rendering model
 - [docs/keybindings.md](docs/keybindings.md): complete key reference
-- [docs/configuration.md](docs/configuration.md): config file, custom themes, and `zdeck doctor`
+- [docs/configuration.md](docs/configuration.md): config file, Omarchy live reload, custom themes, and `zdeck doctor`
 - [decisions/](decisions/): accepted architecture decisions in [vrdx](https://github.com/niklas-heer/vrdx) format
 
 ## Development

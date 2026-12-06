@@ -1,44 +1,35 @@
 # Keybindings
 
-This page lists every key that `zdeck` handles. That covers the prompt editor, the completion menu, ghost text, and overlays. It also covers how keys behave while a command runs.
+This page lists every key that `zdeck` handles across the prompt editor, History Recall mode, the completion menu, ghost text, overlays, and running commands.
 
-The keymap is a pure function in `zdeck-core` (`keymap::resolve`). It takes a key event and a small set of context flags, such as whether the menu is open, and returns one action. Each action has its own name in the code. This page uses the key names you press.
+The keymap is a pure function in `zdeck-core` (`keymap::resolve`). Notation:
 
-Notation:
-
-- `Ctrl-x` means Control with the letter `x`.
-- `Alt-x` means Alt (Meta) with the letter `x`.
-- `Esc` means the Escape key.
+- `Ctrl-x` means Control with `x`.
+- `Alt-x` means Alt (Meta) with `x`.
+- `Esc` means Escape.
 
 ## The Enter, Tab, and Esc contract
 
-These three keys always do the same thing in the prompt. Enter never gets lost, even when the menu is open.
+`Enter` never drops silently, and `Esc` never edits your buffer.
 
-| Key | Menu closed | Menu open, no row highlighted | Menu open, row highlighted |
+| Key | Menu closed | Menu open, passive (no selection) | Menu open, row highlighted |
 | --- | --- | --- | --- |
-| `Enter` | Submits the line to Zsh | Submits the line to Zsh | Accepts the highlighted item. Does not submit. |
-| `Tab` | Starts completion for the word at the cursor | Inserts the shared prefix, or accepts the only match. Otherwise selects the next row. | Inserts the shared prefix, or accepts the only match. Otherwise selects the next row. |
-| `Shift-Tab` | Starts completion, like `Tab` | Selects the previous row. With no row selected, selects the last row. | Selects the previous row. |
-| `Esc` | Clears ghost text. The line is unchanged. | Closes the menu | Closes the menu |
+| `Enter` | Submits the visible buffer to Zsh | Submits the visible buffer to Zsh | Accepts the highlighted item without submitting |
+| `Tab` | Starts explicit completion (including Cobra `__complete`) | Inserts shared prefix, accepts sole match, or selects next row | Inserts shared prefix, accepts sole match, or selects next row |
+| `Shift-Tab` | Starts explicit completion | Selects previous row (or last row) | Selects previous row |
+| `Esc` | Clears ghost text; line unchanged | Closes the menu | Closes the menu |
 
-Rules behind the table:
-
-- `Enter` accepts a completion only after a row is highlighted. A menu that only shows suggestions does not take your Enter.
-- `Esc` never edits the buffer. It closes what is open: the menu or an overlay.
-- Bracketed paste always inserts text. A paste never submits, even when it contains a newline.
+Bracketed paste always inserts text literally and never submits, even when it contains newlines.
 
 ## Editor
-
-These keys work when the prompt has focus and no menu or overlay is open.
 
 ### Submitting and lines
 
 | Key | Action |
 | --- | --- |
-| `Enter` | Submit the line (see the contract above). |
-| `Alt-Enter` | Insert a newline without submitting. |
-| `Shift-Enter` | Insert a newline without submitting. Only works in terminals that send this key combination separately. |
-| `Ctrl-C` | Cancel the current line. |
+| `Enter` | Submit the visible line (never expands `[abbr]`). |
+| `Alt-Enter`, `Shift-Enter` | Insert a literal newline without submitting. |
+| `Ctrl-C` | Cancel the current line (or restore draft if History Recall is open). |
 | `Ctrl-L` | Clear the screen and redraw the prompt. |
 
 ### Moving the cursor
@@ -46,102 +37,72 @@ These keys work when the prompt has focus and no menu or overlay is open.
 | Key | Action |
 | --- | --- |
 | `Left`, `Ctrl-B` | Move left one character. |
-| `Right`, `Ctrl-F` | Move right one character. |
+| `Right`, `Ctrl-F` | Move right one character (accepts ghost text at end of line). |
 | `Ctrl-Left`, `Alt-B` | Move left one word. |
-| `Ctrl-Right`, `Alt-F` | Move right one word. |
-| `Home`, `Ctrl-A` | Move to the start of the line. |
-| `End`, `Ctrl-E` | Move to the end of the line. |
-
-When ghost text is showing at the end of the line, `Right`, `End`, and `Ctrl-E` accept the suggestion instead of moving the cursor. `Alt-F` accepts one word of it. See [Ghost text](#ghost-text).
-
-### Up and down
-
-What `Up` and `Down` do depends on the state of the prompt. `Ctrl-P` and `Ctrl-N` do the same as `Up` and `Down`.
-
-| State | `Up` | `Down` |
-| --- | --- | --- |
-| Completion menu open with a selected row | Select the previous row | Select the next row |
-| Completion menu open with no selected row | Previous history entry (or move up in a multiline buffer) | Enter the menu and select the first row |
-| Buffer has more than one line | Move the cursor up one line | Move the cursor down one line |
-| Otherwise | Previous history entry | Next history entry |
-
-When suggestions pop up automatically while you type, no row is selected yet. `Up` stays bound to history so you can recall commands immediately, while `Down` or `Tab` enters the menu.
+| `Ctrl-Right`, `Alt-F` | Move right one word (`Alt-F` accepts one word of ghost text at end of line). |
+| `Home`, `Ctrl-A` | Move to start of line. |
+| `End`, `Ctrl-E` | Move to end of line (accepts ghost text at end of line). |
 
 ### Editing text
 
 | Key | Action |
 | --- | --- |
-| `Backspace`, `Ctrl-H` | Delete the character before the cursor. |
-| `Delete` | Delete the character at the cursor. |
-| `Ctrl-D` | Delete the character at the cursor, or submit `exit` when the prompt is empty. |
-| `Ctrl-W` | Delete the word before the cursor. |
-| `Alt-Backspace` | Delete one path segment before the cursor. |
-| `Ctrl-K` | Cut from the cursor to the end of the line. |
-| `Ctrl-U` | Cut from the start of the line to the cursor. |
-| `Ctrl-Y` | Paste (yank) the most recent cut text. |
-| `Alt-Y` | After `Ctrl-Y`, replace the yanked text with an older cut. |
-| `Ctrl-_`, `Ctrl-/` | Undo the last edit group. |
-| `Alt-_` | Redo the last undone edit group. |
+| `Space` | Expands a matching `[abbr]` at command position, then inserts a space. |
+| `Alt-.` | Insert the last argument from recent history (press repeatedly to cycle older commands). |
+| `Backspace`, `Ctrl-H` | Delete one character before cursor. |
+| `Delete` | Delete one character at cursor. |
+| `Ctrl-D` | Delete at cursor, or exit when the prompt is empty. |
+| `Ctrl-W` | Delete one shell word before cursor. |
+| `Alt-Backspace` | Delete one path segment before cursor. |
+| `Ctrl-K` | Kill from cursor to end of line. |
+| `Ctrl-U` | Kill from start of line to cursor. |
+| `Ctrl-Y` | Yank (paste) the latest kill-ring entry. |
+| `Alt-Y` | Cycle older kill-ring entries after `Ctrl-Y`. |
+| `Ctrl-_`, `Ctrl-/` | Undo last edit group. |
+| `Alt-_` | Redo last undone edit group. |
 
-### Other prompt keys
-
-| Key | Action |
-| --- | --- |
-| `Ctrl-R` | Open the history overlay. |
-| `Alt-C` | Open the directory jump overlay. |
-| `F1` | Show or hide the info panel for this session. |
-| `Ctrl-Z` | When the buffer is empty, run `fg` to resume a suspended job. With text in the buffer, it does nothing. |
-
-## Completion menu
-
-`Tab` starts completion. Completions are requested after a short debounce while you type. See [`completion_debounce_ms`](configuration.md#options). Accepting a row or pressing `Esc` closes the menu.
+### Overlays, panels, and job control
 
 | Key | Action |
 | --- | --- |
-| `Tab` | Start completion when the menu is closed. When it is open, insert the shared prefix, accept the only match, or select the next row. |
-| `Shift-Tab` | Start completion when the menu is closed. When it is open, select the previous row. |
-| `Up`, `Ctrl-P` | Select the previous row when a row is already selected; otherwise move through history (or up in a multiline buffer). |
-| `Down`, `Ctrl-N` | Next row. With no row selected, select the first row. |
-| `PageUp` | Move up one page of rows. |
-| `PageDown` | Move down one page of rows. |
-| `Enter` | Accept the highlighted row without submitting. Submits when no row is highlighted. |
-| `Esc` | Close the menu. |
+| `Up`, `Ctrl-P` | Open History Recall mode (`up_key_mode = "search"`), step older, or move up in multiline / selected completion menu. |
+| `Down`, `Ctrl-N` | Step newer in History Recall, enter completion menu, or move down in multiline buffer. |
+| `Ctrl-R` | Open multi-token fuzzy history search overlay. |
+| `Ctrl-T` | Open streaming fuzzy file picker overlay. |
+| `Alt-C` | Open Zoxide directory jump overlay. |
+| `F1` | Toggle contextual command info panel. |
+| `F2` | Open live theme switcher overlay. |
+| `Ctrl-Z` | Run `fg` on an empty prompt when jobs exist; no-op otherwise. |
 
-Any other key goes to the editor. Typing changes the line, and the menu rows follow the new text.
+## History Recall mode (`Up`)
 
-## Ghost text
-
-Ghost text is a dimmed suggestion after the cursor. It appears only at the end of the line.
+With `up_key_mode = "search"` (the default), pressing `Up` on a single-line prompt opens History Recall directly underneath the prompt while placing the selected match live in the editor:
 
 | Key | Action |
 | --- | --- |
-| `Right`, `End`, `Ctrl-E` | Accept the whole suggestion. |
-| `Alt-F` | Accept the next word of the suggestion. |
+| `Up`, `Ctrl-P` | Step to older match (stops at oldest). |
+| `Down`, `Ctrl-N` | Step to newer match; past newest restores original draft and closes. |
+| `Enter` | Close recall and submit the visible command immediately. |
+| `Right`, `End`, `Tab`, or any edit key | Keep the selected command, close recall, and apply the key. |
+| `Ctrl-R` | Upgrade to the full `Ctrl-R` fuzzy history overlay seeded with your draft. |
+| `Esc`, `Ctrl-C` | Restore original draft and cursor, and close recall. |
 
-Any key not in this table goes to the editor. Typing a character edits the line as usual.
+Late Atuin replies enrich row metadata and append older entries below the selection without ever changing the text in the editor (invariant I14). Set `up_key_mode = "cycle"` in `config.toml` for drawer-free inline cycling.
 
-## Overlays
+## Overlays (`Ctrl-R`, `Ctrl-T`, `Alt-C`, `F2`)
 
-An overlay takes over the keyboard while it is open. The history overlay (`Ctrl-R`) searches Atuin history. The directory overlay (`Alt-C`) jumps to directories ranked by Zoxide. Keys that the overlay does not handle do nothing. They do not reach the editor.
+All four overlays share one multi-token fuzzy matcher (`nucleo-matcher` with smart case, whitespace AND, `'exact`, `^prefix`, `suffix$`, `!not`).
 
 | Key | Action |
 | --- | --- |
-| Printable characters | Add to the search query. |
-| `Backspace` | Delete one character from the query. |
-| `Ctrl-U` | Delete the query text before the cursor. |
-| `Up`, `Ctrl-P` | Select the previous entry. |
-| `Down`, `Ctrl-N` | Select the next entry. |
-| `PageUp` | Move up one page. |
-| `PageDown` | Move down one page. |
-| `Enter` | Accept the highlighted entry. |
-| `Esc`, `Ctrl-C` | Close the overlay. The line is unchanged. |
+| Printable characters | Filter the overlay list live. |
+| `Backspace` / `Ctrl-U` | Edit or clear the filter query. |
+| `Up`, `Ctrl-P` / `Down`, `Ctrl-N` | Move selection (`F2` previews the highlighted theme live). |
+| `PageUp` / `PageDown` | Page through results. |
+| `Tab` | In `Ctrl-T` (`Files`): toggle multi-select mark on the highlighted path and advance. |
+| `Enter` | `Ctrl-R`: load into editor. `Ctrl-T`: insert Zsh-quoted path(s) at cursor (never submits). `Alt-C`: `cd` to directory. `F2`: apply and save theme to `config.toml`. |
+| `Esc`, `Ctrl-C` | Close overlay without editing the buffer (`F2` reverts the previewed theme; `Ctrl-T` cancels any running walk). |
 
 ## While a command runs
 
-After you submit a command, `zdeck` stops handling keys. Every key goes to the running program through the pseudo-terminal (PTY), unchanged. This includes `Ctrl-C`, `Ctrl-Z`, and arrow keys. Full-screen programs such as `vim`, `less`, and `btop` work without any special handling.
-
-Keys that you type while a command runs are not lost. Zsh keeps them in its line buffer, and `zdeck` takes them back when the prompt returns. See [`docs/architecture.md`](architecture.md) for how the buffer is recovered.
-
-## Status
-
-The keymap in `zdeck-core` defines these bindings, and the interactive session uses it for every key in the prompt. Tests in `zdeck-core` check the keymap and the editor rules on this page.
+Once you submit a command, `zdeck` forwards every byte directly to the PTY unchanged. Full-screen apps (`vim`, `btop`, `less`, `ssh`) behave identically to plain Zsh, and typeahead typed during execution is recovered when the prompt returns.
