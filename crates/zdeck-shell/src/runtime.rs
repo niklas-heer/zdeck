@@ -1,7 +1,34 @@
 //! Private mode-0700 runtime directory manager hosting `zdot/` and control FIFOs.
+//!
+//! Layout:
+//!
+//! ```text
+//! $XDG_RUNTIME_DIR/zdeck-<pid>-<n>/   (or /tmp/zd-<pid>-<n>/), mode 0700
+//! ├── zdot/            shim ZDOTDIR: .zshenv, .zprofile, .zshrc (mode 0600)
+//! ├── req              request FIFO, host -> Zsh (mode 0600)
+//! └── rsp              response FIFO, Zsh -> host (mode 0600)
+//! ```
+//!
+//! The directory is removed on [`Drop`] or by [`RuntimeDir::cleanup`].
 
-use std::io;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::script::{self, ScriptConfig, USER_ZDOTDIR_ENV};
+
+/// Longest accepted nonce, in hex digits.
+const MAX_NONCE_LEN: usize = 64;
+
+/// Attempts at finding an unused directory name before giving up.
+const CREATE_ATTEMPTS: u32 = 64;
+
+/// Per-process counter making runtime directory names unique.
+static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Manages the ephemeral per-session runtime directory.
 #[derive(Debug)]
@@ -10,18 +37,77 @@ pub struct RuntimeDir {
     zdot_dir: PathBuf,
     req_fifo: PathBuf,
     rsp_fifo: PathBuf,
+    nonce: String,
+    armed: bool,
 }
 
 impl RuntimeDir {
-    /// Creates an empty placeholder runtime directory descriptor.
+    /// Creates the runtime directory under `$XDG_RUNTIME_DIR` (or `/tmp`),
+    /// writes the shim scripts, and creates both FIFOs with `mkfifo -m 0600`.
     ///
     /// # Errors
-    /// Returns an `io::Error` if runtime directory creation fails.
-    pub fn create(_nonce: &str) -> io::Result<Self> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "runtime dir not yet implemented",
-        ))
+    /// Returns an `io::Error` if the nonce is not 1–64 hex digits or any
+    /// directory, file, or FIFO cannot be created.
+    pub fn create(nonce: &str) -> io::Result<Self> {
+        Self::create_with_fifos(nonce, mkfifo_command)
+    }
+
+    /// Like [`RuntimeDir::create`], but creates each FIFO with `make_fifo`.
+    ///
+    /// `make_fifo` receives the FIFO path and must create it with mode 0600.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if the nonce is invalid, creation fails, or
+    /// `make_fifo` leaves something other than a FIFO at the path.
+    pub fn create_with_fifos<F>(nonce: &str, make_fifo: F) -> io::Result<Self>
+    where
+        F: FnMut(&Path) -> io::Result<()>,
+    {
+        let (parent, prefix) = default_parent();
+        Self::create_in(&parent, prefix, nonce, make_fifo)
+    }
+
+    /// Creates the runtime directory as `<parent>/<prefix><pid>-<n>`.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if the nonce is invalid, creation fails, or
+    /// `make_fifo` leaves something other than a FIFO at the path.
+    pub fn create_in<F>(
+        parent: &Path,
+        prefix: &str,
+        nonce: &str,
+        mut make_fifo: F,
+    ) -> io::Result<Self>
+    where
+        F: FnMut(&Path) -> io::Result<()>,
+    {
+        validate_nonce(nonce)?;
+        let root = create_unique_dir(parent, prefix)?;
+        // From here on, Drop removes the directory if a later step fails.
+        let dir = Self {
+            zdot_dir: root.join("zdot"),
+            req_fifo: root.join("req"),
+            rsp_fifo: root.join("rsp"),
+            root,
+            nonce: nonce.to_owned(),
+            armed: true,
+        };
+        DirBuilder::new().mode(0o700).create(&dir.zdot_dir)?;
+        for fifo in [&dir.req_fifo, &dir.rsp_fifo] {
+            make_fifo(fifo)?;
+            if !fs::symlink_metadata(fifo)?.file_type().is_fifo() {
+                return Err(io::Error::other(format!(
+                    "{} is not a FIFO",
+                    fifo.display()
+                )));
+            }
+            fs::set_permissions(fifo, Permissions::from_mode(0o600))?;
+        }
+        let config = dir.script_config()?;
+        write_private(&dir.zdot_dir.join(".zshenv"), &script::render_zshenv())?;
+        write_private(&dir.zdot_dir.join(".zprofile"), &script::render_zprofile())?;
+        write_private(&dir.zdot_dir.join(".zshrc"), &script::render_zshrc(&config))?;
+        Ok(dir)
     }
 
     /// Root runtime directory path.
@@ -46,5 +132,249 @@ impl RuntimeDir {
     #[must_use]
     pub fn rsp_fifo(&self) -> &Path {
         &self.rsp_fifo
+    }
+
+    /// Session nonce templated into the shim `.zshrc`.
+    #[must_use]
+    pub fn nonce(&self) -> &str {
+        &self.nonce
+    }
+
+    /// Script configuration for this directory.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if a FIFO path is not valid UTF-8.
+    pub fn script_config(&self) -> io::Result<ScriptConfig> {
+        Ok(ScriptConfig {
+            nonce: self.nonce.clone(),
+            req_fifo: utf8_path(&self.req_fifo)?,
+            rsp_fifo: utf8_path(&self.rsp_fifo)?,
+        })
+    }
+
+    /// Environment variables to set on the Zsh child.
+    ///
+    /// Pass the user's current `ZDOTDIR`, if any. When `user_zdotdir` is `None`,
+    /// also remove [`USER_ZDOTDIR_ENV`] from the child environment.
+    #[must_use]
+    pub fn shell_env(&self, user_zdotdir: Option<&OsStr>) -> Vec<(OsString, OsString)> {
+        let mut vars = vec![(
+            OsString::from("ZDOTDIR"),
+            self.zdot_dir.as_os_str().to_owned(),
+        )];
+        if let Some(user) = user_zdotdir {
+            vars.push((OsString::from(USER_ZDOTDIR_ENV), user.to_owned()));
+        }
+        vars
+    }
+
+    /// Removes the runtime directory now, reporting any failure.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if the directory cannot be removed.
+    pub fn cleanup(mut self) -> io::Result<()> {
+        self.armed = false;
+        remove(&self.root)
+    }
+}
+
+impl Drop for RuntimeDir {
+    fn drop(&mut self) {
+        if self.armed {
+            // Best effort: Drop cannot report errors; use `cleanup` to observe them.
+            let _ignored = remove(&self.root);
+        }
+    }
+}
+
+/// Creates `path` as a FIFO with mode 0600 by running `mkfifo -m 0600`.
+///
+/// # Errors
+/// Returns an `io::Error` if `mkfifo` cannot be run or exits unsuccessfully.
+pub fn mkfifo_command(path: &Path) -> io::Result<()> {
+    let output = Command::new("mkfifo")
+        .args(["-m", "0600", "--"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "mkfifo {} failed: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+}
+
+fn remove(root: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(root) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// Chooses `$XDG_RUNTIME_DIR/zdeck-` when usable, else `/tmp/zd-`.
+fn default_parent() -> (PathBuf, &'static str) {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute() && dir.is_dir())
+        .map_or_else(|| (PathBuf::from("/tmp"), "zd-"), |dir| (dir, "zdeck-"))
+}
+
+fn create_unique_dir(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
+    let pid = std::process::id();
+    for _ in 0..CREATE_ATTEMPTS {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!("{prefix}{pid}-{n}"));
+        match DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => {
+                // Guard against a permissive umask-independent mode on exotic filesystems.
+                fs::set_permissions(&path, Permissions::from_mode(0o700))?;
+                return Ok(path);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("no free runtime directory name under {}", parent.display()),
+    ))
+}
+
+fn validate_nonce(nonce: &str) -> io::Result<()> {
+    if !nonce.is_empty()
+        && nonce.len() <= MAX_NONCE_LEN
+        && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "nonce must be 1-64 hex digits",
+        ))
+    }
+}
+
+fn utf8_path(path: &Path) -> io::Result<String> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("runtime path {} is not UTF-8", path.display()),
+        )
+    })
+}
+
+fn write_private(path: &Path, contents: &str) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NONCE: &str = "00112233445566778899aabbccddeeff";
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn creates_private_layout_and_cleans_up_on_drop() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = RuntimeDir::create_in(parent.path(), "zd-", NONCE, mkfifo_command).unwrap();
+        let root = dir.root().to_path_buf();
+        let name = root.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(name.starts_with(&format!("zd-{}-", std::process::id())));
+        assert_eq!(mode(&root), 0o700);
+        assert_eq!(mode(dir.zdot_dir()), 0o700);
+        for fifo in [dir.req_fifo(), dir.rsp_fifo()] {
+            assert!(fs::symlink_metadata(fifo).unwrap().file_type().is_fifo());
+            assert_eq!(mode(fifo), 0o600);
+        }
+        for file in [".zshenv", ".zprofile", ".zshrc"] {
+            let path = dir.zdot_dir().join(file);
+            assert_eq!(mode(&path), 0o600);
+            assert!(
+                fs::read_to_string(&path)
+                    .unwrap()
+                    .starts_with("# zdeck shim")
+            );
+        }
+        let rc = fs::read_to_string(dir.zdot_dir().join(".zshrc")).unwrap();
+        assert!(rc.contains(NONCE));
+        assert!(rc.contains(dir.req_fifo().to_str().unwrap()));
+        drop(dir);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn explicit_cleanup_removes_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = RuntimeDir::create_in(parent.path(), "zdeck-", NONCE, mkfifo_command).unwrap();
+        let root = dir.root().to_path_buf();
+        dir.cleanup().unwrap();
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn names_are_unique() {
+        let parent = tempfile::tempdir().unwrap();
+        let a = RuntimeDir::create_in(parent.path(), "zd-", NONCE, mkfifo_command).unwrap();
+        let b = RuntimeDir::create_in(parent.path(), "zd-", NONCE, mkfifo_command).unwrap();
+        assert_ne!(a.root(), b.root());
+    }
+
+    #[test]
+    fn rejects_invalid_nonces() {
+        let parent = tempfile::tempdir().unwrap();
+        for nonce in ["", "xyz", "abc'; rm -rf ~", &"a".repeat(65)] {
+            let err =
+                RuntimeDir::create_in(parent.path(), "zd-", nonce, mkfifo_command).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn failed_fifo_creation_removes_partial_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let err = RuntimeDir::create_in(parent.path(), "zd-", NONCE, |path: &Path| {
+            fs::write(path, b"not a fifo")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("not a FIFO"));
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn shell_env_points_at_shim_and_passes_user_zdotdir() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = RuntimeDir::create_in(parent.path(), "zd-", NONCE, mkfifo_command).unwrap();
+        let env = dir.shell_env(Some(OsStr::new("/home/u/.config/zsh")));
+        assert_eq!(env[0], ("ZDOTDIR".into(), dir.zdot_dir().into()));
+        assert_eq!(
+            env[1],
+            (USER_ZDOTDIR_ENV.into(), "/home/u/.config/zsh".into())
+        );
+        assert_eq!(dir.shell_env(None).len(), 1);
+    }
+
+    #[test]
+    fn default_create_uses_runtime_or_tmp() {
+        let dir = RuntimeDir::create(NONCE).unwrap();
+        let name = dir.root().file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(name.starts_with("zdeck-") || name.starts_with("zd-"));
+        assert_eq!(dir.nonce(), NONCE);
     }
 }

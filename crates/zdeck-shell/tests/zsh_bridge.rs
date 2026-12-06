@@ -1,0 +1,558 @@
+//! Drives the headless-ZLE bridge against the real local `zsh` over a PTY.
+// This whole crate is test code; clippy.toml's test allowances only reach
+// `#[test]` functions, so extend them to the shared harness helpers.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use zdeck_core::{Generation, Seq, ShellFrame, ShellMeta, ShellRequest};
+use zdeck_shell::RPC_TRIGGER;
+use zdeck_shell::codec::{CodecError, decode_frame, encode_request};
+use zdeck_shell::runtime::RuntimeDir;
+
+const TIMEOUT: Duration = Duration::from_secs(20);
+const POLL: Duration = Duration::from_millis(5);
+const OSC: &[u8] = b"\x1b]7734;";
+
+#[derive(Debug, Clone)]
+struct Marker {
+    kind: String,
+    args: Vec<String>,
+    /// Byte offset of the marker's ESC in the PTY output.
+    at: usize,
+    /// Byte offset just past the marker's BEL.
+    end: usize,
+}
+
+struct Shell {
+    home: tempfile::TempDir,
+    runtime: RuntimeDir,
+    nonce: String,
+    pty_out: Arc<Mutex<Vec<u8>>>,
+    rsp_in: Arc<Mutex<Vec<u8>>>,
+    writer: Box<dyn Write + Send>,
+    req: File,
+    child: Box<dyn Child + Send + Sync>,
+    _master: Box<dyn MasterPty + Send>,
+    /// PTY offset from which the next marker search starts.
+    cursor: usize,
+    /// Response-FIFO bytes already decoded.
+    consumed: usize,
+}
+
+fn spawn_reader(mut source: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let out = Arc::clone(&sink);
+    thread::spawn(move || {
+        let mut buf = [0_u8; 8192];
+        loop {
+            match source.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => out.lock().unwrap().extend_from_slice(&buf[..n]),
+            }
+        }
+    });
+    sink
+}
+
+fn nonce() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!(
+        "{nanos:020x}{:06x}{:06x}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+impl Shell {
+    /// Boots Zsh with an empty `$HOME`, after `setup` populates it.
+    ///
+    /// `setup` returns the user `ZDOTDIR` to pass through, if any.
+    fn spawn(setup: impl FnOnce(&Path) -> Option<PathBuf>) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let user_zdotdir = setup(home.path());
+        let nonce = nonce();
+        let runtime = RuntimeDir::create(&nonce).unwrap();
+
+        let pty = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut cmd = CommandBuilder::new("zsh");
+        cmd.arg("-i");
+        cmd.env_clear();
+        cmd.env("HOME", home.path());
+        cmd.env("PATH", std::env::var_os("PATH").unwrap());
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("LANG", "C.UTF-8");
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+        for (key, value) in runtime.shell_env(user_zdotdir.as_deref().map(Path::as_os_str)) {
+            cmd.env(key, value);
+        }
+        cmd.cwd(home.path());
+        let child = pty.slave.spawn_command(cmd).unwrap();
+        drop(pty.slave);
+
+        // Opening both FIFOs read-write never blocks and never sees EOF.
+        let open_rw = |path: &Path| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap()
+        };
+        let rsp_in = spawn_reader(open_rw(runtime.rsp_fifo()));
+        let req = open_rw(runtime.req_fifo());
+        let pty_out = spawn_reader(pty.master.try_clone_reader().unwrap());
+        let writer = pty.master.take_writer().unwrap();
+
+        Self {
+            home,
+            runtime,
+            nonce,
+            pty_out,
+            rsp_in,
+            writer,
+            req,
+            child,
+            _master: pty.master,
+            cursor: 0,
+            consumed: 0,
+        }
+    }
+
+    /// Boots and waits for the first prompt; returns the boot state frame.
+    fn boot(setup: impl FnOnce(&Path) -> Option<PathBuf>) -> (Self, ShellMeta) {
+        let mut shell = Self::spawn(setup);
+        let state = shell.state();
+        let end = shell.marker("end");
+        assert_eq!(end.args[0], state.seq.0.to_string());
+        let ready = shell.marker("ready");
+        assert_eq!(ready.args, vec![state.seq.0.to_string()]);
+        (shell, state)
+    }
+
+    fn home(&self) -> &Path {
+        self.home.path()
+    }
+
+    fn output(&self) -> Vec<u8> {
+        self.pty_out.lock().unwrap().clone()
+    }
+
+    fn markers_from(&self, from: usize) -> Vec<Marker> {
+        let out = self.output();
+        let mut markers = Vec::new();
+        let mut pos = from;
+        while let Some(rel) = out[pos..].windows(OSC.len()).position(|w| w == OSC) {
+            let at = pos + rel;
+            let body_start = at + OSC.len();
+            let Some(len) = out[body_start..].iter().position(|b| *b == 0x07) else {
+                break;
+            };
+            let body = String::from_utf8_lossy(&out[body_start..body_start + len]).into_owned();
+            let end = body_start + len + 1;
+            let mut parts = body.split(';').map(str::to_owned);
+            if parts.next().as_deref() == Some(self.nonce.as_str()) {
+                let kind = parts.next().unwrap_or_default();
+                markers.push(Marker {
+                    kind,
+                    args: parts.collect(),
+                    at,
+                    end,
+                });
+            }
+            pos = end;
+        }
+        markers
+    }
+
+    /// Waits for the next marker of `kind` after the cursor and moves past it.
+    fn marker(&mut self, kind: &str) -> Marker {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(found) = self
+                .markers_from(self.cursor)
+                .into_iter()
+                .find(|m| m.kind == kind)
+            {
+                self.cursor = found.end;
+                return found;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for `{kind}` marker; output:\n{}",
+                String::from_utf8_lossy(&self.output()[self.cursor..])
+            );
+            thread::sleep(POLL);
+        }
+    }
+
+    /// Kinds of all markers seen after the cursor so far.
+    fn pending_kinds(&self) -> Vec<String> {
+        self.markers_from(self.cursor)
+            .into_iter()
+            .map(|m| m.kind)
+            .collect()
+    }
+
+    /// Waits for and decodes the next response frame.
+    fn frame(&mut self) -> ShellFrame {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let result = decode_frame(&self.rsp_in.lock().unwrap()[self.consumed..]);
+            match result {
+                Ok((frame, used)) => {
+                    self.consumed += used;
+                    return frame;
+                }
+                Err(CodecError::UnexpectedEof) => {}
+                Err(err) => panic!("bad frame: {err:?}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for a frame; output:\n{}",
+                String::from_utf8_lossy(&self.output())
+            );
+            thread::sleep(POLL);
+        }
+    }
+
+    fn state(&mut self) -> ShellMeta {
+        match self.frame() {
+            ShellFrame::State(meta) => meta,
+            other => panic!("expected state frame, got {other:?}"),
+        }
+    }
+
+    fn type_bytes(&mut self, bytes: &[u8]) {
+        self.writer.write_all(bytes).unwrap();
+        self.writer.flush().unwrap();
+    }
+
+    fn request(&mut self, request: &ShellRequest) {
+        self.req.write_all(&encode_request(request)).unwrap();
+        self.req.flush().unwrap();
+        self.type_bytes(RPC_TRIGGER);
+    }
+
+    /// Submits `text` and waits for it to finish; returns the `start` and `end` markers.
+    fn run(&mut self, text: &str) -> (Marker, Marker, ShellMeta) {
+        self.request(&ShellRequest::Submit {
+            text: text.to_owned(),
+        });
+        self.marker("accept");
+        let start = self.marker("start");
+        let end = self.marker("end");
+        let state = self.state();
+        let ready = self.marker("ready");
+        assert_eq!(end.args[0], state.seq.0.to_string());
+        assert_eq!(ready.args, vec![state.seq.0.to_string()]);
+        (start, end, state)
+    }
+
+    fn sync(&mut self) -> Vec<u8> {
+        self.request(&ShellRequest::Sync);
+        match self.frame() {
+            ShellFrame::Sync { typeahead } => typeahead,
+            other => panic!("expected sync frame, got {other:?}"),
+        }
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+const fn no_user_files(_: &Path) -> Option<PathBuf> {
+    None
+}
+
+#[test]
+fn boot_emits_state_end_and_ready_with_nonce() {
+    let (shell, state) = Shell::boot(no_user_files);
+    assert_eq!(state.seq, Seq(1));
+    assert_eq!(state.exit_code, 0);
+    assert_eq!(state.cwd, shell.home().to_str().unwrap());
+    assert_eq!(state.jobs, 0);
+    assert_eq!(state.venv, None);
+    assert!(state.names_stamp >= 1);
+    let end = shell
+        .markers_from(0)
+        .into_iter()
+        .find(|m| m.kind == "end")
+        .unwrap();
+    assert_eq!(end.args.len(), 3);
+    assert_eq!(end.args[1], "0");
+    let (secs, micros) = end.args[2].split_once('.').unwrap();
+    assert!(secs.parse::<u64>().unwrap() > 1_600_000_000);
+    assert!(micros.chars().all(|c| c.is_ascii_digit()));
+}
+
+#[test]
+fn submit_runs_command_and_reports_new_cwd() {
+    let (mut shell, _) = Shell::boot(no_user_files);
+    let (start, end, state) = shell.run("echo hello && cd /tmp");
+    assert_eq!(start.args[0], "1");
+    assert_eq!(end.args[0], "2");
+    assert_eq!(end.args[1], "0");
+    let output = shell.output();
+    let between = String::from_utf8_lossy(&output[start.end..end.at]);
+    assert!(between.contains("hello\r\n"), "output: {between:?}");
+    assert_eq!(state.seq, Seq(2));
+    assert_eq!(state.cwd, "/tmp");
+    assert_eq!(state.exit_code, 0);
+    assert_eq!(state.pipestatus, vec![0]);
+}
+
+#[test]
+fn failing_commands_report_exit_and_pipestatus() {
+    let (mut shell, _) = Shell::boot(no_user_files);
+    let (_, end, state) = shell.run("false");
+    assert_eq!(end.args[1], "1");
+    assert_eq!(state.exit_code, 1);
+    assert_eq!(state.pipestatus, vec![1]);
+
+    let (_, end, state) = shell.run("true | (exit 3) | true");
+    assert_eq!(end.args[1], "0");
+    assert_eq!(state.pipestatus, vec![0, 3, 0]);
+
+    let (_, _, state) = shell.run("sleep 30 &");
+    assert_eq!(state.jobs, 1);
+}
+
+#[test]
+fn incomplete_line_enters_continuation_and_abort_returns_to_prompt() {
+    let (mut shell, _) = Shell::boot(no_user_files);
+    shell.request(&ShellRequest::Submit {
+        text: "for x in a b; do".to_owned(),
+    });
+    shell.marker("accept");
+    shell.marker("cont");
+    assert!(!shell.pending_kinds().contains(&"start".to_owned()));
+
+    shell.request(&ShellRequest::Abort);
+    let end = shell.marker("end");
+    let state = shell.state();
+    let ready = shell.marker("ready");
+    assert_eq!(end.args[0], state.seq.0.to_string());
+    assert_eq!(ready.args[0], state.seq.0.to_string());
+
+    // The aborted loop never ran and the shell accepts commands again.
+    let (start, end, _) = shell.run("echo back");
+    let output = shell.output();
+    let between = String::from_utf8_lossy(&output[start.end..end.at]);
+    assert!(between.contains("back\r\n"), "output: {between:?}");
+    assert!(!between.contains("\r\na\r\n"));
+    assert_eq!(end.args[1], "0");
+}
+
+#[test]
+fn typeahead_during_command_is_returned_by_sync_without_running() {
+    let (mut shell, _) = Shell::boot(no_user_files);
+    let typed: &[u8] = "echo typed \u{00fc} 'q' $x\t\x1b[A".as_bytes();
+    shell.request(&ShellRequest::Submit {
+        text: "sleep 0.3".to_owned(),
+    });
+    shell.marker("start");
+    shell.type_bytes(typed);
+    shell.marker("end");
+    shell.state();
+    shell.marker("ready");
+    assert_eq!(shell.sync(), typed);
+    // The buffer was drained.
+    assert_eq!(shell.sync(), b"");
+
+    // Enter (CR) is held too, not executed. A typed LF would also arrive as CR:
+    // the cooked tty maps CR to LF and ZLE swaps LF back to CR.
+    let marker_file = shell.home().join("ran");
+    let typed = format!("touch {}\r", marker_file.display());
+    shell.request(&ShellRequest::Submit {
+        text: "sleep 0.3".to_owned(),
+    });
+    shell.marker("start");
+    shell.type_bytes(typed.as_bytes());
+    shell.marker("end");
+    shell.state();
+    shell.marker("ready");
+    assert_eq!(shell.sync(), typed.as_bytes());
+    thread::sleep(Duration::from_millis(100));
+    assert!(!marker_file.exists());
+    assert!(!shell.pending_kinds().contains(&"start".to_owned()));
+}
+
+#[test]
+fn completion_captures_git_subcommands_without_touching_prompt() {
+    let (mut shell, _) = Shell::boot(no_user_files);
+    shell.request(&ShellRequest::Complete {
+        generation: Generation(7),
+        buffer: "git chec".to_owned(),
+        cursor: 8,
+    });
+    let ShellFrame::Candidates { generation, items } = shell.frame() else {
+        panic!("expected candidates");
+    };
+    assert_eq!(generation, Generation(7));
+    let checkout = items
+        .iter()
+        .find(|c| c.value == "checkout")
+        .unwrap_or_else(|| panic!("no checkout in {items:?}"));
+    assert_eq!(checkout.display, "checkout");
+    let description = checkout.description.as_deref().unwrap();
+    assert_ne!(description, "");
+    assert!(!description.contains(" -- "));
+    assert!(items.iter().all(|c| c.value.starts_with("chec")));
+
+    // The editor buffer is left empty and the prompt keeps working.
+    assert_eq!(shell.sync(), b"");
+    assert!(!shell.pending_kinds().contains(&"start".to_owned()));
+    let (_, end, _) = shell.run("echo ok");
+    assert_eq!(end.args[1], "0");
+}
+
+#[test]
+fn completion_cursor_is_a_byte_offset_and_marks_directories() {
+    let (mut shell, _) = Shell::boot(|home| {
+        fs::create_dir(home.join("dir-\u{00e4}")).unwrap();
+        fs::write(home.join("dir-file"), b"").unwrap();
+        None
+    });
+    // Cursor sits after `ls dir-` with a multibyte word following it.
+    let buffer = "ls dir- \u{00fc}\u{00fc}".to_owned();
+    shell.request(&ShellRequest::Complete {
+        generation: Generation(1),
+        buffer,
+        cursor: 7,
+    });
+    let ShellFrame::Candidates { items, .. } = shell.frame() else {
+        panic!("expected candidates");
+    };
+    let mut values: Vec<_> = items.iter().map(|c| (c.value.as_str(), c.suffix)).collect();
+    values.sort_unstable();
+    assert_eq!(
+        values,
+        vec![
+            ("dir-file", zdeck_core::Suffix::Space),
+            ("dir-\u{00e4}", zdeck_core::Suffix::Slash)
+        ]
+    );
+    assert_eq!(shell.sync(), b"");
+}
+
+#[test]
+fn names_lists_aliases_functions_builtins() {
+    let (mut shell, _) = Shell::boot(|home| {
+        fs::write(
+            home.join(".zshrc"),
+            "alias zdeckll='ls -l'\nzdeckfn() { :; }\nhash -d zdeckdir=/tmp\n",
+        )
+        .unwrap();
+        None
+    });
+    shell.request(&ShellRequest::Names);
+    let ShellFrame::Names(names) = shell.frame() else {
+        panic!("expected names");
+    };
+    assert!(names.aliases.contains(&"zdeckll".to_owned()));
+    assert!(names.functions.contains(&"zdeckfn".to_owned()));
+    assert!(!names.functions.iter().any(|f| f.starts_with("__zdeck")));
+    assert!(names.builtins.contains(&"cd".to_owned()));
+    assert!(names.named_dirs.contains(&"zdeckdir".to_owned()));
+}
+
+#[test]
+fn names_stamp_changes_when_aliases_change() {
+    let (mut shell, boot) = Shell::boot(no_user_files);
+    let (_, _, same) = shell.run("true");
+    assert_eq!(same.names_stamp, boot.names_stamp);
+    let (_, _, changed) = shell.run("alias zz=ls");
+    assert!(changed.names_stamp > boot.names_stamp);
+}
+
+#[test]
+fn nonce_and_control_fds_do_not_reach_children() {
+    let (mut shell, _) = Shell::boot(no_user_files);
+    let home = shell.home().to_path_buf();
+    let (_, end, _) = shell.run(&format!(
+        "env > {0}/env.txt; ls -l /proc/self/fd/ > {0}/fds.txt",
+        home.display()
+    ));
+    assert_eq!(end.args[1], "0");
+    let env = fs::read_to_string(home.join("env.txt")).unwrap();
+    assert!(env.contains("HOME="));
+    assert!(!env.contains(&shell.nonce), "nonce leaked: {env}");
+    assert!(!env.contains("__zdeck"));
+    assert!(!env.contains("ZDECK_USER_ZDOTDIR"));
+    assert!(!env.contains("ZDOTDIR="), "shim ZDOTDIR leaked: {env}");
+    let fds = fs::read_to_string(home.join("fds.txt")).unwrap();
+    let runtime = shell.runtime.root().to_str().unwrap().to_owned();
+    assert!(!fds.contains(&runtime), "control fd leaked: {fds}");
+    assert!(!fds.contains("pipe:"), "pipe fd leaked: {fds}");
+}
+
+#[test]
+fn user_zshenv_setting_zdotdir_is_respected() {
+    let (mut shell, _) = Shell::boot(|home| {
+        let cfg = home.join("cfg");
+        fs::create_dir(&cfg).unwrap();
+        fs::write(home.join(".zshenv"), "ZDOTDIR=$HOME/cfg\n").unwrap();
+        fs::write(cfg.join(".zshrc"), "typeset -g ZDECK_TEST_RC=cfg\n").unwrap();
+        fs::write(home.join(".zshrc"), "typeset -g ZDECK_TEST_RC=home\n").unwrap();
+        None
+    });
+    let home = shell.home().to_path_buf();
+    shell.run(&format!(
+        "print -r -- \"$ZDOTDIR|$ZDECK_TEST_RC\" > {}/out.txt",
+        home.display()
+    ));
+    let out = fs::read_to_string(home.join("out.txt")).unwrap();
+    assert_eq!(out.trim_end(), format!("{}/cfg|cfg", home.display()));
+}
+
+#[test]
+fn passed_user_zdotdir_is_restored_for_user_files() {
+    let (mut shell, _) = Shell::boot(|home| {
+        let zd = home.join("zd");
+        fs::create_dir(&zd).unwrap();
+        fs::write(zd.join(".zshenv"), "typeset -g ZDECK_TEST_ENV=$ZDOTDIR\n").unwrap();
+        fs::write(zd.join(".zshrc"), "typeset -g ZDECK_TEST_RC=zd\n").unwrap();
+        Some(zd)
+    });
+    let home = shell.home().to_path_buf();
+    shell.run(&format!(
+        "print -r -- \"$ZDOTDIR|$ZDECK_TEST_ENV|$ZDECK_TEST_RC\" > {0}/out.txt; env > {0}/env.txt",
+        home.display()
+    ));
+    let zd = home.join("zd");
+    let out = fs::read_to_string(home.join("out.txt")).unwrap();
+    assert_eq!(out.trim_end(), format!("{0}|{0}|zd", zd.display()));
+    // The originally exported ZDOTDIR stays exported with the user's value.
+    let env = fs::read_to_string(home.join("env.txt")).unwrap();
+    assert!(
+        env.lines()
+            .any(|l| l == format!("ZDOTDIR={}", zd.display()))
+    );
+}

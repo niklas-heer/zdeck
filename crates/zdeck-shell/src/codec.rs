@@ -1,30 +1,847 @@
 //! Length-prefixed FIFO frame codec for [`zdeck_core::ShellRequest`] and [`zdeck_core::ShellFrame`].
+//!
+//! # Wire format
+//!
+//! Every frame is binary-safe and easy to produce or consume from pure Zsh:
+//!
+//! ```text
+//! <kind> <id> <nfields>\n
+//! <bytelen>\n<raw bytes>\n      (repeated nfields times)
+//! ```
+//!
+//! `kind` is a lowercase ASCII word, `id` and every length are unsigned
+//! decimal integers. Field bytes are opaque: they may hold newlines, NULs, or
+//! any UTF-8.
+//!
+//! | direction | kind         | id         | fields                                                    |
+//! |-----------|--------------|------------|-----------------------------------------------------------|
+//! | request   | `sync`       | 0          | (none)                                                    |
+//! | request   | `submit`     | 0          | `text`                                                    |
+//! | request   | `complete`   | generation | `buffer`, `cursor` (decimal byte offset)                  |
+//! | request   | `names`      | 0          | (none)                                                    |
+//! | request   | `abort`      | 0          | (none)                                                    |
+//! | response  | `state`      | seq        | `cwd`, `exit`, `pipestatus` (space-separated), `jobs`, `venv` (empty = none), `names_stamp` |
+//! | response  | `sync`       | 0          | `typeahead`                                               |
+//! | response  | `candidates` | generation | 4 per candidate: `word`, `display`, `tag`, `suffix`        |
+//! | response  | `names`      | 0          | NUL-joined `aliases`, `functions`, `builtins`, `named_dirs`|
+//!
+//! ```
+//! use zdeck_core::ShellRequest;
+//! use zdeck_shell::codec::{decode_request, encode_request};
+//!
+//! let request = ShellRequest::Submit { text: "echo hi\n".to_owned() };
+//! let bytes = encode_request(&request);
+//! assert_eq!(bytes, b"submit 0 1\n8\necho hi\n\n");
+//! assert_eq!(decode_request(&bytes), Ok((request, bytes.len())));
+//! ```
 
-use zdeck_core::{ShellFrame, ShellRequest};
+use std::fmt;
 
-/// Errors encountered while decoding a control frame from Zsh.
+use zdeck_core::{
+    Candidate, CandidateKind, Generation, Seq, ShellFrame, ShellMeta, ShellNames, ShellRequest,
+    SourceId, Suffix,
+};
+
+/// Maximum encoded size of a single frame in bytes (4 MiB).
+pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum number of fields in a single frame.
+pub const MAX_FIELDS: usize = 4096;
+
+/// Number of fields describing one completion candidate in a `candidates` frame.
+pub const CANDIDATE_FIELDS: usize = 4;
+
+/// Longest accepted header line, excluding the newline.
+const MAX_HEADER_LINE: usize = 64;
+
+/// Longest accepted field length line (`u64::MAX` has 20 digits), excluding the newline.
+const MAX_LEN_LINE: usize = 20;
+
+/// Separator between a candidate word and its description in Zsh `-d` display strings.
+const DESCRIPTION_SEPARATOR: &str = " -- ";
+
+/// Errors encountered while decoding a control frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodecError {
-    /// Incomplete frame header or payload.
+    /// Incomplete frame header or payload; retry once more bytes arrive.
     UnexpectedEof,
-    /// Invalid frame header or field length.
+    /// Invalid frame header, field length, or field contents.
     InvalidHeader(String),
-    /// Frame exceeded safety bounds.
+    /// Frame exceeded [`MAX_FRAME_BYTES`] or [`MAX_FIELDS`].
     FrameTooLarge,
+    /// Well-formed frame of a kind this decoder does not handle.
+    ///
+    /// `consumed` bytes can be skipped to resynchronize with the next frame.
+    UnknownKind {
+        /// Frame kind from the header.
+        kind: String,
+        /// Encoded length of the skipped frame.
+        consumed: usize,
+    },
+}
+
+impl fmt::Display for CodecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnexpectedEof => f.write_str("incomplete frame"),
+            Self::InvalidHeader(reason) => write!(f, "invalid frame: {reason}"),
+            Self::FrameTooLarge => f.write_str("frame exceeds size limits"),
+            Self::UnknownKind { kind, .. } => write!(f, "unknown frame kind {kind:?}"),
+        }
+    }
+}
+
+impl std::error::Error for CodecError {}
+
+/// A decoded frame before typed interpretation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawFrame {
+    /// Lowercase ASCII frame kind.
+    pub kind: String,
+    /// Frame identifier (sequence number, generation, or 0).
+    pub id: u64,
+    /// Opaque field payloads.
+    pub fields: Vec<Vec<u8>>,
+}
+
+/// Encodes a frame from its parts.
+#[must_use]
+pub fn encode_raw<F: AsRef<[u8]>>(kind: &str, id: u64, fields: &[F]) -> Vec<u8> {
+    let payload: usize = fields
+        .iter()
+        .map(|f| {
+            f.as_ref()
+                .len()
+                .saturating_add(MAX_LEN_LINE)
+                .saturating_add(2)
+        })
+        .fold(0, usize::saturating_add);
+    let mut out = Vec::with_capacity(payload.saturating_add(MAX_HEADER_LINE));
+    out.extend_from_slice(format!("{kind} {id} {}\n", fields.len()).as_bytes());
+    for field in fields {
+        let field = field.as_ref();
+        out.extend_from_slice(field.len().to_string().as_bytes());
+        out.push(b'\n');
+        out.extend_from_slice(field);
+        out.push(b'\n');
+    }
+    out
+}
+
+/// Cursor over an input buffer that tracks the frame size limit.
+struct Reader<'a> {
+    rest: &'a [u8],
+    consumed: usize,
+}
+
+impl<'a> Reader<'a> {
+    const fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            rest: bytes,
+            consumed: 0,
+        }
+    }
+
+    /// Advances past `n` bytes, enforcing the frame size limit.
+    fn advance(&mut self, n: usize) -> Result<&'a [u8], CodecError> {
+        let total = self
+            .consumed
+            .checked_add(n)
+            .filter(|t| *t <= MAX_FRAME_BYTES)
+            .ok_or(CodecError::FrameTooLarge)?;
+        let (head, tail) = self
+            .rest
+            .split_at_checked(n)
+            .ok_or(CodecError::UnexpectedEof)?;
+        self.rest = tail;
+        self.consumed = total;
+        Ok(head)
+    }
+
+    /// Reads a line of at most `max` bytes, consuming its trailing newline.
+    fn line(&mut self, max: usize, what: &str) -> Result<&'a [u8], CodecError> {
+        let window = self.rest.get(..max.saturating_add(1)).unwrap_or(self.rest);
+        match window.iter().position(|b| *b == b'\n') {
+            Some(at) => {
+                let with_newline = self.advance(at.saturating_add(1))?;
+                Ok(with_newline.get(..at).unwrap_or_default())
+            }
+            None if window.len() > max => {
+                Err(CodecError::InvalidHeader(format!("{what} line too long")))
+            }
+            None => Err(CodecError::UnexpectedEof),
+        }
+    }
+}
+
+/// Parses a canonical unsigned decimal integer.
+fn parse_decimal(bytes: &[u8], what: &str) -> Result<u64, CodecError> {
+    let invalid = || CodecError::InvalidHeader(format!("invalid {what}"));
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return Err(invalid());
+    }
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(invalid)
+}
+
+/// Decodes one raw frame from the front of `bytes`, returning `(frame, bytes_consumed)`.
+///
+/// # Errors
+/// Returns [`CodecError::UnexpectedEof`] when `bytes` holds only a frame prefix,
+/// [`CodecError::FrameTooLarge`] when limits are exceeded, and
+/// [`CodecError::InvalidHeader`] for malformed framing.
+pub fn decode_raw(bytes: &[u8]) -> Result<(RawFrame, usize), CodecError> {
+    let mut reader = Reader::new(bytes);
+    let header = reader.line(MAX_HEADER_LINE, "header")?;
+    let mut parts = header.split(|b| *b == b' ');
+    let (Some(kind), Some(id), Some(count), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(CodecError::InvalidHeader(
+            "header must be `<kind> <id> <nfields>`".to_owned(),
+        ));
+    };
+    if kind.is_empty() || !kind.iter().all(|b| b.is_ascii_lowercase() || *b == b'_') {
+        return Err(CodecError::InvalidHeader("invalid kind".to_owned()));
+    }
+    let id = parse_decimal(id, "id")?;
+    let count = usize::try_from(parse_decimal(count, "field count")?)
+        .ok()
+        .filter(|n| *n <= MAX_FIELDS)
+        .ok_or(CodecError::FrameTooLarge)?;
+    let mut fields = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = parse_decimal(reader.line(MAX_LEN_LINE, "field length")?, "field length")?;
+        let len = usize::try_from(len)
+            .ok()
+            .filter(|n| *n <= MAX_FRAME_BYTES)
+            .ok_or(CodecError::FrameTooLarge)?;
+        let field = reader.advance(len)?;
+        if reader.advance(1)? != b"\n" {
+            return Err(CodecError::InvalidHeader(
+                "field not terminated by newline".to_owned(),
+            ));
+        }
+        fields.push(field.to_vec());
+    }
+    let kind = String::from_utf8_lossy(kind).into_owned();
+    Ok((RawFrame { kind, id, fields }, reader.consumed))
 }
 
 /// Encodes a [`ShellRequest`] into a length-prefixed wire frame.
 #[must_use]
-#[allow(clippy::missing_const_for_fn)]
-pub fn encode_request(_request: &ShellRequest) -> Vec<u8> {
-    Vec::new()
+pub fn encode_request(request: &ShellRequest) -> Vec<u8> {
+    const NONE: [&[u8]; 0] = [];
+    match request {
+        ShellRequest::Sync => encode_raw("sync", 0, &NONE),
+        ShellRequest::Submit { text } => encode_raw("submit", 0, &[text.as_bytes()]),
+        ShellRequest::Complete {
+            generation,
+            buffer,
+            cursor,
+        } => encode_raw(
+            "complete",
+            generation.0,
+            &[buffer.as_bytes(), cursor.to_string().as_bytes()],
+        ),
+        ShellRequest::Names => encode_raw("names", 0, &NONE),
+        ShellRequest::Abort => encode_raw("abort", 0, &NONE),
+    }
+}
+
+/// Decodes one [`ShellRequest`] from the front of `bytes`, returning `(request, bytes_consumed)`.
+///
+/// Used by simulated shells; the real decoder lives in the Zsh bridge.
+///
+/// # Errors
+/// Returns [`CodecError`] when the frame is malformed, incomplete, or unknown.
+pub fn decode_request(bytes: &[u8]) -> Result<(ShellRequest, usize), CodecError> {
+    let (raw, consumed) = decode_raw(bytes)?;
+    let request = match raw.kind.as_str() {
+        "sync" => {
+            expect_fields::<0>(&raw)?;
+            ShellRequest::Sync
+        }
+        "submit" => {
+            let [text] = expect_fields::<1>(&raw)?;
+            ShellRequest::Submit { text: utf8(text) }
+        }
+        "complete" => {
+            let [buffer, cursor] = expect_fields::<2>(&raw)?;
+            let cursor = usize::try_from(parse_decimal(cursor, "cursor")?)
+                .map_err(|_| CodecError::InvalidHeader("cursor out of range".to_owned()))?;
+            ShellRequest::Complete {
+                generation: Generation(raw.id),
+                buffer: utf8(buffer),
+                cursor,
+            }
+        }
+        "names" => {
+            expect_fields::<0>(&raw)?;
+            ShellRequest::Names
+        }
+        "abort" => {
+            expect_fields::<0>(&raw)?;
+            ShellRequest::Abort
+        }
+        _ => return Err(unknown(raw, consumed)),
+    };
+    Ok((request, consumed))
+}
+
+/// Encodes a [`ShellFrame`] the way the Zsh bridge writes it.
+///
+/// Used by simulated shells and tests. Candidate kinds are not transmitted;
+/// [`decode_frame`] derives them from the tag and suffix.
+#[must_use]
+pub fn encode_frame(frame: &ShellFrame) -> Vec<u8> {
+    match frame {
+        ShellFrame::State(meta) => {
+            let pipestatus = meta
+                .pipestatus
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            encode_raw(
+                "state",
+                meta.seq.0,
+                &[
+                    meta.cwd.clone(),
+                    meta.exit_code.to_string(),
+                    pipestatus,
+                    meta.jobs.to_string(),
+                    meta.venv.clone().unwrap_or_default(),
+                    meta.names_stamp.to_string(),
+                ],
+            )
+        }
+        ShellFrame::Sync { typeahead } => encode_raw("sync", 0, &[typeahead]),
+        ShellFrame::Candidates { generation, items } => {
+            let mut fields = Vec::with_capacity(items.len().saturating_mul(CANDIDATE_FIELDS));
+            for item in items {
+                let display = match &item.description {
+                    Some(desc) => format!("{}{DESCRIPTION_SEPARATOR}{desc}", item.display),
+                    None if item.display == item.value => String::new(),
+                    None => item.display.clone(),
+                };
+                fields.push(item.value.clone());
+                fields.push(display);
+                fields.push(item.tag.clone().unwrap_or_default());
+                fields.push(suffix_text(item.suffix).to_owned());
+            }
+            encode_raw("candidates", generation.0, &fields)
+        }
+        ShellFrame::Names(names) => encode_raw(
+            "names",
+            0,
+            &[
+                names.aliases.join("\0"),
+                names.functions.join("\0"),
+                names.builtins.join("\0"),
+                names.named_dirs.join("\0"),
+            ],
+        ),
+    }
 }
 
 /// Decodes one [`ShellFrame`] from the front of `bytes`, returning `(frame, bytes_consumed)`.
 ///
 /// # Errors
 /// Returns [`CodecError`] when the frame is malformed or incomplete.
-#[allow(clippy::missing_const_for_fn)]
-pub fn decode_frame(_bytes: &[u8]) -> Result<(ShellFrame, usize), CodecError> {
-    Err(CodecError::UnexpectedEof)
+pub fn decode_frame(bytes: &[u8]) -> Result<(ShellFrame, usize), CodecError> {
+    let (raw, consumed) = decode_raw(bytes)?;
+    let frame = match raw.kind.as_str() {
+        "state" => {
+            let [cwd, exit, pipestatus, jobs, venv, stamp] = expect_fields::<6>(&raw)?;
+            ShellFrame::State(ShellMeta {
+                seq: Seq(raw.id),
+                cwd: utf8(cwd),
+                exit_code: parse_int(exit, "exit code")?,
+                pipestatus: pipestatus
+                    .split(|b| *b == b' ')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| parse_int(s, "pipestatus"))
+                    .collect::<Result<_, _>>()?,
+                jobs: u32::try_from(parse_decimal(jobs, "job count")?)
+                    .map_err(|_| CodecError::InvalidHeader("job count out of range".to_owned()))?,
+                venv: (!venv.is_empty()).then(|| utf8(venv)),
+                names_stamp: parse_decimal(stamp, "names stamp")?,
+            })
+        }
+        "sync" => {
+            let [typeahead] = expect_fields::<1>(&raw)?;
+            ShellFrame::Sync {
+                typeahead: typeahead.clone(),
+            }
+        }
+        "candidates" => {
+            if raw.fields.len() % CANDIDATE_FIELDS != 0 {
+                return Err(CodecError::InvalidHeader(format!(
+                    "candidates need {CANDIDATE_FIELDS} fields each"
+                )));
+            }
+            ShellFrame::Candidates {
+                generation: Generation(raw.id),
+                items: raw
+                    .fields
+                    .as_chunks::<CANDIDATE_FIELDS>()
+                    .0
+                    .iter()
+                    .filter_map(candidate)
+                    .collect(),
+            }
+        }
+        "names" => {
+            let [aliases, functions, builtins, named_dirs] = expect_fields::<4>(&raw)?;
+            ShellFrame::Names(ShellNames {
+                aliases: split_names(aliases),
+                functions: split_names(functions),
+                builtins: split_names(builtins),
+                named_dirs: split_names(named_dirs),
+            })
+        }
+        _ => return Err(unknown(raw, consumed)),
+    };
+    Ok((frame, consumed))
+}
+
+fn unknown(raw: RawFrame, consumed: usize) -> CodecError {
+    CodecError::UnknownKind {
+        kind: raw.kind,
+        consumed,
+    }
+}
+
+/// Returns the frame's fields as a fixed-size array, or an error when the count differs.
+fn expect_fields<const N: usize>(raw: &RawFrame) -> Result<[&Vec<u8>; N], CodecError> {
+    let refs: Vec<&Vec<u8>> = raw.fields.iter().collect();
+    refs.try_into()
+        .map_err(|_| CodecError::InvalidHeader(format!("`{}` frame needs {N} fields", raw.kind)))
+}
+
+fn utf8(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Parses an optionally negative decimal `i32`.
+fn parse_int(bytes: &[u8], what: &str) -> Result<i32, CodecError> {
+    let (negative, digits) = match bytes.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, bytes),
+    };
+    let magnitude = i64::try_from(parse_decimal(digits, what)?)
+        .map_err(|_| CodecError::InvalidHeader(format!("{what} out of range")))?;
+    let value = if negative {
+        magnitude.checked_neg()
+    } else {
+        Some(magnitude)
+    };
+    value
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or_else(|| CodecError::InvalidHeader(format!("{what} out of range")))
+}
+
+fn split_names(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .map(utf8)
+        .collect()
+}
+
+const fn suffix_text(suffix: Suffix) -> &'static str {
+    match suffix {
+        Suffix::None => "",
+        Suffix::Space => " ",
+        Suffix::Slash => "/",
+        Suffix::Equals => "=",
+    }
+}
+
+const fn parse_suffix(bytes: &[u8]) -> Suffix {
+    match bytes {
+        b" " => Suffix::Space,
+        b"/" => Suffix::Slash,
+        b"=" => Suffix::Equals,
+        _ => Suffix::None,
+    }
+}
+
+/// Classifies a Zsh completion tag (`$curtag`) into a candidate kind.
+fn kind_for(tag: &str, suffix: Suffix) -> CandidateKind {
+    let has = |needle: &str| tag.contains(needle);
+    if suffix == Suffix::Slash || has("director") {
+        CandidateKind::Directory
+    } else if matches!(
+        tag,
+        "commands" | "external-commands" | "builtins" | "reserved-words" | "precommands"
+    ) {
+        CandidateKind::Command
+    } else if has("command") {
+        CandidateKind::Subcommand
+    } else if has("option") {
+        CandidateKind::Flag
+    } else if has("file") || has("path") {
+        CandidateKind::File
+    } else if has("branch") || has("head") || has("tag") || has("ref") || has("commit") {
+        CandidateKind::Branch
+    } else if has("alias") {
+        CandidateKind::Alias
+    } else if has("function") {
+        CandidateKind::Function
+    } else if has("parameter") || has("variable") {
+        CandidateKind::Variable
+    } else {
+        CandidateKind::Value
+    }
+}
+
+/// Builds a candidate from `[word, display, tag, suffix]`, skipping empty words.
+fn candidate([word, display, tag, suffix]: &[Vec<u8>; CANDIDATE_FIELDS]) -> Option<Candidate> {
+    if word.is_empty() {
+        return None;
+    }
+    let value = utf8(word);
+    let display = utf8(display);
+    let (display, description) = match display.split_once(DESCRIPTION_SEPARATOR) {
+        Some((label, desc)) => {
+            let label = label.trim_end();
+            let desc = desc.trim();
+            (
+                if label.is_empty() {
+                    value.clone()
+                } else {
+                    label.to_owned()
+                },
+                (!desc.is_empty()).then(|| desc.to_owned()),
+            )
+        }
+        None if display.is_empty() => (value.clone(), None),
+        None => (display, None),
+    };
+    let tag = utf8(tag);
+    let suffix = parse_suffix(suffix);
+    Some(Candidate {
+        kind: kind_for(&tag, suffix),
+        value,
+        display,
+        description,
+        tag: (!tag.is_empty()).then_some(tag),
+        source: SourceId::Zsh,
+        weight: None,
+        suffix,
+    })
+}
+
+#[cfg(test)]
+// Test fixtures compute offsets and sizes directly; overflow there is a test bug.
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
+mod tests {
+    use super::*;
+
+    fn requests() -> Vec<ShellRequest> {
+        vec![
+            ShellRequest::Sync,
+            ShellRequest::Submit {
+                text: String::new(),
+            },
+            ShellRequest::Submit {
+                text: "for x in a b; do\n  echo \"$x\" \u{00fc}\u{1f600}\0done\n".to_owned(),
+            },
+            ShellRequest::Complete {
+                generation: Generation(u64::MAX),
+                buffer: "git chec\nkout".to_owned(),
+                cursor: 8,
+            },
+            ShellRequest::Names,
+            ShellRequest::Abort,
+        ]
+    }
+
+    fn cand(value: &str, description: Option<&str>, tag: &str, suffix: Suffix) -> Candidate {
+        Candidate {
+            value: value.to_owned(),
+            display: value.to_owned(),
+            description: description.map(str::to_owned),
+            tag: (!tag.is_empty()).then(|| tag.to_owned()),
+            kind: kind_for(tag, suffix),
+            source: SourceId::Zsh,
+            weight: None,
+            suffix,
+        }
+    }
+
+    fn frames() -> Vec<ShellFrame> {
+        vec![
+            ShellFrame::State(ShellMeta {
+                seq: Seq(7),
+                cwd: "/tmp/new\nline dir/\u{00e4}".to_owned(),
+                exit_code: -1,
+                pipestatus: vec![0, 1, 141],
+                jobs: 2,
+                venv: Some(".venv".to_owned()),
+                names_stamp: 42,
+            }),
+            ShellFrame::State(ShellMeta::default()),
+            ShellFrame::Sync {
+                typeahead: b"\x1b[A\0\r\n\xff\xfe raw".to_vec(),
+            },
+            ShellFrame::Sync { typeahead: vec![] },
+            ShellFrame::Candidates {
+                generation: Generation(3),
+                items: vec![
+                    cand(
+                        "checkout",
+                        Some("switch branches"),
+                        "common-commands",
+                        Suffix::Space,
+                    ),
+                    cand("src", None, "directories", Suffix::Slash),
+                    cand("--verbose", None, "options", Suffix::Equals),
+                    cand("a b\nc\0d", None, "", Suffix::None),
+                ],
+            },
+            ShellFrame::Candidates {
+                generation: Generation(0),
+                items: vec![],
+            },
+            ShellFrame::Names(ShellNames {
+                aliases: vec!["ll".to_owned(), "g".to_owned()],
+                functions: vec!["mkcd".to_owned()],
+                builtins: vec!["cd".to_owned(), "echo".to_owned()],
+                named_dirs: vec![],
+            }),
+        ]
+    }
+
+    #[test]
+    fn requests_round_trip() {
+        for request in requests() {
+            let bytes = encode_request(&request);
+            assert_eq!(decode_request(&bytes), Ok((request, bytes.len())));
+        }
+    }
+
+    #[test]
+    fn frames_round_trip() {
+        for frame in frames() {
+            let bytes = encode_frame(&frame);
+            assert_eq!(decode_frame(&bytes), Ok((frame, bytes.len())));
+        }
+    }
+
+    #[test]
+    fn concatenated_frames_decode_in_order() {
+        let all = frames();
+        let mut stream: Vec<u8> = all.iter().flat_map(encode_frame).collect();
+        stream.extend_from_slice(b"state 1");
+        let mut offset = 0;
+        for expected in &all {
+            let (frame, used) = decode_frame(&stream[offset..]).unwrap();
+            assert_eq!(&frame, expected);
+            offset += used;
+        }
+        assert_eq!(
+            decode_frame(&stream[offset..]),
+            Err(CodecError::UnexpectedEof)
+        );
+    }
+
+    #[test]
+    fn every_strict_prefix_is_unexpected_eof() {
+        for frame in frames() {
+            let bytes = encode_frame(&frame);
+            for end in 0..bytes.len() {
+                assert_eq!(
+                    decode_frame(&bytes[..end]),
+                    Err(CodecError::UnexpectedEof),
+                    "prefix {end} of {bytes:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn arbitrary_bytes_survive_raw_round_trip() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for round in 0..200_u64 {
+            let fields: Vec<Vec<u8>> = (0..round % 7)
+                .map(|i| {
+                    (0..(round * 13 + i * 31) % 300)
+                        .map(|_| {
+                            state ^= state << 13;
+                            state ^= state >> 7;
+                            state ^= state << 17;
+                            state.to_le_bytes()[0]
+                        })
+                        .collect()
+                })
+                .collect();
+            let bytes = encode_raw("blob", round, &fields);
+            let (raw, used) = decode_raw(&bytes).unwrap();
+            assert_eq!(used, bytes.len());
+            assert_eq!(raw.fields, fields);
+            assert_eq!(raw.id, round);
+        }
+    }
+
+    #[test]
+    fn zsh_display_strings_split_into_descriptions() {
+        let bytes = encode_raw(
+            "candidates",
+            9,
+            &[
+                "checkout",
+                "checkout     -- switch branches or restore working tree files",
+                "common-commands",
+                " ",
+                "cherry",
+                "",
+                "all-commands",
+                " ",
+                "--all",
+                "--all  -- show all",
+                "options",
+                "",
+            ],
+        );
+        let (ShellFrame::Candidates { generation, items }, _) = decode_frame(&bytes).unwrap()
+        else {
+            panic!("expected candidates");
+        };
+        assert_eq!(generation, Generation(9));
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].display, "checkout");
+        assert_eq!(
+            items[0].description.as_deref(),
+            Some("switch branches or restore working tree files")
+        );
+        assert_eq!(items[0].kind, CandidateKind::Subcommand);
+        assert_eq!(items[0].suffix, Suffix::Space);
+        assert_eq!(items[1].description, None);
+        assert_eq!(items[2].kind, CandidateKind::Flag);
+        assert_eq!(items[2].suffix, Suffix::None);
+    }
+
+    #[test]
+    fn malformed_headers_are_rejected() {
+        let cases: [&[u8]; 9] = [
+            b"state 1\n",
+            b"state 1 0 extra\n",
+            b"State 1 0\n",
+            b" 1 0\n",
+            b"sync x 0\n",
+            b"sync -1 0\n",
+            b"sync 0 +1\n1\na\n",
+            b"sync 0 1\n2\nab!",
+            b"sync 0 1\nz\nab\n",
+        ];
+        for case in cases {
+            assert!(
+                matches!(decode_frame(case), Err(CodecError::InvalidHeader(_))),
+                "{:?} -> {:?}",
+                String::from_utf8_lossy(case),
+                decode_frame(case)
+            );
+        }
+    }
+
+    #[test]
+    fn overlong_lines_are_rejected_without_more_input() {
+        let header = vec![b'a'; MAX_HEADER_LINE + 1];
+        assert!(matches!(
+            decode_raw(&header),
+            Err(CodecError::InvalidHeader(_))
+        ));
+        let length = b"sync 0 1\n123456789012345678901";
+        assert!(matches!(
+            decode_raw(length),
+            Err(CodecError::InvalidHeader(_))
+        ));
+    }
+
+    #[test]
+    fn oversized_frames_are_rejected_early() {
+        let too_many = format!("names 0 {}\n", MAX_FIELDS + 1);
+        assert_eq!(
+            decode_frame(too_many.as_bytes()),
+            Err(CodecError::FrameTooLarge)
+        );
+        let huge_field = format!("sync 0 1\n{}\n", MAX_FRAME_BYTES + 1);
+        assert_eq!(
+            decode_frame(huge_field.as_bytes()),
+            Err(CodecError::FrameTooLarge)
+        );
+        let cumulative = format!("names 0 2\n{}\n", MAX_FRAME_BYTES - 20);
+        let mut bytes = cumulative.into_bytes();
+        bytes.resize(bytes.len() + MAX_FRAME_BYTES - 20, b'x');
+        bytes.extend_from_slice(b"\n100\n");
+        assert_eq!(decode_frame(&bytes), Err(CodecError::FrameTooLarge));
+        assert_eq!(
+            decode_frame(b"sync 0 18446744073709551615\n"),
+            Err(CodecError::FrameTooLarge)
+        );
+    }
+
+    #[test]
+    fn field_count_mismatches_are_invalid() {
+        for bytes in [
+            encode_raw("state", 1, &["/"]),
+            encode_raw("sync", 0, &["a", "b"]),
+            encode_raw("candidates", 0, &["a", "b", "c"]),
+            encode_raw("names", 0, &["a"]),
+            encode_raw("state", 1, &["/", "x", "", "0", "", "0"]),
+        ] {
+            assert!(
+                matches!(decode_frame(&bytes), Err(CodecError::InvalidHeader(_))),
+                "{:?}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_kinds_report_skippable_length() {
+        let mut bytes = encode_raw("future", 5, &["x"]);
+        let len = bytes.len();
+        bytes.extend(encode_frame(&ShellFrame::Sync { typeahead: vec![] }));
+        assert_eq!(
+            decode_frame(&bytes),
+            Err(CodecError::UnknownKind {
+                kind: "future".to_owned(),
+                consumed: len
+            })
+        );
+        assert!(decode_frame(&bytes[len..]).is_ok());
+        assert!(matches!(
+            decode_request(&encode_frame(&ShellFrame::State(ShellMeta::default()))),
+            Err(CodecError::UnknownKind { .. })
+        ));
+    }
+
+    #[test]
+    fn tags_map_to_kinds() {
+        assert_eq!(kind_for("commands", Suffix::Space), CandidateKind::Command);
+        assert_eq!(
+            kind_for("all-commands", Suffix::Space),
+            CandidateKind::Subcommand
+        );
+        assert_eq!(kind_for("files", Suffix::Space), CandidateKind::File);
+        assert_eq!(
+            kind_for("globbed-files", Suffix::Slash),
+            CandidateKind::Directory
+        );
+        assert_eq!(
+            kind_for("heads-local", Suffix::Space),
+            CandidateKind::Branch
+        );
+        assert_eq!(
+            kind_for("parameters", Suffix::None),
+            CandidateKind::Variable
+        );
+        assert_eq!(kind_for("", Suffix::Space), CandidateKind::Value);
+    }
 }
