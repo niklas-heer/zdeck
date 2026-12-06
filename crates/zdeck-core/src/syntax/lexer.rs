@@ -17,10 +17,14 @@ pub(super) enum Block {
     Brace,
     /// `if ... fi`
     If,
-    /// `for`/`while`/`until`/`select` ... `done`
+    /// `while`/`until` ... `done`, or a `for`/`select` body after `do`.
     Loop,
+    /// `for`/`select` header before its body opens with `do` or `{`.
+    ForHead,
     /// `case ... esac`
     Case,
+    /// Conditional expression `[[ ... ]]`.
+    Cond,
 }
 
 /// What the next word means because of the preceding operator.
@@ -41,10 +45,22 @@ pub(super) enum Header {
     ForVar,
     ForIn,
     ForList,
+    /// After the arithmetic header of `for (( ...; ...; ... ))`.
+    ForArith,
     CaseWord,
     CaseIn,
     CasePattern,
     FuncName,
+}
+
+/// Reserved word whose arguments get special treatment before the command word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prefix {
+    None,
+    /// `time` accepts `-p` style options before the timed pipeline.
+    Time,
+    /// `coproc` accepts an optional `NAME` before a compound command.
+    Coproc,
 }
 
 /// Coarse classification of a lexed region used by the cursor context extractor.
@@ -137,6 +153,8 @@ pub(super) struct Lexer<'a> {
     /// `true` when the last significant token is `|`, `|&`, `&&`, or `||`.
     pub(super) trailing_op: bool,
     subcmd_slot: bool,
+    /// Reserved word that may take options or a name before the command word.
+    prefix: Prefix,
 }
 
 const fn is_pathish(raw: &str) -> bool {
@@ -204,6 +222,7 @@ impl<'a> Lexer<'a> {
             trailing_backslash: false,
             trailing_op: false,
             subcmd_slot: false,
+            prefix: Prefix::None,
         };
         lexer.lex_all();
         lexer
@@ -243,9 +262,13 @@ impl<'a> Lexer<'a> {
                 b'(' => self.lparen(),
                 b')' => self.rparen(),
                 b'<' | b'>' if self.at(self.next(self.pos, 1)) != Some(b'(') => {
-                    self.redirect(self.pos, self.pos);
+                    if self.in_cond() {
+                        self.cond_operator();
+                    } else {
+                        self.redirect(self.pos, self.pos);
+                    }
                 }
-                b'0'..=b'9' if self.fd_redirect().is_some() => {
+                b'0'..=b'9' if !self.in_cond() && self.fd_redirect().is_some() => {
                     if let Some(op) = self.fd_redirect() {
                         self.redirect(self.pos, op);
                     }
@@ -285,15 +308,30 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Returns `true` inside `[[ ... ]]`, where `<`, `>`, `(`, `)` are operands.
+    fn in_cond(&self) -> bool {
+        self.stack.last() == Some(&Block::Cond)
+    }
+
+    /// Lexes a `<` or `>` string comparison inside `[[ ... ]]`.
+    fn cond_operator(&mut self) {
+        let start = self.pos;
+        self.pos = self.next(start, 1);
+        self.emit(start, self.pos, TokenKind::Operator);
+        self.after_keyword(false);
+    }
+
     fn reset_command(&mut self) {
-        if !matches!(self.header, Header::CaseIn | Header::CasePattern) {
+        let in_case = matches!(self.header, Header::CaseIn | Header::CasePattern);
+        if !in_case {
             self.header = Header::None;
         }
-        self.cmd_pos = !matches!(self.header, Header::CaseIn | Header::CasePattern);
+        self.cmd_pos = !in_case && !self.in_cond();
         self.expect = Expect::None;
         self.cmd_words.clear();
         self.end_of_opts = false;
         self.subcmd_slot = false;
+        self.prefix = Prefix::None;
     }
 
     fn newline(&mut self) {
@@ -328,6 +366,9 @@ impl<'a> Lexer<'a> {
                 self.redirect(start, start);
                 return;
             }
+            (b';', Some(b';')) if self.at(self.next(start, 2)) == Some(b'&') => {
+                (3, TokenKind::Operator, false)
+            }
             (b'&', Some(b'|' | b'!')) | (b';', Some(b';' | b'&' | b'|')) => {
                 (2, TokenKind::Operator, false)
             }
@@ -350,18 +391,25 @@ impl<'a> Lexer<'a> {
 
     fn lparen(&mut self) {
         let start = self.pos;
-        if self.cmd_pos && self.at(self.next(start, 1)) == Some(b'(') {
+        let arith_header = self.header == Header::ForVar;
+        if (self.cmd_pos || arith_header) && self.at(self.next(start, 1)) == Some(b'(') {
             let end = self
                 .scan
                 .group(self.next(start, 1), b'(', b')', OpenKind::Group);
             self.pos = end;
             self.emit(start, end, TokenKind::Variable);
             self.cmd_pos = false;
+            self.prefix = Prefix::None;
+            if arith_header {
+                self.header = Header::ForArith;
+            }
             return;
         }
         self.pos = self.next(start, 1);
         self.emit(start, self.pos, TokenKind::Operator);
-        if self.header != Header::CasePattern {
+        if self.in_cond() {
+            self.after_keyword(false);
+        } else if self.header != Header::CasePattern {
             self.stack.push(Block::Subshell);
             self.reset_command();
         }
@@ -371,6 +419,10 @@ impl<'a> Lexer<'a> {
         let start = self.pos;
         self.pos = self.next(start, 1);
         self.emit(start, self.pos, TokenKind::Operator);
+        if self.in_cond() {
+            self.after_keyword(false);
+            return;
+        }
         if self.header == Header::CasePattern {
             self.header = Header::None;
         } else if self.stack.last() == Some(&Block::Subshell) {
@@ -442,14 +494,6 @@ impl<'a> Lexer<'a> {
                 TokenKind::StringDouble
             };
             loop {
-                if line_start >= self.len() {
-                    self.push_token(body_start, self.len(), body_kind);
-                    self.push_unit(body_start, self.len(), UnitKind::Heredoc);
-                    self.pos = self.len();
-                    self.heredocs.push(doc);
-                    self.heredocs.extend(remaining);
-                    return;
-                }
                 let mut line_end = line_start;
                 while self.at(line_end).is_some_and(|b| b != b'\n') {
                     line_end = self.next(line_end, 1);
@@ -466,6 +510,16 @@ impl<'a> Lexer<'a> {
                     self.push_unit(body_start, line_end, UnitKind::Heredoc);
                     self.pos = line_end;
                     break;
+                }
+                if self.at(line_end).is_none() {
+                    // The body runs to the end of input without its delimiter line.
+                    // An empty delimiter (`<<''`) already matched the empty last line above.
+                    self.push_token(body_start, self.len(), body_kind);
+                    self.push_unit(body_start, self.len(), UnitKind::Heredoc);
+                    self.pos = self.len();
+                    self.heredocs.push(doc);
+                    self.heredocs.extend(remaining);
+                    return;
                 }
                 line_start = self.next(line_end, 1);
             }
@@ -644,8 +698,9 @@ impl<'a> Lexer<'a> {
         match std::mem::replace(&mut self.expect, Expect::None) {
             Expect::HeredocDelim { strip } => {
                 let delim = unquote(raw);
-                if !delim.is_empty() {
-                    let quoted = raw.contains(['\'', '"', '\\']);
+                let quoted = raw.contains(['\'', '"', '\\']);
+                // `<<''` and `<<""` are valid: the body ends at the first empty line.
+                if quoted || !delim.is_empty() {
                     self.heredocs.push(Heredoc {
                         delim,
                         strip,
@@ -662,12 +717,22 @@ impl<'a> Lexer<'a> {
             self.after_keyword(false);
             return Emit::whole(TokenKind::Operator);
         }
+        // A lone `]` is a Bash syntax error, not a continuation: close the
+        // conditional so Enter submits and the shell reports the mistake.
+        if bare && matches!(raw, "]]" | "]") && self.in_cond() {
+            self.stack.pop();
+            self.after_keyword(false);
+            return Emit::whole(TokenKind::Operator);
+        }
         if let Some(emit) = self.classify_header(raw, bare) {
             return emit;
         }
         if self.cmd_pos {
             if bare && self.keyword(raw) {
                 return Emit::whole(TokenKind::Operator);
+            }
+            if let Some(emit) = self.classify_prefix_arg(raw, bare) {
+                return emit;
             }
             if let Some(eq) = assignment_eq(first_plain) {
                 let value = raw.get(eq.saturating_add(1)..).unwrap_or_default();
@@ -724,10 +789,21 @@ impl<'a> Lexer<'a> {
                 self.header = Header::ForIn;
                 Some(argument)
             }
-            Header::ForIn | Header::ForList if bare && raw == "do" => {
+            Header::ForIn | Header::ForList | Header::ForArith if bare && raw == "do" => {
                 self.header = Header::None;
+                self.open_body(Block::Loop);
                 self.after_keyword(true);
                 Some(keyword)
+            }
+            Header::ForArith if bare && raw == "{" => {
+                self.header = Header::None;
+                self.open_body(Block::Brace);
+                self.after_keyword(true);
+                Some(keyword)
+            }
+            Header::ForArith => {
+                self.header = Header::None;
+                None
             }
             Header::ForIn if bare && raw == "in" => {
                 self.header = Header::ForList;
@@ -765,6 +841,20 @@ impl<'a> Lexer<'a> {
         self.cmd_words.clear();
         self.end_of_opts = false;
         self.subcmd_slot = false;
+        self.prefix = Prefix::None;
+    }
+
+    /// Opens a compound body, replacing a pending `for`/`select` header.
+    ///
+    /// `for x in a; do ...; done` and `for x in a; { ...; }` are both valid, so
+    /// the header only learns which closer it needs once the body starts.
+    fn open_body(&mut self, block: Block) {
+        if self.stack.last() == Some(&Block::ForHead) {
+            self.stack.pop();
+            self.stack.push(block);
+        } else if block == Block::Brace {
+            self.stack.push(block);
+        }
     }
 
     fn close(&mut self, block: Block) {
@@ -773,26 +863,68 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Classifies option and name words that `time` and `coproc` accept before the command.
+    fn classify_prefix_arg(&mut self, raw: &str, bare: bool) -> Option<Emit> {
+        match self.prefix {
+            Prefix::Time if bare && raw.starts_with('-') => Some(Emit::whole(TokenKind::Flag)),
+            Prefix::Coproc if bare && self.coproc_name_follows(raw) => {
+                self.prefix = Prefix::None;
+                Some(Emit::whole(TokenKind::Argument))
+            }
+            _ => {
+                self.prefix = Prefix::None;
+                None
+            }
+        }
+    }
+
+    /// Returns `true` when `raw` names a coprocess, that is, a compound command follows it.
+    fn coproc_name_follows(&self, raw: &str) -> bool {
+        if !raw.bytes().next().is_some_and(is_name_start) || !raw.bytes().all(is_name_char) {
+            return false;
+        }
+        let rest = self.src.get(self.pos..).unwrap_or_default();
+        let rest = rest.trim_start_matches([' ', '\t']);
+        if rest.starts_with('(') {
+            return true;
+        }
+        let next = rest
+            .split([' ', '\t', '\n', ';', '&', '|', '(', ')', '<', '>'])
+            .next()
+            .unwrap_or_default();
+        matches!(
+            next,
+            "{" | "while" | "until" | "if" | "for" | "select" | "case" | "[["
+        )
+    }
+
     /// Applies a reserved word in command position. Returns `false` if `raw` is not one.
     fn keyword(&mut self, raw: &str) -> bool {
         match raw {
             "if" => self.stack.push(Block::If),
             "while" | "until" => self.stack.push(Block::Loop),
             "for" | "select" => {
-                self.stack.push(Block::Loop);
+                self.stack.push(Block::ForHead);
                 self.header = Header::ForVar;
             }
             "case" => {
                 self.stack.push(Block::Case);
                 self.header = Header::CaseWord;
             }
-            "{" => self.stack.push(Block::Brace),
+            "{" => self.open_body(Block::Brace),
+            "do" => self.open_body(Block::Loop),
+            "[[" => self.stack.push(Block::Cond),
             "fi" => self.close(Block::If),
-            "done" => self.close(Block::Loop),
+            "done" => {
+                if self.stack.last() == Some(&Block::ForHead) {
+                    self.stack.pop();
+                } else {
+                    self.close(Block::Loop);
+                }
+            }
             "esac" => self.close(Block::Case),
             "function" => self.header = Header::FuncName,
-            "then" | "else" | "elif" | "do" | "!" | "time" | "nocorrect" | "coproc" | "[["
-            | "}" => {}
+            "then" | "else" | "elif" | "!" | "time" | "nocorrect" | "coproc" | "}" => {}
             _ => return false,
         }
         let cmd_pos = matches!(
@@ -810,6 +942,11 @@ impl<'a> Lexer<'a> {
                 | "coproc"
         );
         self.after_keyword(cmd_pos);
+        self.prefix = match raw {
+            "time" => Prefix::Time,
+            "coproc" => Prefix::Coproc,
+            _ => Prefix::None,
+        };
         true
     }
 }
