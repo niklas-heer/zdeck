@@ -18,12 +18,6 @@ use crate::proto::{
 use crate::recall::{self, RecallState};
 use crate::view;
 
-// Wave 2 wires these helpers into the prompt, query, and lifecycle modules;
-// drop this allowance once every helper has a caller.
-#[allow(
-    dead_code,
-    reason = "recall, abbr, and Alt-. helpers await keymap wiring"
-)]
 impl Deck {
     /// Returns whether the Up-key recall list is open.
     pub(super) const fn is_recall_open(&self) -> bool {

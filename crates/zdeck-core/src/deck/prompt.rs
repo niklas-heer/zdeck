@@ -5,8 +5,8 @@ use super::completion::info_key;
 use super::{BRACKETED_PASTE_OFF, CLEAR_SCREEN, Deck};
 use crate::keymap::{self, KeymapContext};
 use crate::proto::{
-    Action, Completeness, CursorPos, Effect, InputEvent, OverlayKind, PresentOp, QueryKind,
-    QueryRequest, ShellRequest, SourceId, TimerId,
+    Action, Completeness, CursorPos, Effect, HistoryEntry, InputEvent, OverlayKind, PresentOp,
+    QueryKind, QueryRequest, ShellRequest, SourceId, TimerId,
 };
 use crate::term;
 use crate::{syntax, view};
@@ -38,6 +38,9 @@ impl Deck {
     }
 
     pub(super) fn on_prompt_action(&mut self, action: Action, effects: &mut Vec<Effect>) {
+        if self.is_recall_open() && self.on_recall_action(&action, effects) {
+            return;
+        }
         match action {
             Action::Submit => self.on_submit(effects),
             Action::CancelLine => self.cancel_line(effects),
@@ -54,6 +57,8 @@ impl Deck {
             Action::ClearScreen => self.clear_screen(effects),
             Action::OpenHistoryOverlay => self.open_overlay(OverlayKind::History, effects),
             Action::OpenDirectoryOverlay => self.open_overlay(OverlayKind::Directory, effects),
+            Action::OpenFilesOverlay => self.open_files_overlay(effects),
+            Action::OpenThemeOverlay => self.open_theme_overlay(effects),
             Action::TabComplete => self.tab_complete(effects),
             Action::TabCompletePrev => {
                 if self.menu.is_open() {
@@ -76,7 +81,26 @@ impl Deck {
                 }
                 self.redraw(effects);
             }
-            Action::HistoryPrev | Action::HistoryNext => self.navigate_history(&action, effects),
+            Action::HistoryPrev => {
+                if !self.open_or_step_recall_prev(effects) {
+                    self.navigate_history(&action, effects);
+                }
+            }
+            Action::HistoryNext => {
+                if !self.step_recall_next(effects) {
+                    self.navigate_history(&action, effects);
+                }
+            }
+            Action::InsertChar(' ') => {
+                // Abbreviations expand on Space only, never on Enter (I1).
+                self.try_expand_abbr_on_space();
+                self.edit(&action, effects);
+            }
+            Action::InsertLastArg => {
+                if self.insert_last_arg() {
+                    self.on_buffer_changed(effects);
+                }
+            }
             Action::AcceptGhost | Action::AcceptGhostWord => self.accept_ghost(&action, effects),
             Action::ToggleInfoPanel => {
                 self.show_info = !self.show_info;
@@ -84,6 +108,42 @@ impl Deck {
             }
             Action::Noop => {}
             other => self.edit(&other, effects),
+        }
+    }
+
+    /// Handles a key while the Up-key recall list is open.
+    ///
+    /// Returns `true` when the key was fully handled. Otherwise recall is
+    /// either still open for `Up`/`Down` to step it, or closed keeping the
+    /// selected command so the key applies to it normally (`Enter` then
+    /// submits exactly the visible text, I1).
+    fn on_recall_action(&mut self, action: &Action, effects: &mut Vec<Effect>) -> bool {
+        match action {
+            Action::HistoryPrev | Action::HistoryNext | Action::Noop => false,
+            Action::Dismiss | Action::CancelLine => {
+                self.close_recall_cancel(effects);
+                true
+            }
+            Action::OpenHistoryOverlay => {
+                let seed = self.upgrade_recall_to_overlay(effects);
+                self.open_overlay(OverlayKind::History, effects);
+                if let Some(seed) = seed
+                    && let Some(overlay) = self
+                        .overlay
+                        .as_mut()
+                        .filter(|overlay| overlay.query() != seed)
+                {
+                    overlay.clear_query();
+                    overlay.insert_str(&seed);
+                    self.requery_overlay(effects);
+                    self.redraw(effects);
+                }
+                true
+            }
+            _ => {
+                self.close_recall_keep(effects);
+                false
+            }
         }
     }
 
@@ -225,7 +285,7 @@ impl Deck {
 
     /// Commits `text` to scrollback and hands it to Zsh.
     pub(super) fn submit(&mut self, text: String, effects: &mut Vec<Effect>) {
-        let spans = syntax::highlight(&text);
+        let spans = syntax::highlight_with_names(&text, &self.names);
         let lines = view::format_committed_lines(&text, &spans, false);
         effects.push(Effect::Present(PresentOp::Commit(lines)));
         self.viewport_height = None;
@@ -239,19 +299,32 @@ impl Deck {
         effects.push(Effect::SendShell(ShellRequest::Submit {
             text: text.clone(),
         }));
-        self.history.push(&text);
+        // Capture the directory before Zsh runs the line, so `cd /tmp` is
+        // attributed to the directory it ran in.
+        let cwd = Some(self.last_meta.cwd.clone()).filter(|cwd| !cwd.is_empty());
+        self.history.push_with_meta(HistoryEntry {
+            command: text.clone(),
+            cwd,
+            exit_code: None,
+            duration_ms: None,
+            age_secs: None,
+        });
         self.session.submitted_text = text;
-        self.reset_prompt_state();
+        self.reset_prompt_state(effects);
         self.column.reset();
         self.session.begin_submit();
     }
 
-    /// Clears the editor and every overlay, menu, and suggestion.
-    pub(super) fn reset_prompt_state(&mut self) {
+    /// Clears the editor and every overlay, recall list, menu, and suggestion.
+    ///
+    /// Closing an overlay this way cancels a running file walk and reverts
+    /// an uncommitted theme preview.
+    pub(super) fn reset_prompt_state(&mut self, effects: &mut Vec<Effect>) {
         self.editor.reset();
         self.menu.close();
         self.ghost.clear();
-        self.overlay = None;
+        self.close_overlay(effects, true);
+        self.recall = None;
         self.history.stop();
         self.completion_ctx = None;
         self.raw_candidates.clear();
@@ -261,13 +334,13 @@ impl Deck {
 
     pub(super) fn cancel_line(&mut self, effects: &mut Vec<Effect>) {
         let text = self.editor.text().to_owned();
-        let spans = syntax::highlight(&text);
+        let spans = syntax::highlight_with_names(&text, &self.names);
         let lines = view::format_committed_lines(&text, &spans, true);
         effects.push(Effect::Present(PresentOp::Commit(lines)));
         self.viewport_height = None;
         effects.push(Effect::CancelTimer(TimerId::COMPLETION_DEBOUNCE));
         self.bump_generation(effects);
-        self.reset_prompt_state();
+        self.reset_prompt_state(effects);
         effects.push(Effect::WriteTerminal(term::osc133_prompt_start().to_vec()));
         self.open_viewport(None, effects);
     }

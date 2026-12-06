@@ -248,6 +248,8 @@ impl Deck {
                 .take()
                 .map(|start| at.saturating_since(start).as_millis());
             self.last_exit = exit_code;
+            self.history
+                .update_last_meta(exit_code, self.last_duration_ms);
         }
 
         let resets = self.scanner.reset_leaked_modes();
@@ -448,7 +450,8 @@ impl Deck {
     pub(super) fn on_resize(&mut self, size: Size, effects: &mut Vec<Effect>) {
         self.size = size;
         if size.rows < view::MIN_ROWS_FOR_DRAWER {
-            self.overlay = None;
+            self.close_overlay(effects, true);
+            self.close_recall_keep(effects);
         }
         effects.push(Effect::ResizePty(size));
         self.redraw_if_prompt(effects);

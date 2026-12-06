@@ -105,6 +105,11 @@ impl Deck {
         if ctx.position_kind == CursorPositionKind::DirectoryArg {
             sources.push(SourceId::Zoxide);
         }
+        // Cobra runs the command binary itself, so only an explicit Tab on an
+        // argument of a real external command may probe it.
+        if explicit && self.cobra_applies(&ctx) {
+            sources.push(SourceId::Cobra);
+        }
         for source in sources {
             effects.push(Effect::StartQuery(QueryRequest {
                 generation: self.generation,
@@ -126,6 +131,22 @@ impl Deck {
         };
         self.completion_ctx = Some(ctx);
         self.merge_candidates(names, effects);
+    }
+
+    /// Whether a Cobra `__complete` probe may run for `ctx`: the cursor is on
+    /// an argument and the command word is not a shell function, alias, or
+    /// builtin (which would never reach a Cobra binary).
+    fn cobra_applies(&self, ctx: &CursorContext) -> bool {
+        if ctx.word_index < 1 {
+            return false;
+        }
+        let Some(command) = ctx.command.as_deref() else {
+            return false;
+        };
+        let names = &self.names;
+        ![&names.functions, &names.aliases, &names.builtins]
+            .iter()
+            .any(|list| list.iter().any(|name| name == command))
     }
 
     /// Asks live Zsh completion for the current buffer and generation.

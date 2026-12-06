@@ -25,6 +25,24 @@ impl Deck {
             self.redraw_if_prompt(effects);
             return;
         }
+        // File batches match the picker's open generation and recall
+        // enrichment matches recall's, so both bypass the live-generation
+        // check: local filtering and stepping never drop them.
+        let data = match data {
+            QueryData::Files {
+                entries,
+                done,
+                truncated,
+            } => {
+                self.on_files_reply(reply.generation, entries, done, truncated, effects);
+                return;
+            }
+            QueryData::History(entries) if self.is_recall_open() => {
+                self.on_recall_reply(reply.generation, entries, effects);
+                return;
+            }
+            other => other,
+        };
         if reply.generation != self.generation || self.session.mode() != Mode::Prompt {
             return;
         }
@@ -86,7 +104,11 @@ impl Deck {
         error: &QueryError,
         effects: &mut Vec<Effect>,
     ) {
+        if source == SourceId::Atuin && self.on_recall_error(generation, effects) {
+            return;
+        }
         match source {
+            SourceId::Files => self.on_files_error(generation, effects),
             SourceId::Git => {
                 if self.git.take().is_some() {
                     self.redraw_if_prompt(effects);

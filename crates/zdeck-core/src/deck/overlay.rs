@@ -13,10 +13,6 @@ use crate::view;
 /// Hint shown by the `F2` picker when the configuration lists no themes.
 const NO_THEMES_HINT: &str = "no themes available";
 /// Hint shown by the `Ctrl-T` picker when the file walk fails.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by `on_files_error`, wired in Wave 2")
-)]
 const FILE_WALK_FAILED_HINT: &str = "file walk failed";
 
 impl Deck {
@@ -309,13 +305,6 @@ impl Deck {
     /// Batches match the overlay's open generation rather than the live typing
     /// generation, so local filtering never drops the walk. Batches for a closed
     /// or reopened picker are ignored.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Wave 2 routes `QueryData::Files` here from deck/query.rs"
-        )
-    )]
     pub(super) fn on_files_reply(
         &mut self,
         generation: Generation,
@@ -335,13 +324,6 @@ impl Deck {
     }
 
     /// Stops the `Ctrl-T` loading indicator after a failed walk and explains the empty list.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Wave 2 routes `SourceId::Files` errors here from deck/query.rs"
-        )
-    )]
     pub(super) fn on_files_error(&mut self, generation: Generation, effects: &mut Vec<Effect>) {
         let Some(overlay) = self.files_overlay_for(generation) else {
             return;
@@ -352,10 +334,6 @@ impl Deck {
     }
 
     /// Returns the open `Files` overlay when its walk was issued under `generation`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Wave 2 wires the file reply handlers above")
-    )]
     fn files_overlay_for(&mut self, generation: Generation) -> Option<&mut OverlayState> {
         self.overlay.as_mut().filter(|overlay| {
             overlay.kind() == OverlayKind::Files && overlay.open_generation() == generation
