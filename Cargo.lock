@@ -843,6 +843,8 @@ dependencies = [
 name = "zdeck-sim"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "vt100",
  "vte 0.15.0",
  "zdeck-core",

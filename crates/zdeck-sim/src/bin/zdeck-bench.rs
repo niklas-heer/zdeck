@@ -1,0 +1,480 @@
+//! Release hot-path benchmark runner for `zdeck`.
+//!
+//! Measures end-to-end keystroke latency, completion ranking, syntax
+//! highlighting, input decoding, PTY scanning, and simulation throughput using
+//! the real production crates with no extra benchmark dependencies.
+
+#![forbid(unsafe_code)]
+
+use std::fmt::Write as _;
+use std::fs;
+use std::hint::black_box;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use zdeck_core::complete::merge_and_rank;
+use zdeck_core::input::InputDecoder;
+use zdeck_core::syntax;
+use zdeck_core::term::PtyScanner;
+use zdeck_core::{
+    Candidate, CandidateKind, CursorPositionKind, Deck, DeckConfig, Effect, Event, Generation,
+    Mode, PresentOp, QueryData, QueryReply, ShellFrame, ShellMeta, ShellNames, Size, SourceId,
+    Suffix, TimerId,
+};
+use zdeck_sim::scenarios::run_seed;
+use zdeck_tui::Presenter;
+use zdeck_tui::Theme;
+
+/// Number of warmup iterations executed before collecting timings.
+const WARMUP_ITERS: usize = 5;
+
+#[derive(Debug, Default)]
+struct Args {
+    json_path: Option<PathBuf>,
+    markdown_path: Option<PathBuf>,
+    check_budgets: bool,
+    scale: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct BenchRecord {
+    name: &'static str,
+    iters: usize,
+    min_ns: u64,
+    p50_ns: u64,
+    p95_ns: u64,
+    p99_ns: u64,
+    budget_ns: u64,
+    passed: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct BenchReport {
+    benchmarks: Vec<BenchRecord>,
+    all_passed: bool,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut args = Args {
+        scale: 1,
+        ..Args::default()
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--json" => {
+                let path = it
+                    .next()
+                    .ok_or_else(|| String::from("--json requires a file path"))?;
+                args.json_path = Some(PathBuf::from(path));
+            }
+            "--markdown" => {
+                let path = it
+                    .next()
+                    .ok_or_else(|| String::from("--markdown requires a file path"))?;
+                args.markdown_path = Some(PathBuf::from(path));
+            }
+            "--check-budgets" => args.check_budgets = true,
+            "--scale" => {
+                let raw = it
+                    .next()
+                    .ok_or_else(|| String::from("--scale requires a positive integer"))?;
+                let parsed: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --scale value: {raw}"))?;
+                if parsed == 0 {
+                    return Err(String::from("--scale must be at least 1"));
+                }
+                args.scale = parsed;
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: zdeck-bench [--json <path>] [--markdown <path>] [--check-budgets] [--scale <n>]"
+                );
+                return Err(String::new());
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(args)
+}
+
+fn measure<F>(name: &'static str, iters: usize, budget_ns: u64, mut f: F) -> BenchRecord
+where
+    F: FnMut(),
+{
+    for _ in 0..WARMUP_ITERS {
+        f();
+    }
+    let mut samples = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let start = Instant::now();
+        f();
+        let elapsed = Instant::now()
+            .checked_duration_since(start)
+            .unwrap_or(Duration::ZERO);
+        let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        samples.push(ns);
+    }
+    samples.sort_unstable();
+    let min_ns = samples.first().copied().unwrap_or(0);
+    let p50_ns = percentile(&samples, 50);
+    let p95_ns = percentile(&samples, 95);
+    let p99_ns = percentile(&samples, 99);
+    BenchRecord {
+        name,
+        iters,
+        min_ns,
+        p50_ns,
+        p95_ns,
+        p99_ns,
+        budget_ns,
+        passed: p95_ns <= budget_ns,
+    }
+}
+
+fn percentile(sorted: &[u64], pct: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let last = sorted.len().saturating_sub(1);
+    let idx = last.saturating_mul(pct) / 100;
+    sorted.get(idx).copied().unwrap_or(0)
+}
+
+fn format_duration(ns: u64) -> String {
+    if ns < 1_000 {
+        format!("{ns} ns")
+    } else if ns < 1_000_000 {
+        let whole = ns / 1_000;
+        let frac = (ns % 1_000) / 100;
+        format!("{whole}.{frac} µs")
+    } else {
+        let whole = ns / 1_000_000;
+        let frac = (ns % 1_000_000) / 10_000;
+        format!("{whole}.{frac:02} ms")
+    }
+}
+
+fn bench_input_decode(scale: usize) -> BenchRecord {
+    let mut stream = Vec::with_capacity(10_240);
+    let pattern: &[u8] = b"git checkout -b feat/telemetry\x1b[A\x1b[B\x1b[1;5C\x1b[200~hello world\x1b[201~\x1b[<0;10;5M\x7f";
+    while stream.len() < 10_000 {
+        stream.extend_from_slice(pattern);
+    }
+    measure(
+        "input_decode_10k_bytes",
+        60usize.saturating_mul(scale),
+        2_000_000,
+        || {
+            let mut decoder = InputDecoder::new();
+            let events = decoder.feed(&stream);
+            black_box(events.events.len());
+        },
+    )
+}
+
+fn bench_pty_scan(scale: usize) -> BenchRecord {
+    let mut stream = Vec::with_capacity(262_144);
+    let chunk =
+        b"\x1b[32mPASS\x1b[0m src/module/worker.rs:142 elapsed=1.2ms\r\n\x1b]0;zdeck-bench\x07";
+    while stream.len() < 262_144 {
+        stream.extend_from_slice(chunk);
+    }
+    stream.extend_from_slice(b"\x1b]7734;deadbeefdeadbeefdeadbeefdeadbeef;ready;42\x07");
+    measure(
+        "pty_scan_256k_bytes",
+        40usize.saturating_mul(scale),
+        10_000_000,
+        || {
+            let mut scanner = PtyScanner::new("deadbeefdeadbeefdeadbeefdeadbeef");
+            let items = scanner.feed(&stream);
+            black_box(items.len());
+        },
+    )
+}
+
+fn bench_syntax_highlight(scale: usize) -> BenchRecord {
+    let line = "git log --pretty=format:\"%h %an %s\" --since='2 weeks ago' src/main.rs | rg --line-number $PATTERN # filter";
+    measure(
+        "syntax_highlight_pipeline",
+        400usize.saturating_mul(scale),
+        500_000,
+        || {
+            let spans = syntax::highlight(black_box(line));
+            black_box(spans.len());
+        },
+    )
+}
+
+fn make_candidates(count: usize) -> Vec<Candidate> {
+    let mut out = Vec::with_capacity(count);
+    let kinds = [
+        (CandidateKind::Alias, SourceId::Builtin, "aliases"),
+        (
+            CandidateKind::UserCommand,
+            SourceId::PathCommands,
+            "user commands",
+        ),
+        (CandidateKind::Command, SourceId::PathCommands, "system"),
+        (
+            CandidateKind::Subcommand,
+            SourceId::Carapace,
+            "main commands",
+        ),
+        (CandidateKind::Flag, SourceId::Carapace, "flags"),
+    ];
+    for idx in 0..count {
+        let slot = idx.checked_rem(kinds.len()).unwrap_or(0);
+        let (kind, source, tag) = kinds.get(slot).copied().unwrap_or((
+            CandidateKind::Command,
+            SourceId::PathCommands,
+            "system",
+        ));
+        let prefix = match idx % 4 {
+            0 => "git-check",
+            1 => "cargo-clippy",
+            2 => "checkout",
+            _ => "deploy-tool",
+        };
+        let value = format!("{prefix}-{idx}");
+        out.push(Candidate {
+            display: value.clone(),
+            value,
+            description: Some(format!("Candidate description number {idx}")),
+            tag: Some(tag.to_owned()),
+            kind,
+            source,
+            weight: (kind == CandidateKind::UserCommand).then_some(1),
+            suffix: Suffix::Space,
+        });
+    }
+    out
+}
+
+fn bench_complete_rank(scale: usize) -> BenchRecord {
+    let candidates = make_candidates(1_000);
+    measure(
+        "complete_rank_1000",
+        60usize.saturating_mul(scale),
+        15_000_000,
+        || {
+            let ranked = merge_and_rank(
+                black_box(&candidates),
+                black_box("chec"),
+                &CursorPositionKind::SubcommandOrArg,
+            );
+            black_box(ranked.len());
+        },
+    )
+}
+
+fn boot_bench_deck() -> Result<Deck, String> {
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let config = DeckConfig {
+        session_nonce: nonce.to_owned(),
+        ..DeckConfig::default()
+    };
+    let mut deck = Deck::new(
+        config,
+        Size {
+            cols: 100,
+            rows: 30,
+        },
+    );
+    let mut effects = Vec::new();
+    deck.handle(
+        Event::Shell(ShellFrame::State(ShellMeta {
+            cwd: "/home/user/projects/zdeck".to_owned(),
+            ..ShellMeta::default()
+        })),
+        &mut effects,
+    );
+    deck.handle(
+        Event::Shell(ShellFrame::Names(ShellNames {
+            aliases: vec!["gs".to_owned(), "gco".to_owned()],
+            functions: vec!["gclean".to_owned()],
+            builtins: vec!["cd".to_owned(), "export".to_owned()],
+            named_dirs: Vec::new(),
+            alias_values: std::collections::BTreeMap::from([
+                ("gs".to_owned(), "git status -s".to_owned()),
+                ("gco".to_owned(), "git checkout".to_owned()),
+            ]),
+        })),
+        &mut effects,
+    );
+    let boot =
+        format!("\x1b]7734;{nonce};end;1;0;1700000000.000000\x07\x1b]7734;{nonce};ready;1\x07");
+    deck.handle(Event::Pty(boot.into_bytes()), &mut effects);
+    deck.handle(
+        Event::Shell(ShellFrame::Sync {
+            typeahead: Vec::new(),
+        }),
+        &mut effects,
+    );
+    deck.handle(Event::Stdin(b"\x1b[1;1R".to_vec()), &mut effects);
+    if deck.mode() != Mode::Prompt {
+        return Err(format!(
+            "bench_deck_keystroke_frame failed to reach Mode::Prompt (got {:?})",
+            deck.mode()
+        ));
+    }
+    deck.handle(Event::Stdin(b"git chec".to_vec()), &mut effects);
+    deck.handle(Event::Timer(TimerId::COMPLETION_DEBOUNCE), &mut effects);
+    deck.handle(
+        Event::Query(QueryReply {
+            generation: Generation(deck.generation().0),
+            source: SourceId::Carapace,
+            outcome: Ok(QueryData::Candidates(make_candidates(60))),
+        }),
+        &mut effects,
+    );
+    if !deck.is_menu_open() {
+        return Err(String::from(
+            "bench_deck_keystroke_frame failed to open completion menu",
+        ));
+    }
+    Ok(deck)
+}
+
+fn bench_deck_keystroke_frame(scale: usize) -> Result<BenchRecord, String> {
+    let mut deck = boot_bench_deck()?;
+    let mut effects = Vec::new();
+
+    let theme = Theme::preset("tokyo-night").unwrap_or_else(Theme::default_ansi);
+    let mut presenter = Presenter::new(
+        theme,
+        Size {
+            cols: 100,
+            rows: 30,
+        },
+    );
+    let mut sink = Vec::with_capacity(16_384);
+    let open = PresentOp::Open {
+        height: deck.view().desired_height,
+        anchor: None,
+    };
+    let _ = presenter.apply(&open, deck.view(), &mut sink);
+    let _ = presenter.apply(&PresentOp::Draw, deck.view(), &mut sink);
+
+    let mut toggle = false;
+    let mut rendered_bytes = 0_usize;
+    let record = measure(
+        "deck_keystroke_frame",
+        100usize.saturating_mul(scale),
+        5_000_000,
+        || {
+            let key: &[u8] = if toggle { b"\x1b[A" } else { b"\x1b[B" };
+            toggle = !toggle;
+            effects.clear();
+            deck.handle(Event::Stdin(key.to_vec()), &mut effects);
+            sink.clear();
+            for effect in &effects {
+                if let Effect::Present(op) = effect {
+                    let _ = presenter.apply(op, deck.view(), &mut sink);
+                }
+            }
+            rendered_bytes = rendered_bytes.saturating_add(sink.len());
+            black_box(sink.len());
+        },
+    );
+    if rendered_bytes == 0 {
+        return Err(String::from(
+            "bench_deck_keystroke_frame rendered zero bytes",
+        ));
+    }
+    Ok(record)
+}
+
+fn bench_sim_world(scale: usize) -> BenchRecord {
+    let mut seed = 10_000_u64;
+    measure(
+        "sim_world_scenario",
+        20usize.saturating_mul(scale),
+        80_000_000,
+        || {
+            let out = run_seed(seed);
+            seed = seed.saturating_add(1);
+            black_box(out.checker.checks());
+        },
+    )
+}
+
+fn render_markdown(report: &BenchReport) -> String {
+    let mut md = String::from("## zdeck Performance Benchmarks\n\n");
+    md.push_str("| Benchmark | Iters | p50 | p95 | p99 | Budget (p95) | Status |\n");
+    md.push_str("| --- | ---: | ---: | ---: | ---: | ---: | --- |\n");
+    for rec in &report.benchmarks {
+        let status = if rec.passed { "pass" } else { "FAIL" };
+        let _ = writeln!(
+            md,
+            "| `{}` | {} | {} | {} | {} | {} | {} |",
+            rec.name,
+            rec.iters,
+            format_duration(rec.p50_ns),
+            format_duration(rec.p95_ns),
+            format_duration(rec.p99_ns),
+            format_duration(rec.budget_ns),
+            status,
+        );
+    }
+    md
+}
+
+fn write_file(path: &PathBuf, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+    fs::write(path, content).map_err(|err| format!("failed to write {}: {err}", path.display()))
+}
+
+fn run() -> Result<bool, String> {
+    let args = parse_args()?;
+    let benchmarks = vec![
+        bench_input_decode(args.scale),
+        bench_pty_scan(args.scale),
+        bench_syntax_highlight(args.scale),
+        bench_complete_rank(args.scale),
+        bench_deck_keystroke_frame(args.scale)?,
+        bench_sim_world(args.scale),
+    ];
+    let all_passed = benchmarks.iter().all(|rec| rec.passed);
+    let report = BenchReport {
+        benchmarks,
+        all_passed,
+    };
+
+    let markdown = render_markdown(&report);
+    print!("{markdown}");
+
+    if let Some(path) = &args.markdown_path {
+        write_file(path, &markdown)?;
+    }
+    if let Some(path) = &args.json_path {
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|err| format!("failed to serialize report: {err}"))?;
+        write_file(path, &json)?;
+    }
+
+    Ok(!args.check_budgets || all_passed)
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => {
+            eprintln!("error: one or more benchmarks exceeded their p95 budget");
+            ExitCode::FAILURE
+        }
+        Err(msg) if msg.is_empty() => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}

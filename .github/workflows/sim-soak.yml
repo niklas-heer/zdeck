@@ -1,0 +1,100 @@
+name: Scheduled DST Soak Campaign
+
+on:
+  schedule:
+    # Daily rotating batch of 20,000 fresh simulation seeds (~3+ simulated usage hours per run).
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: "Number of simulation seeds to run"
+        required: false
+        default: "20000"
+        type: string
+      start_seed:
+        description: "Explicit starting seed (leave empty for date-derived rotating seed)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: dst-soak-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  soak:
+    name: Rotating DST soak campaign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compute rotating seed range
+        id: range
+        run: |
+          seeds="${{ inputs.seeds || '20000' }}"
+          start_seed="${{ inputs.start_seed }}"
+          if [ -z "$start_seed" ]; then
+            day=$(date -u +%Y%m%d)
+            start_seed=$(( day * 100000 ))
+          fi
+          echo "seeds=$seeds" >> "$GITHUB_OUTPUT"
+          echo "start_seed=$start_seed" >> "$GITHUB_OUTPUT"
+          echo "Running $seeds DST seeds starting at $start_seed"
+      - name: Run DST soak campaign
+        id: run_soak
+        continue-on-error: true
+        run: |
+          cargo run --locked --release -p zdeck-sim --bin zdeck-soak -- \
+            --start-seed "${{ steps.range.outputs.start_seed }}" \
+            --seeds "${{ steps.range.outputs.seeds }}" \
+            --deep-every 25 \
+            --output dist/soak
+      - name: Publish soak summary
+        if: always() && hashFiles('dist/soak/summary.md') != ''
+        run: cat dist/soak/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload soak artifacts
+        if: always() && hashFiles('dist/soak/summary.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: dst-soak-${{ steps.range.outputs.start_seed }}-${{ github.run_id }}
+          path: dist/soak
+          retention-days: 30
+      - name: File or update GitHub issue on invariant failure
+        if: steps.run_soak.outcome != 'success' && hashFiles('dist/soak/failure-report.md') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          START_SEED: ${{ steps.range.outputs.start_seed }}
+          SEEDS: ${{ steps.range.outputs.seeds }}
+        run: |
+          gh label create dst-soak --description "Failure found by scheduled DST soak campaign" --color B60205 --force || true
+          first_seed=$(jq -r '.failures[0].seed // "unknown"' dist/soak/summary.json)
+          first_inv=$(jq -r '.failures[0].invariant // "invariant violation"' dist/soak/summary.json | head -c 80)
+          title="DST soak failure (seed ${first_seed}): ${first_inv}"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          {
+            printf 'Automated failure report from the scheduled DST soak campaign.\n\n'
+            printf -- '- **Commit:** `%s`\n' "$GITHUB_SHA"
+            printf -- '- **Workflow run:** %s\n' "$run_url"
+            printf -- '- **Batch:** `%s` seeds starting at `%s`\n\n' "$SEEDS" "$START_SEED"
+            cat dist/soak/failure-report.md
+          } > dist/soak/issue-body.md
+
+          existing=$(gh issue list --label dst-soak --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body-file dist/soak/issue-body.md
+          else
+            gh issue create --title "$title" --label dst-soak --label bug --body-file dist/soak/issue-body.md
+          fi
+      - name: Fail job when soak found invariant violations
+        if: steps.run_soak.outcome != 'success'
+        run: exit 1

@@ -1,0 +1,44 @@
+name: Performance Benchmarks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "37 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    name: Release hot-path benchmarks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run release benchmarks and verify p95 budgets
+        run: |
+          cargo run --locked --release -p zdeck-sim --bin zdeck-bench -- \
+            --check-budgets \
+            --json dist/perf/bench.json \
+            --markdown dist/perf/summary.md
+      - name: Publish benchmark summary
+        if: always() && hashFiles('dist/perf/summary.md') != ''
+        run: cat dist/perf/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload benchmark report
+        if: always() && hashFiles('dist/perf/bench.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-bench-${{ github.run_id }}
+          path: dist/perf
+          retention-days: 30

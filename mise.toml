@@ -21,6 +21,26 @@ run = "cargo test -p zdeck-sim --all-features"
 description = "Run real-Zsh outer PTY end-to-end tests"
 run = "cargo test -p zdeck-e2e --all-features"
 
+[tasks.bench]
+description = "Run release hot-path performance benchmarks"
+run = "cargo run --release -p zdeck-sim --bin zdeck-bench"
+
+[tasks.bench-check]
+description = "Run release performance benchmarks and enforce p95 latency budgets"
+run = "cargo run --release -p zdeck-sim --bin zdeck-bench -- --check-budgets"
+
+[tasks.soak]
+description = "Run a 20,000-seed release DST soak campaign"
+run = "cargo run --release -p zdeck-sim --bin zdeck-soak -- --seeds 20000 --deep-every 25"
+
+[tasks.build]
+description = "Build the optimized release binary"
+run = "cargo build --locked --release -p zdeck-cli"
+
+[tasks.package-release]
+description = "Package and smoke-test a built release binary (pass Rust target after --)"
+run = "sh scripts/package-release.sh"
+
 [tasks.decisions]
 description = "Validate vrdx decision records"
 run = "vrdx validate --json"
