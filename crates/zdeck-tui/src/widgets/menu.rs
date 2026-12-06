@@ -18,15 +18,15 @@ const MIN_DESCRIPTION_WIDTH: u16 = 4;
 
 /// Renders the completion menu into `area` inside a bordered block.
 ///
-/// The border title shows the selection position as `selected/total`.
+/// The border title shows the selection position as `selected/total`, or only the total
+/// while nothing is selected.
 pub fn render_menu(frame: &mut Frame<'_>, area: Rect, menu: &MenuView, theme: &Theme) {
     if area.width == 0 || area.height == 0 {
         return;
     }
 
-    let position = menu.selected.map_or(0, |index| index.saturating_add(1));
     let title = Line::from(Span::styled(
-        format!(" {position}/{} ", menu.total_count),
+        menu_title(menu),
         theme.style(Role::MenuBorder),
     ));
     let block = Block::bordered()
@@ -46,6 +46,14 @@ pub fn render_menu(frame: &mut Frame<'_>, area: Rect, menu: &MenuView, theme: &T
             .saturating_add(u16::try_from(offset).unwrap_or(u16::MAX));
         draw_spans(buf, inner.x, y, spans, inner.width, theme);
     }
+}
+
+/// Builds the border title: ` selected/total ` when a row is selected, else ` total `.
+fn menu_title(menu: &MenuView) -> String {
+    menu.selected.map_or_else(
+        || format!(" {} ", menu.total_count),
+        |index| format!(" {}/{} ", index.saturating_add(1), menu.total_count),
+    )
 }
 
 /// Lays out every menu line (headers and candidates) as styled spans, clipped to `width`.

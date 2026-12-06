@@ -53,7 +53,8 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, overlay: &OverlayView, 
         return;
     }
     if overlay.rows.is_empty() {
-        render_empty(frame, list_area, theme);
+        let message = overlay.empty_hint.as_deref().unwrap_or(EMPTY_MESSAGE);
+        render_empty(frame, list_area, message, theme);
     } else {
         rows::render_rows(frame.buffer_mut(), list_area, overlay, theme);
     }
@@ -103,9 +104,9 @@ fn render_search(frame: &mut Frame<'_>, area: Rect, overlay: &OverlayView, theme
     frame.set_cursor_position(Position::new(cursor_x, area.y));
 }
 
-/// Shows the "No matches" message, centred in `area`.
-fn render_empty(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
-    let message = text::fit_text(EMPTY_MESSAGE, area.width);
+/// Shows `text` (the empty hint, or "No matches"), centred in `area`.
+fn render_empty(frame: &mut Frame<'_>, area: Rect, text: &str, theme: &Theme) {
+    let message = text::fit_text(text, area.width);
     let x = area
         .x
         .saturating_add(area.width.saturating_sub(text_width(&message)) / 2);

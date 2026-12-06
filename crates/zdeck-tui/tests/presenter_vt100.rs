@@ -401,7 +401,8 @@ fn close_restores_cursor_at_viewport_top() {
     h.assert_invariants("close");
     assert_eq!(h.parser.screen().cursor_position(), (top, 0));
     assert!(!h.parser.screen().hide_cursor());
-    assert!(String::from_utf8_lossy(&bytes).ends_with("\x1b[?25h\x1b[0m"));
+    // The frame ends with the synchronized-output terminator, after the cursor restore.
+    assert!(String::from_utf8_lossy(&bytes).ends_with("\x1b[?25h\x1b[0m\x1b[?2026l"));
 }
 
 #[test]
@@ -431,6 +432,42 @@ fn draw_stays_inside_the_viewport() {
             "draw moved to row {row}"
         );
     }
+}
+
+#[test]
+fn every_emitted_frame_is_wrapped_in_synchronized_output() {
+    const BEGIN: &[u8] = b"\x1b[?2026h";
+    const END: &[u8] = b"\x1b[?2026l";
+    let mut h = Harness::new(30, 10, 2);
+    let ops = [
+        PresentOp::Open {
+            height: 4,
+            anchor: None,
+        },
+        PresentOp::Draw,
+        PresentOp::InsertAbove(vec![StyledLine::plain("above")]),
+        PresentOp::Grow { height: 3 },
+        PresentOp::Commit(vec![StyledLine::plain("done")]),
+        PresentOp::Close,
+    ];
+    for op in &ops {
+        let bytes = h.apply(op);
+        assert!(bytes.starts_with(BEGIN), "{op:?} missing begin marker");
+        assert!(bytes.ends_with(END), "{op:?} missing end marker");
+        assert_eq!(
+            bytes.windows(BEGIN.len()).filter(|w| *w == BEGIN).count(),
+            1,
+            "{op:?} wrapped more than once"
+        );
+        h.assert_invariants(&format!("{op:?} framed"));
+    }
+}
+
+#[test]
+fn empty_presenter_output_is_not_wrapped() {
+    // A draw with no open viewport writes nothing, so it must not emit a stray frame.
+    let mut h = Harness::new(30, 10, 1);
+    assert_eq!(h.apply(&PresentOp::Draw), Vec::<u8>::new());
 }
 
 #[test]

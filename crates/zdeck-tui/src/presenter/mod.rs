@@ -22,6 +22,11 @@ use crate::widgets::render_deck;
 /// Ratatui terminal rendering the deck into an in-memory byte buffer.
 type DeckTerminal = Terminal<DeckBackend<Vec<u8>>>;
 
+/// Begins a synchronized update (`CSI ? 2026 h`): terminals defer drawing until the end marker.
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+/// Ends a synchronized update (`CSI ? 2026 l`), letting the terminal paint the whole frame.
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+
 /// Deterministic inline viewport presenter.
 #[derive(Debug)]
 pub struct Presenter {
@@ -117,6 +122,19 @@ impl Presenter {
             PresentOp::InsertAbove(lines) => self.insert_above(lines, view, &mut buf)?,
             PresentOp::Commit(lines) => self.commit(lines, &mut buf)?,
             PresentOp::Close => self.close(&mut buf)?,
+        }
+        if !buf.is_empty() {
+            // Synchronized output (DEC private mode 2026): supporting terminals hold the
+            // screen until the closing sequence, so each frame appears atomically.
+            let capacity = buf
+                .len()
+                .saturating_add(SYNC_BEGIN.len())
+                .saturating_add(SYNC_END.len());
+            let mut framed = Vec::with_capacity(capacity);
+            framed.extend_from_slice(SYNC_BEGIN);
+            framed.append(&mut buf);
+            framed.extend_from_slice(SYNC_END);
+            buf = framed;
         }
         out.write_all(&buf)?;
         out.flush()

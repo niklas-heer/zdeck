@@ -377,6 +377,40 @@ fn grouped_menu_with_wide_characters_keeps_descriptions_aligned() {
     );
 }
 
+/// A completion drawer whose menu has `total` candidates and the given selection.
+fn menu_drawer(selected: Option<usize>, total: usize) -> DrawerView {
+    let menu = MenuView {
+        rows: vec![row("checkout", None, None, vec![], selected == Some(0))],
+        selected,
+        total_count: total,
+        scroll_offset: 0,
+    };
+    DrawerView::Completion { menu, info: None }
+}
+
+/// The menu border title drawn on an 80x24 screen, if any.
+fn menu_border_title(selected: Option<usize>, total: usize) -> Option<String> {
+    let terminal = draw(80, 24, &view(menu_drawer(selected, total)));
+    rows(&terminal).iter().find_map(|line| {
+        let start = line.find('┌')?;
+        let rest = line.get(start.saturating_add('┌'.len_utf8())..)?;
+        let end = rest.find('─')?;
+        let title = rest.get(..end)?;
+        (!title.is_empty()).then(|| title.to_owned())
+    })
+}
+
+#[test]
+fn menu_title_shows_only_total_while_nothing_is_selected() {
+    assert_eq!(menu_border_title(None, 8).as_deref(), Some(" 8 "));
+}
+
+#[test]
+fn menu_title_shows_position_once_a_row_is_selected() {
+    assert_eq!(menu_border_title(Some(0), 8).as_deref(), Some(" 1/8 "));
+    assert_eq!(menu_border_title(Some(6), 8).as_deref(), Some(" 7/8 "));
+}
+
 #[test]
 fn info_only_drawer_renders_title_and_examples() {
     let drawer = DrawerView::InfoOnly(InfoView {

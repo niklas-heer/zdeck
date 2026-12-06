@@ -265,6 +265,27 @@ fn empty_results_show_centred_no_matches() {
 }
 
 #[test]
+fn empty_hint_replaces_no_matches_when_present() {
+    // Same 80x12 geometry as above: message centred on inner row 5.
+    // "atuin not installed" is 19 cells wide, so it starts at column (78 - 19) / 2 = 29.
+    let mut overlay = history("zzz", Vec::new(), 0, 0);
+    overlay.empty_hint = Some("atuin not installed".to_owned());
+    let (buf, _) = draw(&overlay, 80, 12);
+    assert_inner(
+        &inner_lines(&buf),
+        &[
+            (0, "? zzz".to_owned()),
+            (5, format!("{}atuin not installed", " ".repeat(29))),
+        ],
+    );
+    let lines = inner_lines(&buf);
+    assert!(
+        !lines.iter().any(|line| line.contains("No matches")),
+        "hint must replace the default message: {lines:#?}"
+    );
+}
+
+#[test]
 fn wide_characters_truncate_without_overflowing() {
     // Inner width 18: the marker takes 2 cells, the secondary "0" and its gap take 3,
     // so the primary gets 11 cells. "ls " is 3 cells, each kanji is 2, and the cut
