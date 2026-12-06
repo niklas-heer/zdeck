@@ -437,9 +437,10 @@ fn untrusted_git_fsmonitor_never_executes() {
     let s = boot(trapped_repo(Session::builder()).cwd("repo"));
     run(&s, "pwd > \"$HOME/boot_pwd.txt\"");
     let pwd = std::fs::read_to_string(s.home().join("boot_pwd.txt")).unwrap();
+    let actual = std::fs::canonicalize(pwd.trim()).unwrap();
+    let expected = std::fs::canonicalize(s.home().join("repo")).unwrap();
     assert_eq!(
-        pwd.trim(),
-        s.home().join("repo").to_string_lossy(),
+        actual, expected,
         "zdeck did not start the shell in its launch directory"
     );
     assert_fsmonitor_trap_untouched(&s);

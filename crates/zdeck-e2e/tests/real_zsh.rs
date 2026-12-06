@@ -436,11 +436,13 @@ fn e13_exit_status_propagates() {
 
 #[test]
 fn e14_native_mode_is_plain_passthrough() {
-    // An empty `.zshrc` keeps plain Zsh from starting `zsh-newuser-install`.
+    // An empty `.zshrc` keeps plain Zsh from starting `zsh-newuser-install`,
+    // and `skip_global_compinit=1` stops Ubuntu's `/etc/zsh/zshrc` from prompting.
     let mut s = boot(
         Session::builder()
             .arg("--native")
             .prompt_suffix("% ")
+            .file(".zshenv", "skip_global_compinit=1\n")
             .file(".zshrc", ""),
     );
     s.send_line("echo native_ok").unwrap();
