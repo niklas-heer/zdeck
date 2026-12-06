@@ -367,12 +367,16 @@ __zdeck_complete() {
 
 __zdeck_names() {
   emulate -L zsh
-  local -a a f b d
+  local -a a f b d av
+  local k
   a=(${(k)aliases})
+  for k in $a; do
+    av+=("${k}=${aliases[$k]}")
+  done
   f=(${${(k)functions}:#__zdeck_*})
   b=(${(k)builtins})
   d=(${(k)nameddirs})
-  __zdeck_send names 0 "${(pj:\0:)a}" "${(pj:\0:)f}" "${(pj:\0:)b}" "${(pj:\0:)d}"
+  __zdeck_send names 0 "${(pj:\0:)a}" "${(pj:\0:)f}" "${(pj:\0:)b}" "${(pj:\0:)d}" "${(pj:\0:)av}"
 }
 
 # Sends the last $1 history events, oldest first, NUL-separated.

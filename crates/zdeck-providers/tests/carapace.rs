@@ -111,6 +111,19 @@ fn deeper_argument_positions_are_values_not_subcommands() {
 }
 
 #[test]
+fn deeper_argument_tags_classify_branches_aliases_and_files() {
+    let json = r#"{"values":[
+        {"value":"main","description":"Initial commit","tag":"local branches"},
+        {"value":"gs","description":"git status","tag":"aliases"},
+        {"value":"README.md","description":"modified","tag":"modified files"}
+    ]}"#;
+    let parsed = parse_carapace_export(json, 2).unwrap();
+    assert_eq!(parsed.candidates[0].kind, CandidateKind::Branch);
+    assert_eq!(parsed.candidates[1].kind, CandidateKind::Alias);
+    assert_eq!(parsed.candidates[2].kind, CandidateKind::File);
+}
+
+#[test]
 fn nospace_with_star_suppresses_trailing_space() {
     let json = r#"{"nospace":"*","values":[{"value":"branch","description":"b"}]}"#;
     let parsed = parse_carapace_export(json, 1).unwrap();

@@ -6,7 +6,7 @@ use zdeck_tui::theme::{Theme, ThemeError};
 
 /// Every role with its TOML key. `role_index` has no wildcard arm, so adding a
 /// `Role` variant fails to compile until this file lists it.
-const ROLE_NAMES: [(Role, &str); 33] = [
+const ROLE_NAMES: [(Role, &str); 39] = [
     (Role::Default, "default"),
     (Role::PromptSymbol, "prompt_symbol"),
     (Role::PromptSymbolError, "prompt_symbol_error"),
@@ -35,6 +35,12 @@ const ROLE_NAMES: [(Role, &str); 33] = [
     (Role::MenuItemSelected, "menu_item_selected"),
     (Role::MenuDescription, "menu_description"),
     (Role::MenuMatchHighlight, "menu_match_highlight"),
+    (Role::MenuTagSystem, "menu_tag_system"),
+    (Role::MenuTagUser, "menu_tag_user"),
+    (Role::MenuTagAlias, "menu_tag_alias"),
+    (Role::MenuTagBuiltin, "menu_tag_builtin"),
+    (Role::MenuTagFunction, "menu_tag_function"),
+    (Role::MenuTagMuted, "menu_tag_muted"),
     (Role::InfoTitle, "info_title"),
     (Role::InfoBody, "info_body"),
     (Role::InfoExample, "info_example"),
@@ -72,11 +78,17 @@ const fn role_index(role: Role) -> usize {
         Role::MenuItemSelected => 25,
         Role::MenuDescription => 26,
         Role::MenuMatchHighlight => 27,
-        Role::InfoTitle => 28,
-        Role::InfoBody => 29,
-        Role::InfoExample => 30,
-        Role::OverlayPrompt => 31,
-        Role::Dimmed => 32,
+        Role::MenuTagSystem => 28,
+        Role::MenuTagUser => 29,
+        Role::MenuTagAlias => 30,
+        Role::MenuTagBuiltin => 31,
+        Role::MenuTagFunction => 32,
+        Role::MenuTagMuted => 33,
+        Role::InfoTitle => 34,
+        Role::InfoBody => 35,
+        Role::InfoExample => 36,
+        Role::OverlayPrompt => 37,
+        Role::Dimmed => 38,
     }
 }
 
@@ -108,10 +120,10 @@ const fn is_ansi16(color: Color) -> bool {
 }
 
 #[test]
-fn role_list_covers_all_33_variants_once() {
+fn role_list_covers_all_39_variants_once() {
     let mut indices: Vec<usize> = all_roles().map(role_index).collect();
     indices.sort_unstable();
-    assert_eq!(indices, (0..33).collect::<Vec<_>>());
+    assert_eq!(indices, (0..39).collect::<Vec<_>>());
 }
 
 #[test]

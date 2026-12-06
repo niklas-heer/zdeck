@@ -143,6 +143,10 @@ impl Default for FakeZshConfig {
                     String::from("exit"),
                 ],
                 named_dirs: Vec::new(),
+                alias_values: std::collections::BTreeMap::from([(
+                    String::from("ll"),
+                    String::from("ls -la"),
+                )]),
             },
             completion_words: vec![
                 String::from("git"),

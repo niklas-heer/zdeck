@@ -3,7 +3,7 @@
 use zdeck_core::Role;
 
 /// Every semantic role, in declaration order.
-pub(super) const ROLES: [Role; 33] = [
+pub(super) const ROLES: [Role; 39] = [
     Role::Default,
     Role::PromptSymbol,
     Role::PromptSymbolError,
@@ -32,6 +32,12 @@ pub(super) const ROLES: [Role; 33] = [
     Role::MenuItemSelected,
     Role::MenuDescription,
     Role::MenuMatchHighlight,
+    Role::MenuTagSystem,
+    Role::MenuTagUser,
+    Role::MenuTagAlias,
+    Role::MenuTagBuiltin,
+    Role::MenuTagFunction,
+    Role::MenuTagMuted,
     Role::InfoTitle,
     Role::InfoBody,
     Role::InfoExample,
@@ -73,6 +79,12 @@ pub(super) const fn role_name(role: Role) -> &'static str {
         Role::MenuItemSelected => "menu_item_selected",
         Role::MenuDescription => "menu_description",
         Role::MenuMatchHighlight => "menu_match_highlight",
+        Role::MenuTagSystem => "menu_tag_system",
+        Role::MenuTagUser => "menu_tag_user",
+        Role::MenuTagAlias => "menu_tag_alias",
+        Role::MenuTagBuiltin => "menu_tag_builtin",
+        Role::MenuTagFunction => "menu_tag_function",
+        Role::MenuTagMuted => "menu_tag_muted",
         Role::InfoTitle => "info_title",
         Role::InfoBody => "info_body",
         Role::InfoExample => "info_example",

@@ -23,7 +23,8 @@ pub fn render_drawer(frame: &mut Frame<'_>, area: Rect, drawer: &DrawerView, the
         DrawerView::Completion { menu, info } => match info {
             Some(info) if area.width >= SIDE_BY_SIDE_MIN_WIDTH => {
                 let [menu_area, info_area] =
-                    Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)])
+                    Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
+                        .spacing(1)
                         .areas(area);
                 render_menu(frame, menu_area, menu, theme);
                 render_info(frame, info_area, info, theme);

@@ -3,6 +3,8 @@
 //! Every workspace crate depends on these types. Keep them pure, deterministic,
 //! and free of OS handles or wall-clock types.
 
+use std::collections::BTreeMap;
+
 /// Monotonic generation tag used to reject stale async provider replies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Generation(pub u64);
@@ -504,6 +506,8 @@ pub struct ShellNames {
     pub builtins: Vec<String>,
     /// Named directories (`~name`).
     pub named_dirs: Vec<String>,
+    /// Alias expansion bodies keyed by alias name (for example `"gs" -> "git status"`).
+    pub alias_values: BTreeMap<String, String>,
 }
 
 /// Response frame received from Zsh over the response FIFO.
@@ -694,8 +698,12 @@ pub enum SourceId {
 /// Semantic kind of a completion candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CandidateKind {
-    /// Executable command.
+    /// System executable command from `PATH`.
     Command,
+    /// User-installed executable command (for example from `~/.local/bin` or `~/.cargo/bin`).
+    UserCommand,
+    /// Shell builtin command (for example `cd`, `export`, `echo`).
+    Builtin,
     /// Command subcommand.
     Subcommand,
     /// CLI option or flag.
@@ -716,6 +724,48 @@ pub enum CandidateKind {
     Variable,
     /// General argument value.
     Value,
+}
+
+impl CandidateKind {
+    /// Returns the human-readable tag label for comfortable widths.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Command => "system",
+            Self::UserCommand => "user command",
+            Self::Builtin => "builtin",
+            Self::Subcommand => "subcmd",
+            Self::Flag => "flag",
+            Self::File => "file",
+            Self::Directory => "dir",
+            Self::Branch => "branch",
+            Self::History => "history",
+            Self::Alias => "alias",
+            Self::Function => "function",
+            Self::Variable => "var",
+            Self::Value => "value",
+        }
+    }
+
+    /// Returns a compact tag label for narrower completion menus.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Command => "sys",
+            Self::UserCommand => "user",
+            Self::Builtin => "builtin",
+            Self::Subcommand => "subcmd",
+            Self::Flag => "flag",
+            Self::File => "file",
+            Self::Directory => "dir",
+            Self::Branch => "branch",
+            Self::History => "hist",
+            Self::Alias => "alias",
+            Self::Function => "fn",
+            Self::Variable => "var",
+            Self::Value => "val",
+        }
+    }
 }
 
 /// Trailing character appended when accepting a completion candidate.
@@ -1103,6 +1153,18 @@ pub enum Role {
     MenuDescription,
     /// Fuzzy-matched characters inside a candidate.
     MenuMatchHighlight,
+    /// Completion tag badge for system commands.
+    MenuTagSystem,
+    /// Completion tag badge for user commands, subcommands, and directories.
+    MenuTagUser,
+    /// Completion tag badge for aliases, branches, and variables.
+    MenuTagAlias,
+    /// Completion tag badge for shell builtins and history entries.
+    MenuTagBuiltin,
+    /// Completion tag badge for shell functions and flags.
+    MenuTagFunction,
+    /// Completion tag badge for files and general values.
+    MenuTagMuted,
     /// Info panel title / synopsis.
     InfoTitle,
     /// Info panel body description.

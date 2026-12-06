@@ -1496,6 +1496,7 @@ fn command_position_offers_shell_names() {
         functions: vec!["lsx".into()],
         builtins: vec!["local".into()],
         named_dirs: vec![],
+        alias_values: std::collections::BTreeMap::from([("ll".into(), "ls -la".into())]),
     })));
     h.stdin(b"l");
     h.stdin(b"\t");
@@ -1509,7 +1510,15 @@ fn command_position_offers_shell_names() {
         .collect();
     assert!(kinds.contains(&("ll".into(), CandidateKind::Alias)));
     assert!(kinds.contains(&("lsx".into(), CandidateKind::Function)));
-    assert!(kinds.contains(&("local".into(), CandidateKind::Command)));
+    assert!(kinds.contains(&("local".into(), CandidateKind::Builtin)));
+    let alias_desc = h
+        .deck
+        .menu()
+        .items()
+        .iter()
+        .find(|r| r.candidate.value == "ll")
+        .and_then(|r| r.candidate.description.as_deref());
+    assert_eq!(alias_desc, Some("→ ls -la"));
     assert!(
         h.deck
             .menu()

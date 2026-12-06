@@ -325,7 +325,7 @@ pub fn parse_carapace_export(
 }
 
 fn export_candidate(entry: ExportValue, nospace: &str, word_index: usize) -> Candidate {
-    let kind = candidate_kind(&entry.value, word_index);
+    let kind = candidate_kind(&entry.value, &entry.tag, word_index);
     let suffix = candidate_suffix(&entry.value, nospace);
     let display = entry.display.unwrap_or_else(|| entry.value.clone());
     Candidate {
@@ -340,13 +340,30 @@ fn export_candidate(entry: ExportValue, nospace: &str, word_index: usize) -> Can
     }
 }
 
-fn candidate_kind(value: &str, word_index: usize) -> CandidateKind {
+fn candidate_kind(value: &str, tag: &str, word_index: usize) -> CandidateKind {
     if value.starts_with('-') {
-        CandidateKind::Flag
-    } else if value.ends_with('/') {
+        return CandidateKind::Flag;
+    }
+    if value.ends_with('/') {
+        return CandidateKind::Directory;
+    }
+    if word_index == 1 && !value.contains('/') {
+        return CandidateKind::Subcommand;
+    }
+    let tag_lower = tag.to_ascii_lowercase();
+    if tag_lower.contains("branch")
+        || tag_lower.contains("tag")
+        || tag_lower.contains("head")
+        || tag_lower.contains("ref")
+        || tag_lower.contains("commit")
+    {
+        CandidateKind::Branch
+    } else if tag_lower.contains("alias") {
+        CandidateKind::Alias
+    } else if tag_lower.contains("director") {
         CandidateKind::Directory
-    } else if word_index == 1 && !value.contains('/') {
-        CandidateKind::Subcommand
+    } else if tag_lower.contains("file") || tag_lower.contains("path") {
+        CandidateKind::File
     } else {
         CandidateKind::Value
     }

@@ -120,7 +120,7 @@ A color can be:
 | Status bar | `status_cwd`, `status_git_clean`, `status_git_dirty`, `status_git_ahead_behind`, `status_exit_ok`, `status_exit_error`, `status_duration`, `status_jobs`, `status_badge` |
 | Syntax highlighting | `syntax_command`, `syntax_command_invalid`, `syntax_subcommand`, `syntax_flag`, `syntax_string`, `syntax_variable`, `syntax_operator`, `syntax_path`, `syntax_comment` |
 | Ghost text | `ghost_text` |
-| Completion menu | `menu_border`, `menu_header`, `menu_item`, `menu_item_selected`, `menu_description`, `menu_match_highlight` |
+| Completion menu | `menu_border`, `menu_header`, `menu_item`, `menu_item_selected`, `menu_description`, `menu_match_highlight`, `menu_tag_system`, `menu_tag_user`, `menu_tag_alias`, `menu_tag_builtin`, `menu_tag_function`, `menu_tag_muted` |
 | Info panel | `info_title`, `info_body`, `info_example` |
 | Overlays | `overlay_prompt` |
 

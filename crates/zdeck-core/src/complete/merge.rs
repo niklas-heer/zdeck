@@ -86,13 +86,38 @@ fn pick_display(group: &[&Candidate], value: &str) -> String {
         .to_owned()
 }
 
+/// Deduplication bucket for candidate kinds.
+///
+/// `UserCommand` is a more specific `Command` (same executable, classified from
+/// its `$HOME` directory on `PATH`), so both coalesce into one bucket when a
+/// provider like Zsh reports the same executable as `Command`.
+const fn dedup_kind(kind: CandidateKind) -> CandidateKind {
+    match kind {
+        CandidateKind::UserCommand => CandidateKind::Command,
+        other => other,
+    }
+}
+
+/// Specificity of a kind inside its dedup bucket (higher wins).
+const fn kind_specificity(kind: CandidateKind) -> u8 {
+    match kind {
+        CandidateKind::UserCommand => 1,
+        _ => 0,
+    }
+}
+
 /// Folds a non-empty duplicate group into a single merged candidate.
 fn merge_group(
     value: &str,
-    kind: CandidateKind,
+    bucket_kind: CandidateKind,
     group: &[&Candidate],
     position: &CursorPositionKind,
 ) -> Option<Candidate> {
+    let kind = group
+        .iter()
+        .map(|candidate| (kind_specificity(candidate.kind), candidate.kind))
+        .max()
+        .map_or(bucket_kind, |(_, kind)| kind);
     let source = group
         .iter()
         .map(|candidate| {
@@ -122,16 +147,16 @@ fn merge_group(
     })
 }
 
-/// Deduplicates candidates by `(value, kind)` and merges their metadata.
+/// Deduplicates candidates by `(value, dedup_kind(kind))` and merges their metadata.
 ///
 /// The merged `source` is the provider with the best priority for `position`,
 /// so ranking reflects the most relevant provider that offered the candidate.
-/// The output is ordered by `(value, kind)` and is independent of input order.
+/// The output is ordered by `(value, dedup_kind)` and is independent of input order.
 pub fn merge_candidates(candidates: &[Candidate], position: &CursorPositionKind) -> Vec<Candidate> {
     let mut groups: BTreeMap<(&str, CandidateKind), Vec<&Candidate>> = BTreeMap::new();
     for candidate in candidates {
         groups
-            .entry((candidate.value.as_str(), candidate.kind))
+            .entry((candidate.value.as_str(), dedup_kind(candidate.kind)))
             .or_default()
             .push(candidate);
     }
@@ -233,5 +258,28 @@ mod tests {
         assert_eq!(once[0].tag.as_deref(), Some("flags"));
         assert_eq!(once[0].weight, Some(5));
         assert_eq!(once[0].suffix, Suffix::Equals);
+    }
+
+    #[test]
+    fn user_command_and_command_coalesce_to_user_command_in_either_order() {
+        let mut user = candidate("cargo", SourceId::PathCommands);
+        user.kind = CandidateKind::UserCommand;
+        user.tag = Some("user commands".into());
+
+        let mut zsh = candidate("cargo", SourceId::Zsh);
+        zsh.kind = CandidateKind::Command;
+        zsh.description = Some("Rust package manager".into());
+
+        let position = CursorPositionKind::CommandPosition;
+        let forward = merge_candidates(&[user.clone(), zsh.clone()], &position);
+        let backward = merge_candidates(&[zsh, user], &position);
+
+        assert_eq!(forward, backward);
+        assert_eq!(forward.len(), 1);
+        assert_eq!(forward[0].kind, CandidateKind::UserCommand);
+        assert_eq!(
+            forward[0].description.as_deref(),
+            Some("Rust package manager")
+        );
     }
 }

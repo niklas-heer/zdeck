@@ -475,3 +475,43 @@ fn quoted_candidates_are_raw_while_unquoted_ones_are_escaped() {
     );
     assert_eq!(values(&nested), ["my\\ dir/a\\ \\(b\\).txt"]);
 }
+
+#[test]
+fn path_commands_distinguish_user_commands_from_system_commands() {
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("home");
+    let user_bin = home.join(".local/bin");
+    let sys_bin = root.path().join("usr/bin");
+    fs::create_dir_all(&user_bin).unwrap();
+    fs::create_dir_all(&sys_bin).unwrap();
+
+    let user_tool = user_bin.join("zdeck");
+    let sys_tool = sys_bin.join("git");
+    let shadowed_user = user_bin.join("shared");
+    let shadowed_sys = sys_bin.join("shared");
+    for path in [&user_tool, &sys_tool, &shadowed_user, &shadowed_sys] {
+        touch(path);
+        make_executable(path, 0o755);
+    }
+
+    let provider =
+        PathCommandsProvider::with_dirs_and_home(vec![user_bin.clone(), sys_bin.clone()], &home);
+    let list = path_complete(&provider, "", CursorPositionKind::CommandPosition);
+
+    let zdeck = find(&list, "zdeck");
+    assert_eq!(zdeck.kind, CandidateKind::UserCommand);
+    assert_eq!(zdeck.tag.as_deref(), Some("user commands"));
+
+    let git = find(&list, "git");
+    assert_eq!(git.kind, CandidateKind::Command);
+    assert_eq!(git.tag.as_deref(), Some("system"));
+
+    // First PATH entry wins when the same executable exists in user and system dirs.
+    let shared = find(&list, "shared");
+    assert_eq!(shared.kind, CandidateKind::UserCommand);
+
+    // Reversing PATH flips precedence to system.
+    let reversed = PathCommandsProvider::with_dirs_and_home(vec![sys_bin, user_bin], &home);
+    let reversed_list = path_complete(&reversed, "", CursorPositionKind::CommandPosition);
+    assert_eq!(find(&reversed_list, "shared").kind, CandidateKind::Command);
+}

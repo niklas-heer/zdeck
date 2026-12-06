@@ -24,6 +24,11 @@ const DIRECTORY_PROMPT: &str = "> ";
 /// Message shown in place of the rows when nothing matches.
 const EMPTY_MESSAGE: &str = "No matches";
 
+/// Minimum box width required to display the key-hint footer on the bottom border.
+const MIN_FOOTER_WIDTH: u16 = 38;
+/// Subtle key hint shown on the overlay's bottom border.
+const OVERLAY_FOOTER: &str = " ⏎ select · ↑↓ move · Esc cancel ";
+
 /// Renders an active history or directory search overlay into `area`.
 pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, overlay: &OverlayView, theme: &Theme) {
     if area.width == 0 || area.height == 0 {
@@ -31,10 +36,15 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, overlay: &OverlayView, 
     }
 
     let title = Line::from(Span::styled(title(overlay), theme.style(Role::MenuBorder)));
-    let block = Block::bordered()
+    let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme.style(Role::MenuBorder))
         .title(title);
+    if area.width >= MIN_FOOTER_WIDTH {
+        block = block.title_bottom(
+            Line::from(Span::styled(OVERLAY_FOOTER, theme.style(Role::MenuBorder))).right_aligned(),
+        );
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {

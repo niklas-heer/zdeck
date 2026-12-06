@@ -3,7 +3,7 @@
 //! Both providers read directories directly without spawning processes. Entry
 //! reads are capped per directory and check cancellation while they run.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io;
@@ -112,19 +112,42 @@ impl Provider for FilesystemProvider {
 #[derive(Debug, Default)]
 pub struct PathCommandsProvider {
     dirs: Option<Vec<PathBuf>>,
+    home: Option<PathBuf>,
 }
 
 impl PathCommandsProvider {
     /// Creates a provider that scans the `PATH` environment variable on each query.
     #[must_use]
     pub const fn new() -> Self {
-        Self { dirs: None }
+        Self {
+            dirs: None,
+            home: None,
+        }
     }
 
     /// Creates a provider that scans exactly `dirs`, ignoring `PATH`.
     #[must_use]
     pub const fn with_dirs(dirs: Vec<PathBuf>) -> Self {
-        Self { dirs: Some(dirs) }
+        Self {
+            dirs: Some(dirs),
+            home: None,
+        }
+    }
+
+    /// Creates a provider that scans `dirs` and classifies directories under `home`
+    /// as user commands rather than system commands.
+    #[must_use]
+    pub fn with_dirs_and_home(dirs: Vec<PathBuf>, home: impl Into<PathBuf>) -> Self {
+        Self {
+            dirs: Some(dirs),
+            home: Some(home.into()),
+        }
+    }
+
+    fn home_dir(&self) -> Option<PathBuf> {
+        self.home
+            .clone()
+            .or_else(|| env::var_os("HOME").map(PathBuf::from))
     }
 
     fn search_dirs(&self) -> Vec<PathBuf> {
@@ -144,25 +167,33 @@ impl PathCommandsProvider {
         }
         let quoted = !matches!(context.in_quotes, QuoteState::None);
         let prefix = unescape(word, quoted);
-        let mut names = BTreeSet::new();
+        let home = self.home_dir();
+        let mut entries = BTreeMap::new();
         for dir in self.search_dirs() {
-            collect_executables(&dir, &prefix, cancel, &mut names)?;
+            let kind = classify_command_dir(&dir, home.as_deref());
+            collect_executables(&dir, &prefix, kind, cancel, &mut entries)?;
         }
-        let candidates = names
+        let candidates = entries
             .into_iter()
-            .map(|name| Candidate {
-                value: if quoted {
-                    name.clone()
-                } else {
-                    escape_unquoted(&name)
-                },
-                display: name,
-                description: None,
-                tag: None,
-                kind: CandidateKind::Command,
-                source: SourceId::PathCommands,
-                weight: None,
-                suffix: Suffix::Space,
+            .map(|(name, kind)| {
+                let (tag, weight) = match kind {
+                    CandidateKind::UserCommand => ("user commands", Some(1)),
+                    _ => ("system", None),
+                };
+                Candidate {
+                    value: if quoted {
+                        name.clone()
+                    } else {
+                        escape_unquoted(&name)
+                    },
+                    display: name,
+                    description: None,
+                    tag: Some(tag.to_owned()),
+                    kind,
+                    source: SourceId::PathCommands,
+                    weight,
+                    suffix: Suffix::Space,
+                }
             })
             .collect();
         Ok(QueryData::Candidates(candidates))
@@ -296,18 +327,33 @@ fn scan_dir(
     Ok(found)
 }
 
-/// Adds executable command names in `dir` that start with `prefix` to `names`.
+/// Classifies a `PATH` directory as a user command directory when it lives inside `home`.
+fn classify_command_dir(dir: &Path, home: Option<&Path>) -> CandidateKind {
+    if let Some(home) = home
+        && !home.as_os_str().is_empty()
+        && dir.starts_with(home)
+    {
+        CandidateKind::UserCommand
+    } else {
+        CandidateKind::Command
+    }
+}
+
+/// Adds executable command names in `dir` that start with `prefix` to `entries`.
+///
+/// Existing entries are preserved so the first directory on `PATH` determines the kind.
 fn collect_executables(
     dir: &Path,
     prefix: &str,
+    kind: CandidateKind,
     cancel: &CancelToken,
-    names: &mut BTreeSet<String>,
+    entries: &mut BTreeMap<String, CandidateKind>,
 ) -> Result<(), QueryError> {
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(dir_entries) = fs::read_dir(dir) else {
         return Ok(());
     };
     let show_hidden = prefix.starts_with('.');
-    for entry in entries.take(MAX_ENTRIES_PER_DIR) {
+    for entry in dir_entries.take(MAX_ENTRIES_PER_DIR) {
         if cancel.is_cancelled() {
             return Err(QueryError::Cancelled);
         }
@@ -318,11 +364,11 @@ fn collect_executables(
         if !name.starts_with(prefix) || (name.starts_with('.') && !show_hidden) {
             continue;
         }
-        if names.contains(&name) {
+        if entries.contains_key(&name) {
             continue;
         }
         if is_executable_file(&entry.path()) {
-            names.insert(name);
+            entries.insert(name, kind);
         }
     }
     Ok(())

@@ -343,16 +343,25 @@ pub fn encode_frame(frame: &ShellFrame) -> Vec<u8> {
             }
             encode_raw("candidates", generation.0, &fields)
         }
-        ShellFrame::Names(names) => encode_raw(
-            "names",
-            0,
-            &[
-                names.aliases.join("\0"),
-                names.functions.join("\0"),
-                names.builtins.join("\0"),
-                names.named_dirs.join("\0"),
-            ],
-        ),
+        ShellFrame::Names(names) => {
+            let alias_values = names
+                .alias_values
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("\0");
+            encode_raw(
+                "names",
+                0,
+                &[
+                    names.aliases.join("\0"),
+                    names.functions.join("\0"),
+                    names.builtins.join("\0"),
+                    names.named_dirs.join("\0"),
+                    alias_values,
+                ],
+            )
+        }
         ShellFrame::History(entries) => encode_raw("history", 0, &[entries.join("\0")]),
     }
 }
@@ -404,15 +413,29 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(ShellFrame, usize), CodecError> {
                     .collect(),
             }
         }
-        "names" => {
-            let [aliases, functions, builtins, named_dirs] = expect_fields::<4>(&raw)?;
-            ShellFrame::Names(ShellNames {
+        "names" => match raw.fields.as_slice() {
+            [aliases, functions, builtins, named_dirs] => ShellFrame::Names(ShellNames {
                 aliases: split_names(aliases),
                 functions: split_names(functions),
                 builtins: split_names(builtins),
                 named_dirs: split_names(named_dirs),
-            })
-        }
+                alias_values: std::collections::BTreeMap::new(),
+            }),
+            [aliases, functions, builtins, named_dirs, alias_values] => {
+                ShellFrame::Names(ShellNames {
+                    aliases: split_names(aliases),
+                    functions: split_names(functions),
+                    builtins: split_names(builtins),
+                    named_dirs: split_names(named_dirs),
+                    alias_values: split_alias_values(alias_values),
+                })
+            }
+            _ => {
+                return Err(CodecError::InvalidHeader(
+                    "`names` frame needs 4 or 5 fields".to_owned(),
+                ));
+            }
+        },
         "history" => {
             let [entries] = expect_fields::<1>(&raw)?;
             ShellFrame::History(split_names(entries))
@@ -466,6 +489,20 @@ fn split_names(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
+fn split_alias_values(bytes: &[u8]) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for entry in bytes.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        if let Some(eq) = entry.iter().position(|b| *b == b'=') {
+            let key = utf8(entry.get(..eq).unwrap_or_default());
+            let val = utf8(entry.get(eq.saturating_add(1)..).unwrap_or_default());
+            if !key.is_empty() {
+                map.insert(key, val);
+            }
+        }
+    }
+    map
+}
+
 const fn suffix_text(suffix: Suffix) -> &'static str {
     match suffix {
         Suffix::None => "",
@@ -489,10 +526,9 @@ fn kind_for(tag: &str, suffix: Suffix) -> CandidateKind {
     let has = |needle: &str| tag.contains(needle);
     if suffix == Suffix::Slash || has("director") {
         CandidateKind::Directory
-    } else if matches!(
-        tag,
-        "commands" | "external-commands" | "builtins" | "reserved-words" | "precommands"
-    ) {
+    } else if matches!(tag, "builtins" | "reserved-words" | "precommands") {
+        CandidateKind::Builtin
+    } else if matches!(tag, "commands" | "external-commands") {
         CandidateKind::Command
     } else if has("command") {
         CandidateKind::Subcommand
@@ -627,6 +663,10 @@ mod tests {
                 functions: vec!["mkcd".to_owned()],
                 builtins: vec!["cd".to_owned(), "echo".to_owned()],
                 named_dirs: vec![],
+                alias_values: std::collections::BTreeMap::from([
+                    ("ll".to_owned(), "ls -la".to_owned()),
+                    ("g".to_owned(), "git".to_owned()),
+                ]),
             }),
         ]
     }
@@ -839,6 +879,7 @@ mod tests {
     #[test]
     fn tags_map_to_kinds() {
         assert_eq!(kind_for("commands", Suffix::Space), CandidateKind::Command);
+        assert_eq!(kind_for("builtins", Suffix::Space), CandidateKind::Builtin);
         assert_eq!(
             kind_for("all-commands", Suffix::Space),
             CandidateKind::Subcommand
@@ -857,5 +898,22 @@ mod tests {
             CandidateKind::Variable
         );
         assert_eq!(kind_for("", Suffix::Space), CandidateKind::Value);
+    }
+
+    #[test]
+    fn legacy_four_field_names_frame_still_decodes() {
+        let bytes = encode_raw("names", 0, &["ll", "mkcd", "cd", ""]);
+        let (frame, used) = decode_frame(&bytes).unwrap();
+        assert_eq!(used, bytes.len());
+        assert_eq!(
+            frame,
+            ShellFrame::Names(ShellNames {
+                aliases: vec!["ll".to_owned()],
+                functions: vec!["mkcd".to_owned()],
+                builtins: vec!["cd".to_owned()],
+                named_dirs: vec![],
+                alias_values: std::collections::BTreeMap::new(),
+            })
+        );
     }
 }

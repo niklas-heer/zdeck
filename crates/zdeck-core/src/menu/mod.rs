@@ -248,11 +248,13 @@ impl MenuState {
     }
 }
 
-/// Stably groups ranked candidates by `tag`.
+/// Stably groups ranked candidates by `tag` within prefix vs. fuzzy match tiers.
 ///
-/// Groups are ordered by where their first (highest-ranked) candidate appears,
-/// and candidates keep their rank order inside each group. Untagged candidates
-/// form their own group. Already grouped input is returned unchanged.
+/// Exact and prefix matches (whose first matched character is index `0`, or
+/// unfiltered empty queries) stay grouped ahead of non-prefix fuzzy matches, so
+/// a weak fuzzy hit in an earlier group never pushes a strong prefix match off
+/// the first page. Within each tier, groups are ordered by where their first
+/// candidate appears, and candidates keep rank order inside each group.
 ///
 /// ```
 /// use zdeck_core::complete::RankedCandidate;
@@ -278,8 +280,15 @@ impl MenuState {
 /// ```
 #[must_use]
 pub fn group_by_tag(items: Vec<RankedCandidate>) -> Vec<RankedCandidate> {
-    let mut groups: Vec<(Option<String>, Vec<RankedCandidate>)> = Vec::new();
+    let mut prefix_groups: Vec<(Option<String>, Vec<RankedCandidate>)> = Vec::new();
+    let mut fuzzy_groups: Vec<(Option<String>, Vec<RankedCandidate>)> = Vec::new();
     for item in items {
+        let is_prefix = item.match_indices.first().is_none_or(|&index| index == 0);
+        let groups = if is_prefix {
+            &mut prefix_groups
+        } else {
+            &mut fuzzy_groups
+        };
         let tag = item.candidate.tag.as_deref();
         if let Some((_, members)) = groups.iter_mut().find(|(group, _)| group.as_deref() == tag) {
             members.push(item);
@@ -287,8 +296,9 @@ pub fn group_by_tag(items: Vec<RankedCandidate>) -> Vec<RankedCandidate> {
             groups.push((item.candidate.tag.clone(), vec![item]));
         }
     }
-    groups
+    prefix_groups
         .into_iter()
+        .chain(fuzzy_groups)
         .flat_map(|(_, members)| members)
         .collect()
 }

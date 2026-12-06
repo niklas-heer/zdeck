@@ -957,13 +957,28 @@ impl Deck {
     }
 
     /// Merges a provider batch for the current generation into the menu.
-    fn merge_candidates(&mut self, items: Vec<Candidate>, effects: &mut Vec<Effect>) {
+    fn merge_candidates(&mut self, mut items: Vec<Candidate>, effects: &mut Vec<Effect>) {
         if self.overlay.is_some() || items.is_empty() {
             return;
         }
         let Some(ctx) = self.completion_ctx.as_ref() else {
             return;
         };
+        if ctx.position_kind == CursorPositionKind::CommandPosition {
+            for candidate in &mut items {
+                if candidate.description.is_none()
+                    && matches!(
+                        candidate.kind,
+                        CandidateKind::Command
+                            | CandidateKind::UserCommand
+                            | CandidateKind::Builtin
+                    )
+                    && let Some(spec) = info::builtin::lookup(&candidate.value)
+                {
+                    candidate.description = Some(spec.summary.to_owned());
+                }
+            }
+        }
         self.raw_candidates.extend(items);
         let ranked =
             complete::merge_and_rank(&self.raw_candidates, &ctx.current_word, &ctx.position_kind);
@@ -1492,26 +1507,57 @@ impl Deck {
 
     /// Synthesizes command-position candidates from live shell names.
     fn name_candidates(&self) -> Vec<Candidate> {
-        let groups = [
-            (&self.names.aliases, CandidateKind::Alias, "alias"),
-            (&self.names.functions, CandidateKind::Function, "function"),
-            (&self.names.builtins, CandidateKind::Command, "builtin"),
-        ];
-        groups
-            .into_iter()
-            .flat_map(|(names, kind, tag)| {
-                names.iter().map(move |name| Candidate {
-                    value: name.clone(),
-                    display: name.clone(),
-                    description: None,
-                    tag: Some(tag.to_owned()),
-                    kind,
-                    source: SourceId::Builtin,
-                    weight: None,
-                    suffix: Suffix::Space,
-                })
-            })
-            .collect()
+        let mut out = Vec::with_capacity(
+            self.names
+                .aliases
+                .len()
+                .saturating_add(self.names.functions.len())
+                .saturating_add(self.names.builtins.len()),
+        );
+        for name in &self.names.aliases {
+            let description = self
+                .names
+                .alias_values
+                .get(name)
+                .filter(|body| !body.is_empty())
+                .map(|body| format!("→ {body}"));
+            out.push(Candidate {
+                value: name.clone(),
+                display: name.clone(),
+                description,
+                tag: Some("aliases".to_owned()),
+                kind: CandidateKind::Alias,
+                source: SourceId::Builtin,
+                weight: None,
+                suffix: Suffix::Space,
+            });
+        }
+        for name in &self.names.functions {
+            out.push(Candidate {
+                value: name.clone(),
+                display: name.clone(),
+                description: None,
+                tag: Some("functions".to_owned()),
+                kind: CandidateKind::Function,
+                source: SourceId::Builtin,
+                weight: None,
+                suffix: Suffix::Space,
+            });
+        }
+        for name in &self.names.builtins {
+            let description = info::builtin::lookup(name).map(|spec| spec.summary.to_owned());
+            out.push(Candidate {
+                value: name.clone(),
+                display: name.clone(),
+                description,
+                tag: Some("builtins".to_owned()),
+                kind: CandidateKind::Builtin,
+                source: SourceId::Builtin,
+                weight: None,
+                suffix: Suffix::Space,
+            });
+        }
+        out
     }
 
     fn start_info_query(&mut self, effects: &mut Vec<Effect>) {

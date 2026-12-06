@@ -103,14 +103,23 @@ pub(super) fn palette_style(palette: &Palette, role: Role) -> Style {
         Role::PromptSymbolError | Role::StatusExitError => {
             fg().fg(red).add_modifier(Modifier::BOLD)
         }
-        Role::StatusCwd | Role::SyntaxSubcommand | Role::SyntaxPath => fg().fg(cyan),
-        Role::StatusGitClean | Role::StatusExitOk | Role::SyntaxCommand | Role::InfoExample => {
-            fg().fg(green)
+        Role::StatusCwd | Role::SyntaxSubcommand | Role::SyntaxPath | Role::MenuTagUser => {
+            fg().fg(cyan)
         }
-        Role::StatusGitDirty | Role::SyntaxString => fg().fg(yellow),
-        Role::StatusGitAheadBehind | Role::StatusBadge | Role::SyntaxVariable => fg().fg(magenta),
-        Role::StatusDuration | Role::MenuBorder | Role::MenuDescription => fg().fg(muted),
-        Role::StatusJobs | Role::SyntaxFlag => fg().fg(blue),
+        Role::StatusGitClean
+        | Role::StatusExitOk
+        | Role::SyntaxCommand
+        | Role::InfoExample
+        | Role::MenuTagSystem => fg().fg(green),
+        Role::StatusGitDirty | Role::SyntaxString | Role::MenuTagBuiltin => fg().fg(yellow),
+        Role::StatusGitAheadBehind
+        | Role::StatusBadge
+        | Role::SyntaxVariable
+        | Role::MenuTagAlias => fg().fg(magenta),
+        Role::StatusDuration | Role::MenuBorder | Role::MenuDescription | Role::MenuTagMuted => {
+            fg().fg(muted)
+        }
+        Role::StatusJobs | Role::SyntaxFlag | Role::MenuTagFunction => fg().fg(blue),
         Role::SyntaxCommandInvalid => fg().fg(red).add_modifier(Modifier::UNDERLINED),
         Role::SyntaxOperator => fg().fg(red),
         Role::SyntaxComment => fg().fg(muted).add_modifier(Modifier::ITALIC),
@@ -152,9 +161,16 @@ pub(super) fn no_color_style(role: Role) -> Style {
         Role::PromptSymbolError | Role::StatusExitError => {
             style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
         }
-        Role::StatusDuration | Role::GhostText | Role::MenuDescription | Role::Dimmed => {
-            style.add_modifier(Modifier::DIM)
-        }
+        Role::StatusDuration
+        | Role::GhostText
+        | Role::MenuDescription
+        | Role::MenuTagSystem
+        | Role::MenuTagUser
+        | Role::MenuTagAlias
+        | Role::MenuTagBuiltin
+        | Role::MenuTagFunction
+        | Role::MenuTagMuted
+        | Role::Dimmed => style.add_modifier(Modifier::DIM),
         Role::SyntaxCommandInvalid | Role::MenuMatchHighlight => {
             style.add_modifier(Modifier::UNDERLINED)
         }

@@ -142,7 +142,11 @@ fn effective_words(ctx: &CursorContext, selected: Option<&Candidate>) -> Vec<Str
         return words;
     };
     let substitutes = match cand.kind {
-        CandidateKind::Command | CandidateKind::Alias | CandidateKind::Function => matches!(
+        CandidateKind::Command
+        | CandidateKind::UserCommand
+        | CandidateKind::Builtin
+        | CandidateKind::Alias
+        | CandidateKind::Function => matches!(
             ctx.position_kind,
             CursorPositionKind::CommandPosition | CursorPositionKind::Empty
         ),

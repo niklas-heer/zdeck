@@ -364,7 +364,10 @@ fn grouped_menu_with_wide_characters_keeps_descriptions_aligned() {
     assert!(lines.iter().any(|line| line.contains("1/2")));
     assert!(lines.iter().any(|line| line.contains("Items")));
     let selected = lines.iter().find(|line| line.contains("▸ 数据库")).unwrap();
-    let plain = lines.iter().find(|line| line.contains("│  data ")).unwrap();
+    let plain = lines
+        .iter()
+        .find(|line| line.contains("│   data "))
+        .unwrap();
     // Compare display columns, not char indices: CJK glyphs take two cells.
     let column = |line: &str, needle: &str| {
         let byte = line.find(needle).unwrap();
@@ -426,6 +429,80 @@ fn info_only_drawer_renders_title_and_examples() {
     assert!(lines.iter().any(|line| line.contains(" tar ")));
     assert!(lines.iter().any(|line| line.contains("Archive files.")));
     assert!(lines.iter().any(|line| line.contains("$ tar -xzf a.tgz")));
+}
+
+#[test]
+fn menu_renders_semantic_kind_tags_with_responsive_widths() {
+    let row_kind = |display: &str, desc: &str, kind: CandidateKind, selected: bool| MenuRowView {
+        display: display.to_owned(),
+        description: Some(desc.to_owned()),
+        group: None,
+        kind,
+        match_indices: Vec::new(),
+        selected,
+    };
+    let menu = MenuView {
+        rows: vec![
+            row_kind("gs", "→ git status", CandidateKind::Alias, true),
+            row_kind("zdeck", "Inline Zsh IDE", CandidateKind::UserCommand, false),
+            row_kind("git", "Version control", CandidateKind::Command, false),
+            row_kind("cd", "Change directory", CandidateKind::Builtin, false),
+            row_kind("mkcd", "Create and cd", CandidateKind::Function, false),
+        ],
+        selected: Some(0),
+        total_count: 5,
+        scroll_offset: 0,
+    };
+    let model = ViewModel {
+        editor: editor(),
+        drawer: DrawerView::Completion { menu, info: None },
+        ..ViewModel::default()
+    };
+
+    // Wide terminal displays full labels such as "user command", "system", and "function".
+    let wide = rows(&draw(70, 12, &model));
+    assert!(wide.iter().any(|l| l.contains("gs") && l.contains("alias")));
+    assert!(
+        wide.iter()
+            .any(|l| l.contains("zdeck") && l.contains("user command"))
+    );
+    assert!(
+        wide.iter()
+            .any(|l| l.contains("git") && l.contains("system"))
+    );
+    assert!(
+        wide.iter()
+            .any(|l| l.contains("cd") && l.contains("builtin"))
+    );
+    assert!(
+        wide.iter()
+            .any(|l| l.contains("mkcd") && l.contains("function"))
+    );
+
+    // Medium terminal compacts long labels so descriptions keep room.
+    let medium = rows(&draw(42, 12, &model));
+    assert!(
+        medium
+            .iter()
+            .any(|l| l.contains("zdeck") && l.contains("user"))
+    );
+    assert!(
+        medium
+            .iter()
+            .any(|l| l.contains("git") && l.contains("sys"))
+    );
+    assert!(
+        medium
+            .iter()
+            .any(|l| l.contains("mkcd") && l.contains("fn"))
+    );
+
+    // Cramped terminal drops tags rather than overflowing.
+    let cramped = rows(&draw(24, 12, &model));
+    assert!(!cramped.iter().any(|l| l.contains("user command")));
+    for line in &cramped {
+        assert!(UnicodeWidthStr::width(line.as_str()) <= 24, "{line:?}");
+    }
 }
 
 #[test]
