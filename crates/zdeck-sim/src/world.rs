@@ -600,7 +600,7 @@ impl SimWorld {
     }
 
     fn present(&mut self, op: &PresentOp) {
-        if matches!(op, PresentOp::Open { .. }) {
+        if matches!(op, PresentOp::Open { anchor: None, .. }) {
             self.presenter.set_cursor_anchor(self.vterm.cursor_pos());
         }
         let mut buf = Vec::new();

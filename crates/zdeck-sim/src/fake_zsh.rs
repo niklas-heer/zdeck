@@ -505,6 +505,9 @@ impl FakeZsh {
                     self.config.names.clone(),
                 )));
             }
+            ShellRequest::History { .. } => {
+                out.push(ZshOutput::Frame(ShellFrame::History(Vec::new())));
+            }
             ShellRequest::Abort => {
                 if self.phase == ZshPhase::Continuation {
                     self.pending_lines.clear();

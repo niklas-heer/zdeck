@@ -303,7 +303,10 @@ fn prompt_line(command: &str) -> StyledLine {
 fn every_op_preserves_rows_above_the_viewport() {
     let mut h = Harness::new(40, 10, 4);
     let ops = [
-        PresentOp::Open { height: 3 },
+        PresentOp::Open {
+            height: 3,
+            anchor: None,
+        },
         PresentOp::Draw,
         PresentOp::Grow { height: 6 },
         PresentOp::InsertAbove(vec![StyledLine::plain("job 1 done")]),
@@ -312,7 +315,10 @@ fn every_op_preserves_rows_above_the_viewport() {
         PresentOp::InsertAbove(vec![StyledLine::plain("a"), StyledLine::plain("b")]),
         PresentOp::Grow { height: 2 },
         PresentOp::Commit(vec![prompt_line("ls")]),
-        PresentOp::Open { height: 4 },
+        PresentOp::Open {
+            height: 4,
+            anchor: None,
+        },
         PresentOp::Close,
     ];
     for op in &ops {
@@ -325,7 +331,10 @@ fn every_op_preserves_rows_above_the_viewport() {
 fn open_near_bottom_scrolls_instead_of_overwriting() {
     let mut h = Harness::new(20, 6, 5);
     assert_eq!(h.parser.screen().cursor_position(), (5, 0));
-    h.apply(&PresentOp::Open { height: 4 });
+    h.apply(&PresentOp::Open {
+        height: 4,
+        anchor: None,
+    });
     h.assert_invariants("open near bottom");
     assert_eq!(h.presenter.viewport_top(), 2);
     assert_eq!(h.presenter.active_height(), Some(4));
@@ -334,7 +343,10 @@ fn open_near_bottom_scrolls_instead_of_overwriting() {
 #[test]
 fn open_clamps_height_to_leave_one_row() {
     let mut h = Harness::new(20, 6, 1);
-    h.apply(&PresentOp::Open { height: 50 });
+    h.apply(&PresentOp::Open {
+        height: 50,
+        anchor: None,
+    });
     assert_eq!(h.presenter.active_height(), Some(5));
     h.apply(&PresentOp::Grow { height: 0 });
     assert_eq!(h.presenter.active_height(), Some(1));
@@ -344,7 +356,10 @@ fn open_clamps_height_to_leave_one_row() {
 #[test]
 fn commit_leaves_prompt_intact_and_cursor_below() {
     let mut h = Harness::new(30, 8, 3);
-    h.apply(&PresentOp::Open { height: 5 });
+    h.apply(&PresentOp::Open {
+        height: 5,
+        anchor: None,
+    });
     h.apply(&PresentOp::Draw);
     h.apply(&PresentOp::Commit(vec![prompt_line("echo hi")]));
     h.assert_invariants("commit");
@@ -362,7 +377,10 @@ fn commit_leaves_prompt_intact_and_cursor_below() {
 #[test]
 fn commit_at_bottom_scrolls_to_a_fresh_row() {
     let mut h = Harness::new(30, 4, 3);
-    h.apply(&PresentOp::Open { height: 3 });
+    h.apply(&PresentOp::Open {
+        height: 3,
+        anchor: None,
+    });
     h.apply(&PresentOp::Commit(vec![
         prompt_line("make"),
         prompt_line("test"),
@@ -374,7 +392,10 @@ fn commit_at_bottom_scrolls_to_a_fresh_row() {
 #[test]
 fn close_restores_cursor_at_viewport_top() {
     let mut h = Harness::new(30, 8, 2);
-    h.apply(&PresentOp::Open { height: 4 });
+    h.apply(&PresentOp::Open {
+        height: 4,
+        anchor: None,
+    });
     let top = h.presenter.viewport_top();
     let bytes = h.apply(&PresentOp::Close);
     h.assert_invariants("close");
@@ -387,7 +408,10 @@ fn close_restores_cursor_at_viewport_top() {
 fn open_after_partial_line_keeps_the_partial_output() {
     let mut h = Harness::new(30, 6, 2);
     h.shell_output("no newline", false);
-    h.apply(&PresentOp::Open { height: 3 });
+    h.apply(&PresentOp::Open {
+        height: 3,
+        anchor: None,
+    });
     h.assert_invariants("partial line");
     assert_eq!(h.presenter.viewport_top(), 3);
 }
@@ -395,7 +419,10 @@ fn open_after_partial_line_keeps_the_partial_output() {
 #[test]
 fn draw_stays_inside_the_viewport() {
     let mut h = Harness::new(30, 10, 3);
-    h.apply(&PresentOp::Open { height: 4 });
+    h.apply(&PresentOp::Open {
+        height: 4,
+        anchor: None,
+    });
     let top = u32::from(h.presenter.viewport_top());
     let bytes = h.apply(&PresentOp::Draw);
     for (row, _) in cup_targets(&bytes) {
@@ -411,7 +438,10 @@ fn cramped_terminals_degrade_without_panics() {
     for (cols, rows) in [(20, 1), (3, 1), (1, 1), (1, 2), (2, 2)] {
         let mut h = Harness::new(cols, rows, 2);
         let ops = [
-            PresentOp::Open { height: 5 },
+            PresentOp::Open {
+                height: 5,
+                anchor: None,
+            },
             PresentOp::Draw,
             PresentOp::Grow { height: 3 },
             PresentOp::InsertAbove(vec![StyledLine::plain("x")]),
@@ -435,7 +465,10 @@ fn cramped_terminals_degrade_without_panics() {
 #[test]
 fn resize_while_open_refits_the_viewport() {
     let mut h = Harness::new(30, 10, 2);
-    h.apply(&PresentOp::Open { height: 8 });
+    h.apply(&PresentOp::Open {
+        height: 8,
+        anchor: None,
+    });
     let smaller = Size::new(30, 4);
     h.presenter.set_size(smaller);
     let mut bytes = Vec::new();
@@ -457,7 +490,10 @@ fn output_is_byte_deterministic() {
         let view = ViewModel::default();
         let mut bytes = Vec::new();
         for op in [
-            PresentOp::Open { height: 3 },
+            PresentOp::Open {
+                height: 3,
+                anchor: None,
+            },
             PresentOp::Grow { height: 5 },
             PresentOp::InsertAbove(vec![prompt_line("bg")]),
             PresentOp::Commit(vec![prompt_line("done")]),
@@ -521,6 +557,7 @@ fn seeded_simulation_never_corrupts_scrollback() {
             let op = match rng.below(8) {
                 0 => PresentOp::Open {
                     height: u16::try_from(rng.below(max)).unwrap(),
+                    anchor: None,
                 },
                 1 | 2 => PresentOp::Draw,
                 3 => PresentOp::Grow {

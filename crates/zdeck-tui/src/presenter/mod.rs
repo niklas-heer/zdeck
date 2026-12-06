@@ -102,7 +102,12 @@ impl Presenter {
         let mut buf = Vec::new();
         self.clamp_geometry();
         match op {
-            PresentOp::Open { height } => self.open(*height, view, &mut buf)?,
+            PresentOp::Open { height, anchor } => {
+                if let Some(pos) = anchor {
+                    self.cursor_anchor = *pos;
+                }
+                self.open(*height, view, &mut buf)?;
+            }
             PresentOp::Draw => {
                 if self.viewport_height.is_some() {
                     self.render(view, &mut buf)?;

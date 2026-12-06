@@ -29,6 +29,7 @@ fn history(query: &str, rows: Vec<OverlayRowView>, selected: usize, total: usize
         rows,
         selected,
         total_count: total,
+        empty_hint: None,
     }
 }
 

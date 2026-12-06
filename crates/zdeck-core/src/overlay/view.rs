@@ -57,6 +57,7 @@ impl OverlayState {
             rows,
             selected: self.selected,
             total_count: len,
+            empty_hint: None,
         }
     }
 

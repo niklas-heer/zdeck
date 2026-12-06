@@ -66,7 +66,10 @@ fn scripted_run(seed: u64) -> SimWorld {
     world.apply_effect(Effect::WriteTerminal(
         b"$ echo hello\r\nhello\r\n\x1b[6n".to_vec(),
     ));
-    world.apply_effect(Effect::Present(PresentOp::Open { height: 3 }));
+    world.apply_effect(Effect::Present(PresentOp::Open {
+        height: 3,
+        anchor: None,
+    }));
     world.apply_effect(Effect::SetTimer {
         id: TimerId::COMPLETION_DEBOUNCE,
         after: Micros::from_millis(40),

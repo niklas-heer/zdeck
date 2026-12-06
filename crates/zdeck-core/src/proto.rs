@@ -189,6 +189,9 @@ pub enum Marker {
     },
     /// RPC widget accepted a command and is about to invoke `zle .accept-line`.
     Accept,
+    /// ZLE finished echoing the accepted command line; subsequent PTY bytes are
+    /// shell diagnostics (parse errors, correction prompts) or command output.
+    Echoed,
     /// Last `preexec` hook fired; foreground command execution began.
     Start {
         /// Prompt sequence number.
@@ -421,6 +424,8 @@ pub enum Action {
     Dismiss,
     /// Cancel the current prompt line (Ctrl+C in Prompt mode).
     CancelLine,
+    /// End-of-file on an empty prompt (Ctrl+D -> exit).
+    Eof,
     /// Run `fg` when prompt is empty (Ctrl+Z in Prompt mode).
     SuspendOrFg,
     /// Clear screen and redraw prompt (Ctrl+L).
@@ -460,6 +465,11 @@ pub enum ShellRequest {
     },
     /// Fetch live aliases, functions, builtins, and named directories.
     Names,
+    /// Fetch recent Zsh history lines (`fc -ln`) to seed local history & ghost fallback.
+    History {
+        /// Maximum number of recent commands to return.
+        limit: usize,
+    },
     /// Abort a secondary `PS2` continuation prompt cleanly.
     Abort,
 }
@@ -515,6 +525,8 @@ pub enum ShellFrame {
     },
     /// Live shell aliases, functions, builtins, and named dirs.
     Names(ShellNames),
+    /// Recent Zsh history commands, oldest first.
+    History(Vec<String>),
 }
 
 /// Lexical classification of a shell token.
@@ -972,10 +984,13 @@ pub enum Event {
 /// Presenter operation targeting the inline Ratatui viewport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PresentOp {
-    /// Open a fresh inline viewport of `height` rows at the current cursor anchor.
+    /// Open a fresh inline viewport of `height` rows, optionally placing its
+    /// top anchor at `anchor` (or keeping the presenter's current anchor when `None`).
     Open {
         /// Initial viewport height in rows.
         height: u16,
+        /// Explicit outer-terminal cursor anchor from `Deck`, if known.
+        anchor: Option<CursorPos>,
     },
     /// Redraw the active inline viewport from the latest `ViewModel`.
     Draw,
@@ -1259,6 +1274,9 @@ pub struct OverlayView {
     pub selected: usize,
     /// Total number of matching rows.
     pub total_count: usize,
+    /// Optional status/empty hint shown when `rows` is empty (for example,
+    /// `"atuin not installed"`).
+    pub empty_hint: Option<String>,
 }
 
 /// Drawer content rendered below the editor when active.
@@ -1320,6 +1338,8 @@ pub struct DeckConfig {
     pub session_nonce: String,
     /// Whether the session is running inside an SSH connection.
     pub is_ssh: bool,
+    /// User home directory used to shorten `cwd` with `~`.
+    pub home: Option<String>,
 }
 
 impl Default for DeckConfig {
@@ -1327,7 +1347,7 @@ impl Default for DeckConfig {
         Self {
             boot_timeout: Micros::from_secs(5),
             esc_timeout: Micros::from_millis(25),
-            cursor_query_timeout: Micros::from_millis(100),
+            cursor_query_timeout: Micros::from_millis(800),
             completion_debounce: Micros::from_millis(40),
             max_menu_rows: 8,
             max_editor_lines: 8,
@@ -1335,6 +1355,7 @@ impl Default for DeckConfig {
             duration_threshold_ms: 2_000,
             session_nonce: String::from("00000000000000000000000000000000"),
             is_ssh: false,
+            home: None,
         }
     }
 }

@@ -518,7 +518,10 @@ impl Deck {
         effects.push(Effect::WriteTerminal(BRACKETED_PASTE_ON.to_vec()));
         self.refresh_view();
         let height = self.view_cache.desired_height;
-        effects.push(Effect::Present(PresentOp::Open { height }));
+        effects.push(Effect::Present(PresentOp::Open {
+            height,
+            anchor: self.cursor_anchor,
+        }));
         self.viewport_height = Some(height);
         let inserts = std::mem::take(&mut self.pending_inserts);
         if !inserts.is_empty() {
@@ -559,7 +562,7 @@ impl Deck {
                 }
             }
             ShellFrame::Names(names) => self.names = names,
-            ShellFrame::Sync { .. } => {}
+            ShellFrame::History(_) | ShellFrame::Sync { .. } => {}
         }
     }
 
@@ -1005,7 +1008,10 @@ impl Deck {
     fn open_viewport(&mut self, effects: &mut Vec<Effect>) {
         self.refresh_view();
         let height = self.view_cache.desired_height;
-        effects.push(Effect::Present(PresentOp::Open { height }));
+        effects.push(Effect::Present(PresentOp::Open {
+            height,
+            anchor: self.cursor_anchor,
+        }));
         effects.push(Effect::Present(PresentOp::Draw));
         self.viewport_height = Some(height);
     }

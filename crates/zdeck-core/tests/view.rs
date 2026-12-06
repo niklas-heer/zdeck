@@ -75,6 +75,7 @@ fn overlay_drawer(rows: usize) -> DrawerView {
             .collect(),
         selected: 0,
         total_count: rows,
+        empty_hint: None,
     })
 }
 

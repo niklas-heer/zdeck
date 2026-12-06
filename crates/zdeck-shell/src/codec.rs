@@ -247,6 +247,9 @@ pub fn encode_request(request: &ShellRequest) -> Vec<u8> {
             &[buffer.as_bytes(), cursor.to_string().as_bytes()],
         ),
         ShellRequest::Names => encode_raw("names", 0, &NONE),
+        ShellRequest::History { limit } => {
+            encode_raw("history", 0, &[limit.to_string().as_bytes()])
+        }
         ShellRequest::Abort => encode_raw("abort", 0, &NONE),
     }
 }
@@ -281,6 +284,12 @@ pub fn decode_request(bytes: &[u8]) -> Result<(ShellRequest, usize), CodecError>
         "names" => {
             expect_fields::<0>(&raw)?;
             ShellRequest::Names
+        }
+        "history" => {
+            let [limit] = expect_fields::<1>(&raw)?;
+            let limit = usize::try_from(parse_decimal(limit, "history limit")?)
+                .map_err(|_| CodecError::InvalidHeader("history limit out of range".to_owned()))?;
+            ShellRequest::History { limit }
         }
         "abort" => {
             expect_fields::<0>(&raw)?;
@@ -344,6 +353,7 @@ pub fn encode_frame(frame: &ShellFrame) -> Vec<u8> {
                 names.named_dirs.join("\0"),
             ],
         ),
+        ShellFrame::History(entries) => encode_raw("history", 0, &[entries.join("\0")]),
     }
 }
 
@@ -402,6 +412,10 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(ShellFrame, usize), CodecError> {
                 builtins: split_names(builtins),
                 named_dirs: split_names(named_dirs),
             })
+        }
+        "history" => {
+            let [entries] = expect_fields::<1>(&raw)?;
+            ShellFrame::History(split_names(entries))
         }
         _ => return Err(unknown(raw, consumed)),
     };
