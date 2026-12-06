@@ -346,6 +346,9 @@ __zdeck_complete_fn() {
 }
 
 __zdeck_complete() {
+  if (( ! ${+functions[_main_complete]} )); then
+    autoload -Uz compinit && compinit -i -D
+  fi
   local buf=$1 cur=$2 prefix
   local had_compadd=${+functions[compadd]} saved_compadd=${functions[compadd]-}
   local -a out
@@ -445,9 +448,6 @@ __zdeck_rpc() {
   return 0
 }
 
-if (( ! ${+functions[_main_complete]} )); then
-  autoload -Uz compinit && compinit -i -D
-fi
 zle -N __zdeck_rpc
 zle -C __zdeck_complete_widget complete-word __zdeck_complete_fn
 # Every byte self-inserts verbatim (newlines too), so typeahead typed while a
