@@ -1,0 +1,108 @@
+//! View assembly: viewport redraws, status line, drawer, and the cached
+//! render-ready view model.
+
+use super::Deck;
+use crate::complete::RankedCandidate;
+use crate::proto::{DrawerView, Effect, Mode, PresentOp, StatusView};
+use crate::{info, syntax, view};
+
+impl Deck {
+    // ------------------------------------------------------------------
+    // Rendering
+    // ------------------------------------------------------------------
+
+    pub(super) fn max_rows(&self) -> usize {
+        usize::from(self.config.max_menu_rows.max(1))
+    }
+
+    pub(super) fn redraw_if_prompt(&mut self, effects: &mut Vec<Effect>) {
+        if self.session.mode() == Mode::Prompt {
+            self.redraw(effects);
+        }
+    }
+
+    /// Rebuilds the view, grows the viewport when needed, and draws.
+    pub(super) fn redraw(&mut self, effects: &mut Vec<Effect>) {
+        self.refresh_view();
+        let Some(current) = self.viewport_height else {
+            return;
+        };
+        let desired = self.view_cache.desired_height;
+        if desired > current {
+            effects.push(Effect::Present(PresentOp::Grow { height: desired }));
+            self.viewport_height = Some(desired);
+        }
+        effects.push(Effect::Present(PresentOp::Draw));
+    }
+
+    pub(super) fn refresh_view(&mut self) {
+        let status = self.status_view();
+        let text = self.editor.text();
+        let spans = syntax::highlight(text);
+        let ghost = self.ghost.suffix_for(text).map(str::to_owned);
+        let editor = view::build_editor_view(
+            &self.editor,
+            &spans,
+            ghost,
+            self.last_exit != 0,
+            self.config.max_editor_lines,
+        );
+        let drawer = self.drawer_view();
+        self.view_cache = view::build_view_model(
+            self.session.mode(),
+            self.size,
+            status,
+            editor,
+            drawer,
+            &self.config,
+        );
+    }
+
+    pub(super) fn status_view(&self) -> StatusView {
+        StatusView {
+            cwd: view::shorten_cwd(&self.last_meta.cwd, self.config.home.as_deref()),
+            git: self.git.clone(),
+            last_exit: self.last_exit,
+            last_signal: view::signal_name(self.last_exit).map(str::to_owned),
+            duration_label: self
+                .last_duration_ms
+                .and_then(|ms| view::format_duration(ms, self.config.duration_threshold_ms)),
+            jobs: self.last_meta.jobs,
+            venv: self.last_meta.venv.clone(),
+            is_ssh: self.config.is_ssh,
+        }
+    }
+
+    pub(super) fn drawer_view(&self) -> DrawerView {
+        let max = self.max_rows();
+        if let Some(overlay) = &self.overlay {
+            let mut view = overlay.to_view(max);
+            if view.empty_hint.is_none() {
+                view.empty_hint.clone_from(&self.overlay_empty_hint);
+            }
+            return DrawerView::Overlay(view);
+        }
+        let info = if self.show_info && !self.editor.is_empty() {
+            let ctx = syntax::cursor_context(self.editor.text(), self.editor.cursor());
+            let selected = self
+                .menu
+                .selected_candidate()
+                .map(|ranked: &RankedCandidate| &ranked.candidate);
+            info::build_info_view(
+                &ctx,
+                selected,
+                self.info_data.as_ref().map(|(_, data)| data),
+            )
+        } else {
+            None
+        };
+        if self.menu.is_open() {
+            DrawerView::Completion {
+                menu: self.menu.to_view(max),
+                info,
+            }
+        } else {
+            info.map_or(DrawerView::None, DrawerView::InfoOnly)
+        }
+    }
+}

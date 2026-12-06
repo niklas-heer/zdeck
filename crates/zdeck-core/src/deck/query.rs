@@ -1,0 +1,142 @@
+//! Provider query routing: reply dispatch, error handling, generation
+//! cancellation, and ghost suggestion replies.
+
+use super::Deck;
+use crate::overlay::OverlayState;
+use crate::proto::{
+    Effect, Generation, Mode, OverlayKind, QueryData, QueryError, QueryReply, SourceId,
+};
+
+impl Deck {
+    // ------------------------------------------------------------------
+    // Provider replies
+    // ------------------------------------------------------------------
+
+    pub(super) fn on_query(&mut self, reply: QueryReply, effects: &mut Vec<Effect>) {
+        let data = match reply.outcome {
+            Ok(data) => data,
+            Err(error) => {
+                self.on_query_error(reply.generation, reply.source, &error, effects);
+                return;
+            }
+        };
+        if let QueryData::GitStatus(info) = data {
+            self.git = info;
+            self.redraw_if_prompt(effects);
+            return;
+        }
+        if reply.generation != self.generation || self.session.mode() != Mode::Prompt {
+            return;
+        }
+        match data {
+            QueryData::Candidates(items) => self.merge_candidates(items, effects),
+            QueryData::Ghost(suggestion) => {
+                self.ghost.set_suggestion(self.editor.text(), suggestion);
+                self.redraw(effects);
+            }
+            QueryData::History(entries) => {
+                match self.overlay.as_mut() {
+                    Some(overlay) if overlay.kind() == OverlayKind::History => {
+                        if !entries.is_empty() {
+                            overlay.set_history(entries);
+                        }
+                    }
+                    Some(_) => return,
+                    None => {
+                        let text = self.editor.text();
+                        let suggestion = entries
+                            .into_iter()
+                            .next()
+                            .map(|entry| entry.command)
+                            .or_else(|| self.history.latest_with_prefix(text).map(str::to_owned));
+                        self.ghost.set_suggestion(text, suggestion);
+                    }
+                }
+                self.redraw(effects);
+            }
+            QueryData::Directories(entries) => {
+                if let Some(overlay) = self
+                    .overlay
+                    .as_mut()
+                    .filter(|overlay| overlay.kind() == OverlayKind::Directory)
+                {
+                    overlay.set_directories(entries);
+                    self.redraw(effects);
+                }
+            }
+            QueryData::CommandInfo(data) => {
+                let key = self
+                    .info_query
+                    .as_ref()
+                    .filter(|(generation, _)| *generation == reply.generation)
+                    .map(|(_, key)| key.clone());
+                self.info_data = key.zip(data);
+                self.redraw(effects);
+            }
+            QueryData::GitStatus(_) => {}
+        }
+    }
+
+    /// Applies a provider failure: clears stale Git and info state, shows an
+    /// overlay hint for missing tools, and falls back to local ghost text.
+    pub(super) fn on_query_error(
+        &mut self,
+        generation: Generation,
+        source: SourceId,
+        error: &QueryError,
+        effects: &mut Vec<Effect>,
+    ) {
+        match source {
+            SourceId::Git => {
+                if self.git.take().is_some() {
+                    self.redraw_if_prompt(effects);
+                }
+            }
+            SourceId::Atuin | SourceId::Zoxide if *error == QueryError::Unavailable => {
+                let overlay_kind = self.overlay.as_ref().map(OverlayState::kind);
+                let hint = match (source, overlay_kind) {
+                    (SourceId::Atuin, Some(OverlayKind::History)) => Some("atuin not installed"),
+                    (SourceId::Zoxide, Some(OverlayKind::Directory)) => {
+                        Some("zoxide not installed")
+                    }
+                    _ => None,
+                };
+                if let Some(hint) = hint {
+                    self.overlay_empty_hint = Some(hint.to_owned());
+                    self.redraw_if_prompt(effects);
+                } else if source == SourceId::Atuin
+                    && overlay_kind.is_none()
+                    && generation == self.generation
+                    && self.session.mode() == Mode::Prompt
+                {
+                    self.local_ghost();
+                    self.redraw(effects);
+                }
+            }
+            SourceId::Carapace => {
+                let is_info = self
+                    .info_query
+                    .as_ref()
+                    .is_some_and(|(asked, _)| *asked == generation);
+                if is_info && generation == self.generation && self.info_data.take().is_some() {
+                    self.redraw_if_prompt(effects);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Suggests the newest local history entry extending the buffer.
+    pub(super) fn local_ghost(&mut self) {
+        let text = self.editor.text();
+        let suggestion = self.history.latest_with_prefix(text).map(str::to_owned);
+        self.ghost.set_suggestion(text, suggestion);
+    }
+
+    pub(super) fn bump_generation(&mut self, effects: &mut Vec<Effect>) {
+        self.generation = self.generation.next();
+        effects.push(Effect::CancelQueries {
+            before: self.generation,
+        });
+    }
+}
