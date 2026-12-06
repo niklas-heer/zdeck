@@ -162,7 +162,7 @@ fn comfortable_80x24_shows_status_editor_menu_and_info_side_by_side() {
     assert!(lines[0].ends_with("✘ 130 INT 12.4s ⚙ 1"), "{:?}", lines[0]);
     assert_eq!(lines[1], "❯ ls -la");
     assert!(lines.iter().any(|line| line.contains("2/42")));
-    assert!(lines.iter().any(|line| line.contains("▸ cherry-pick")));
+    assert!(lines.iter().any(|line| line.contains("▎ cherry-pick")));
     assert!(lines.iter().any(|line| line.contains("Subcommands")));
     assert!(lines.iter().any(|line| line.contains("Flags")));
     assert!(lines.iter().any(|line| line.contains("git checkout")));
@@ -193,7 +193,7 @@ fn narrow_40x10_drops_info_panel_and_keeps_menu_full_width() {
         "{:?}",
         lines[0]
     );
-    assert!(lines.iter().any(|line| line.contains("▸ cherry-pick")));
+    assert!(lines.iter().any(|line| line.contains("▎ cherry-pick")));
     assert!(lines.iter().any(|line| line.contains("apply commits")));
     assert!(!lines.iter().any(|line| line.contains("git checkout")));
     assert!(!lines.iter().any(|line| line.contains("tree files.")));
@@ -363,11 +363,8 @@ fn grouped_menu_with_wide_characters_keeps_descriptions_aligned() {
 
     assert!(lines.iter().any(|line| line.contains("1/2")));
     assert!(lines.iter().any(|line| line.contains("Items")));
-    let selected = lines.iter().find(|line| line.contains("▸ 数据库")).unwrap();
-    let plain = lines
-        .iter()
-        .find(|line| line.contains("│   data "))
-        .unwrap();
+    let selected = lines.iter().find(|line| line.contains("▎ 数据库")).unwrap();
+    let plain = lines.iter().find(|line| line.contains("│  data ")).unwrap();
     // Compare display columns, not char indices: CJK glyphs take two cells.
     let column = |line: &str, needle: &str| {
         let byte = line.find(needle).unwrap();

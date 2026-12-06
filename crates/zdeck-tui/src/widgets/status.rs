@@ -5,6 +5,7 @@ use ratatui::layout::Rect;
 use zdeck_core::{GitStatusInfo, Role, StatusView, StyledSpan};
 
 use super::text::{draw_spans, fit_spans, span, spans_width};
+use crate::icons::Glyph;
 use crate::theme::Theme;
 
 /// Minimum blank cells kept between the left segment and the right badges.
@@ -22,7 +23,7 @@ pub fn render_status(frame: &mut Frame<'_>, area: Rect, status: &StatusView, the
     } else {
         area.width
     };
-    let left = fit_spans(left_segments(status), left_max);
+    let left = fit_spans(left_segments(status, theme), left_max);
 
     let buf = frame.buffer_mut();
     draw_spans(buf, area.x, area.y, &left, left_max, theme);
@@ -32,10 +33,10 @@ pub fn render_status(frame: &mut Frame<'_>, area: Rect, status: &StatusView, the
     }
 }
 
-fn left_segments(status: &StatusView) -> Vec<StyledSpan> {
+fn left_segments(status: &StatusView, theme: &Theme) -> Vec<StyledSpan> {
     let mut out = vec![span(status.cwd.clone(), Role::StatusCwd)];
     if let Some(git) = &status.git {
-        push_git(git, &mut out);
+        push_git(git, theme.glyph(Glyph::GitBranch), &mut out);
     }
     if let Some(venv) = &status.venv {
         out.push(span(" ", Role::Default));
@@ -48,7 +49,7 @@ fn left_segments(status: &StatusView) -> Vec<StyledSpan> {
     out
 }
 
-fn push_git(git: &GitStatusInfo, out: &mut Vec<StyledSpan>) {
+fn push_git(git: &GitStatusInfo, branch_glyph: &str, out: &mut Vec<StyledSpan>) {
     let dirty = git
         .staged
         .saturating_add(git.unstaged)
@@ -60,7 +61,7 @@ fn push_git(git: &GitStatusInfo, out: &mut Vec<StyledSpan>) {
     };
 
     out.push(span(" ", Role::Default));
-    out.push(span(format!("⎇ {}", git.branch), branch_role));
+    out.push(span(format!("{branch_glyph} {}", git.branch), branch_role));
     if dirty > 0 {
         out.push(span(format!(" ±{dirty}"), Role::StatusGitDirty));
     }

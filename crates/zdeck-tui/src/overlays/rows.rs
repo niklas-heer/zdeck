@@ -1,78 +1,94 @@
-//! Result rows: selection marker, truncated primary text, and an optional right-aligned secondary.
+//! Result rows: accent-barred selection, kind-specific lead (marks and icons),
+//! fuzzy-highlighted primary text, and right-aligned metadata pills.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::text::{Line, Span};
-use zdeck_core::{OverlayRowView, OverlayView, Role};
+use zdeck_core::{OverlayKind, OverlayRowView, OverlayView, Role, StyledSpan};
 
-use super::text::{clean, fit_text, text_width};
+use crate::icons::Glyph;
 use crate::theme::Theme;
-
-/// Marker drawn before the selected row.
-const SELECTED_MARKER: &str = "▸ ";
-/// Blank marker that keeps unselected rows aligned with the selected one.
-const UNSELECTED_MARKER: &str = "  ";
-/// Blank cells between the primary text and the secondary text.
-const GAP: u16 = 2;
-/// Narrowest primary text that still justifies showing the secondary text.
-const MIN_PRIMARY_WIDTH: u16 = 4;
+use crate::widgets::row::{RowSpec, paint_row, row_pills};
 
 /// Renders the visible rows, one per line, from the top of `area` down.
 pub(super) fn render_rows(buf: &mut Buffer, area: Rect, overlay: &OverlayView, theme: &Theme) {
-    for (offset, row) in overlay
-        .rows
-        .iter()
-        .take(usize::from(area.height))
-        .enumerate()
-    {
-        let y = area
-            .y
-            .saturating_add(u16::try_from(offset).unwrap_or(u16::MAX));
-        let line = row_line(row, area.width, theme);
-        buf.set_line(area.x, y, &line, area.width);
+    for (row, y) in overlay.rows.iter().zip(area.y..area.bottom()) {
+        render_row(buf, area, y, overlay, row, theme);
     }
 }
 
-/// Lays out one row across `width` cells.
+fn render_row(
+    buf: &mut Buffer,
+    area: Rect,
+    y: u16,
+    overlay: &OverlayView,
+    row: &OverlayRowView,
+    theme: &Theme,
+) {
+    let base = if row.selected {
+        Role::MenuItemSelected
+    } else {
+        Role::MenuItem
+    };
+    let (lead, text, base) = match overlay.kind {
+        OverlayKind::History | OverlayKind::Directory => (Vec::new(), row.primary.clone(), base),
+        OverlayKind::Files => file_parts(overlay, row, base, theme),
+        OverlayKind::Themes => (
+            vec![
+                StyledSpan::new(theme.glyph(Glyph::Theme), Role::SelectionAccent),
+                StyledSpan::new(" ", base),
+            ],
+            row.primary.clone(),
+            base,
+        ),
+    };
+    let spec = RowSpec {
+        lead,
+        text: &text,
+        match_indices: &row.match_indices,
+        base,
+        pills: row_pills(&row.meta, row.secondary.as_deref(), theme),
+        selected: row.selected,
+    };
+    paint_row(buf, area.x, y, area.width, &spec, theme);
+}
+
+/// Lead and text of a file picker row: mark, then dir/file icon, then the path.
 ///
-/// The secondary text is dropped when it would leave the primary text less than
-/// `MIN_PRIMARY_WIDTH` cells. A selected row is padded to the full width so its
-/// highlight spans the whole line.
-fn row_line(row: &OverlayRowView, width: u16, theme: &Theme) -> Line<'static> {
-    let (marker, base) = if row.selected {
-        (SELECTED_MARKER, Role::MenuItemSelected)
+/// Directories get a trailing `/` and the path tint so they stand apart even in
+/// `NO_COLOR`. Unmarked rows show the hollow mark only once something is marked,
+/// keeping the plain picker uncluttered.
+fn file_parts(
+    overlay: &OverlayView,
+    row: &OverlayRowView,
+    base: Role,
+    theme: &Theme,
+) -> (Vec<StyledSpan>, String, Role) {
+    let mark = if row.marked {
+        StyledSpan::new(theme.glyph(Glyph::Marked), Role::OverlayMark)
+    } else if overlay.marked_count > 0 {
+        StyledSpan::new(theme.glyph(Glyph::Unmarked), Role::Dimmed)
     } else {
-        (UNSELECTED_MARKER, Role::MenuItem)
+        StyledSpan::new(" ", base)
     };
-    let marker_width = text_width(marker);
-    let room = width.saturating_sub(marker_width);
-
-    let secondary = row.secondary.as_deref().map(clean).filter(|text| {
-        text_width(text)
-            .saturating_add(GAP)
-            .saturating_add(MIN_PRIMARY_WIDTH)
-            <= room
-    });
-    let secondary_width = secondary.as_deref().map_or(0, text_width);
-    let primary_budget = if secondary.is_some() {
-        room.saturating_sub(secondary_width).saturating_sub(GAP)
+    let (icon, icon_role) = if row.is_dir {
+        (Glyph::Dir, Role::SyntaxPath)
     } else {
-        room
+        (Glyph::File, Role::Dimmed)
     };
-
-    let primary = fit_text(&clean(&row.primary), primary_budget);
-    let used = marker_width
-        .saturating_add(text_width(&primary))
-        .saturating_add(secondary_width);
-    let padding = " ".repeat(usize::from(width.saturating_sub(used)));
-
-    let mut spans = vec![
-        Span::styled(marker, theme.style(base)),
-        Span::styled(primary, theme.style(base)),
-        Span::styled(padding, theme.style(base)),
+    let lead = vec![
+        mark,
+        StyledSpan::new(" ", base),
+        StyledSpan::new(theme.glyph(icon), icon_role),
+        StyledSpan::new(" ", base),
     ];
-    if let Some(text) = secondary {
-        spans.push(Span::styled(text, theme.style(Role::MenuDescription)));
-    }
-    Line::from(spans)
+    let mut text = row.primary.clone();
+    let text_base = if row.is_dir {
+        if !text.ends_with('/') {
+            text.push('/');
+        }
+        if row.selected { base } else { Role::SyntaxPath }
+    } else {
+        base
+    };
+    (lead, text, text_base)
 }
