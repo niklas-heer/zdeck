@@ -1,10 +1,23 @@
-//! Drawer overlays (`Ctrl-R` history, `Alt-C` directories): open, close,
-//! filter input, acceptance, and provider re-queries.
+//! Drawer overlays (`Ctrl-R` history, `Alt-C` directories, `Ctrl-T` files,
+//! `F2` themes): open, close, filter input, acceptance, provider re-queries,
+//! streamed file batches, and live theme preview.
 
 use super::{DIRECTORY_LIMIT, Deck, FILE_WALK_LIMIT, HISTORY_SEARCH_LIMIT};
-use crate::overlay::{OverlayAccept, OverlayState};
-use crate::proto::{Action, Effect, OverlayKind, QueryKind, QueryRequest, SourceId};
+use crate::overlay::{FileSeed, OverlayAccept, OverlayState, file_seed};
+use crate::proto::{
+    Action, ByteSpan, Effect, FileEntry, Generation, Mode, OverlayKind, QueryKind, QueryRequest,
+    SourceId,
+};
 use crate::view;
+
+/// Hint shown by the `F2` picker when the configuration lists no themes.
+const NO_THEMES_HINT: &str = "no themes available";
+/// Hint shown by the `Ctrl-T` picker when the file walk fails.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by `on_files_error`, wired in Wave 2")
+)]
+const FILE_WALK_FAILED_HINT: &str = "file walk failed";
 
 impl Deck {
     pub(super) fn on_overlay_action(&mut self, action: Action, effects: &mut Vec<Effect>) {
@@ -12,6 +25,7 @@ impl Deck {
         let Some(overlay) = self.overlay.as_mut() else {
             return;
         };
+        let previewed = overlay.selected_theme().map(str::to_owned);
         match action {
             Action::InsertChar(ch) => {
                 overlay.insert_char(ch);
@@ -35,37 +49,129 @@ impl Deck {
             Action::MenuPrev => overlay.select_prev(max),
             Action::MenuPageDown => overlay.page_down(max),
             Action::MenuPageUp => overlay.page_up(max),
-            Action::MenuAccept | Action::Submit => {
-                let kind = overlay.kind();
-                let accepted = overlay.accept();
-                self.overlay = None;
-                self.overlay_empty_hint = None;
-                match accepted {
-                    Some(OverlayAccept::ReplaceBuffer(text)) => {
-                        self.editor.set_text(text);
-                        self.on_buffer_changed(effects);
-                    }
-                    Some(OverlayAccept::SubmitCommand(command)) => {
-                        if kind == OverlayKind::Directory && !self.editor.is_empty() {
-                            self.session.restore_draft = Some(self.editor.text().to_owned());
-                        }
-                        self.submit(command, effects);
-                        return;
-                    }
-                    None => {}
+            Action::OverlayToggleMark => {
+                if !overlay.toggle_mark(max) {
+                    return;
                 }
             }
-            Action::Dismiss | Action::CancelLine => {
-                self.overlay = None;
-                self.overlay_empty_hint = None;
+            Action::MenuAccept | Action::Submit => {
+                self.accept_overlay(effects);
+                return;
             }
+            Action::Dismiss | Action::CancelLine => self.close_overlay(effects, true),
             _ => return,
+        }
+        self.preview_selected_theme(previewed.as_deref(), effects);
+        self.redraw(effects);
+    }
+
+    /// Emits [`Effect::PreviewTheme`] when the `Themes` selection moved away from `before`.
+    fn preview_selected_theme(&self, before: Option<&str>, effects: &mut Vec<Effect>) {
+        let after = self.overlay.as_ref().and_then(OverlayState::selected_theme);
+        if let Some(name) = after.filter(|name| Some(*name) != before) {
+            effects.push(Effect::PreviewTheme(name.to_owned()));
+        }
+    }
+
+    /// Accepts the highlighted overlay row, closes the overlay, and applies the result.
+    fn accept_overlay(&mut self, effects: &mut Vec<Effect>) {
+        let Some(overlay) = self.overlay.as_ref() else {
+            return;
+        };
+        let kind = overlay.kind();
+        let accepted = overlay.accept();
+        // Accepting nothing from the theme picker must not leave a preview applied.
+        self.close_overlay(effects, accepted.is_none());
+        match accepted {
+            Some(OverlayAccept::ReplaceBuffer(text)) => {
+                self.editor.set_text(text);
+                self.on_buffer_changed(effects);
+            }
+            Some(OverlayAccept::SubmitCommand(command)) => {
+                if kind == OverlayKind::Directory && !self.editor.is_empty() {
+                    self.session.restore_draft = Some(self.editor.text().to_owned());
+                }
+                self.submit(command, effects);
+                return;
+            }
+            Some(OverlayAccept::InsertAtCursor(text)) => {
+                self.insert_overlay_text(None, &text, effects);
+            }
+            Some(OverlayAccept::ReplaceSpan { span, text }) => {
+                self.insert_overlay_text(Some(span), &text, effects);
+            }
+            Some(OverlayAccept::CommitTheme(name)) => {
+                self.config.active_theme.clone_from(&name);
+                effects.push(Effect::CommitTheme(name));
+            }
+            None => {}
         }
         self.redraw(effects);
     }
 
+    /// Inserts accepted overlay text as one undoable edit, never submitting.
+    ///
+    /// With `span`, the seed word is replaced; otherwise the text goes in at the
+    /// cursor, preceded by a space when it would otherwise join the previous word.
+    /// A trailing space is added unless whitespace already follows.
+    fn insert_overlay_text(
+        &mut self,
+        span: Option<ByteSpan>,
+        text: &str,
+        effects: &mut Vec<Effect>,
+    ) {
+        let cursor = self.editor.cursor();
+        let span = span.unwrap_or(ByteSpan {
+            start: cursor,
+            end: cursor,
+        });
+        let buffer = self.editor.text();
+        let (Some(before), Some(after)) = (buffer.get(..span.start), buffer.get(span.end..)) else {
+            return;
+        };
+        let lead = span.is_empty()
+            && before
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_whitespace());
+        let trail = !after.chars().next().is_some_and(char::is_whitespace);
+        let mut insert = String::with_capacity(text.len().saturating_add(2));
+        if lead {
+            insert.push(' ');
+        }
+        insert.push_str(text);
+        if trail {
+            insert.push(' ');
+        }
+        if self.editor.replace_span(span, &insert) {
+            self.on_buffer_changed(effects);
+        }
+    }
+
+    /// Closes the open overlay, if any, and invalidates its in-flight queries.
+    ///
+    /// Closing a `Files` overlay cancels the streaming walk with
+    /// [`Effect::CancelSource`]. Closing a `Themes` overlay with `revert_theme`
+    /// restores the theme active before previewing. The generation bump drops
+    /// late provider replies so they never surface as ghost suggestions.
+    pub(super) fn close_overlay(&mut self, effects: &mut Vec<Effect>, revert_theme: bool) {
+        let Some(overlay) = self.overlay.take() else {
+            return;
+        };
+        self.overlay_empty_hint = None;
+        match overlay.kind() {
+            OverlayKind::Files => effects.push(Effect::CancelSource(SourceId::Files)),
+            OverlayKind::Themes if revert_theme => effects.push(Effect::RevertTheme),
+            OverlayKind::History | OverlayKind::Directory | OverlayKind::Themes => {}
+        }
+        self.bump_generation(effects);
+    }
+
     /// Re-issues the overlay's provider query for its edited filter text,
     /// keeping the local filter for instant feedback meanwhile.
+    ///
+    /// The `Files` and `Themes` overlays filter locally only: re-querying would
+    /// restart the file walk on every keystroke.
     pub(super) fn requery_overlay(&mut self, effects: &mut Vec<Effect>) {
         let Some((kind, query)) = self
             .overlay
@@ -74,6 +180,9 @@ impl Deck {
         else {
             return;
         };
+        if matches!(kind, OverlayKind::Files | OverlayKind::Themes) {
+            return;
+        }
         self.bump_generation(effects);
         if let Some((source, kind)) = self.overlay_query(kind, query) {
             effects.push(Effect::StartQuery(QueryRequest {
@@ -120,22 +229,24 @@ impl Deck {
     }
 
     pub(super) fn open_overlay(&mut self, kind: OverlayKind, effects: &mut Vec<Effect>) {
-        if self.size.rows < view::MIN_ROWS_FOR_DRAWER {
+        match kind {
+            OverlayKind::Files => return self.open_files_overlay(effects),
+            OverlayKind::Themes => return self.open_theme_overlay(effects),
+            OverlayKind::History | OverlayKind::Directory => {}
+        }
+        if !self.prepare_overlay(effects) {
             return;
         }
-        self.menu.close();
         let mut overlay = OverlayState::new(kind);
-        if kind == OverlayKind::History {
+        let initial = if kind == OverlayKind::History {
             overlay.set_history(self.local_history_entries());
-        }
-        let initial = match kind {
-            OverlayKind::History => self.editor.text().to_owned(),
-            OverlayKind::Directory | OverlayKind::Files | OverlayKind::Themes => String::new(),
+            self.editor.text().to_owned()
+        } else {
+            String::new()
         };
         overlay.insert_str(&initial);
         let request = self.overlay_query(kind, initial);
         self.overlay = Some(overlay);
-        self.overlay_empty_hint = None;
         self.bump_generation(effects);
         if let Some((source, query)) = request {
             effects.push(Effect::StartQuery(QueryRequest {
@@ -145,6 +256,142 @@ impl Deck {
             }));
         }
         self.redraw(effects);
+    }
+
+    /// Opens the `Ctrl-T` file picker and starts the streaming walk.
+    ///
+    /// When the word ending at the cursor looks like a path (`src/de`), the walk
+    /// starts in its directory, its file-name part becomes the filter, and the
+    /// accepted paths replace the word.
+    pub(super) fn open_files_overlay(&mut self, effects: &mut Vec<Effect>) {
+        if !self.prepare_overlay(effects) {
+            return;
+        }
+        let seeded = file_seed(self.editor.text(), self.editor.cursor())
+            .and_then(|seed| self.walk_root(&seed).map(|root| (seed, root)));
+        let root = seeded
+            .as_ref()
+            .map_or_else(|| self.last_meta.cwd.clone(), |(_, root)| root.clone());
+        self.bump_generation(effects);
+        let generation = self.generation;
+        self.overlay = Some(OverlayState::files(
+            generation,
+            seeded.as_ref().map(|(seed, _)| seed),
+        ));
+        effects.push(Effect::StartQuery(QueryRequest {
+            generation,
+            source: SourceId::Files,
+            kind: QueryKind::FileWalk {
+                root,
+                limit: FILE_WALK_LIMIT,
+            },
+        }));
+        self.redraw(effects);
+    }
+
+    /// Opens the `F2` theme picker with the active theme preselected.
+    pub(super) fn open_theme_overlay(&mut self, effects: &mut Vec<Effect>) {
+        if !self.prepare_overlay(effects) {
+            return;
+        }
+        let mut overlay =
+            OverlayState::themes(&self.config.available_themes, &self.config.active_theme);
+        if self.config.available_themes.is_empty() {
+            overlay.set_empty_hint(Some(NO_THEMES_HINT.to_owned()));
+        }
+        self.overlay = Some(overlay);
+        self.bump_generation(effects);
+        self.redraw(effects);
+    }
+
+    /// Applies one streamed `Ctrl-T` batch issued under `generation`.
+    ///
+    /// Batches match the overlay's open generation rather than the live typing
+    /// generation, so local filtering never drops the walk. Batches for a closed
+    /// or reopened picker are ignored.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Wave 2 routes `QueryData::Files` here from deck/query.rs"
+        )
+    )]
+    pub(super) fn on_files_reply(
+        &mut self,
+        generation: Generation,
+        entries: Vec<FileEntry>,
+        done: bool,
+        truncated: bool,
+        effects: &mut Vec<Effect>,
+    ) {
+        if self.session.mode() != Mode::Prompt {
+            return;
+        }
+        let Some(overlay) = self.files_overlay_for(generation) else {
+            return;
+        };
+        overlay.append_files(entries, done, truncated);
+        self.redraw(effects);
+    }
+
+    /// Stops the `Ctrl-T` loading indicator after a failed walk and explains the empty list.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Wave 2 routes `SourceId::Files` errors here from deck/query.rs"
+        )
+    )]
+    pub(super) fn on_files_error(&mut self, generation: Generation, effects: &mut Vec<Effect>) {
+        let Some(overlay) = self.files_overlay_for(generation) else {
+            return;
+        };
+        overlay.finish_loading();
+        overlay.set_empty_hint(Some(FILE_WALK_FAILED_HINT.to_owned()));
+        self.redraw_if_prompt(effects);
+    }
+
+    /// Returns the open `Files` overlay when its walk was issued under `generation`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Wave 2 wires the file reply handlers above")
+    )]
+    fn files_overlay_for(&mut self, generation: Generation) -> Option<&mut OverlayState> {
+        self.overlay.as_mut().filter(|overlay| {
+            overlay.kind() == OverlayKind::Files && overlay.open_generation() == generation
+        })
+    }
+
+    /// Closes the completion menu and any open overlay before opening a new one.
+    ///
+    /// Returns `false` when the terminal is too short to show a drawer.
+    fn prepare_overlay(&mut self, effects: &mut Vec<Effect>) -> bool {
+        if self.size.rows < view::MIN_ROWS_FOR_DRAWER {
+            return false;
+        }
+        self.close_overlay(effects, true);
+        self.menu.close();
+        self.overlay_empty_hint = None;
+        true
+    }
+
+    /// Resolves a seed's typed root against the shell's working directory and home.
+    ///
+    /// Returns `None` for `~/` roots when the home directory is unknown.
+    fn walk_root(&self, seed: &FileSeed) -> Option<String> {
+        let cwd = self.last_meta.cwd.as_str();
+        let root = seed.root.as_str();
+        if root.is_empty() {
+            return Some(cwd.to_owned());
+        }
+        if root.starts_with('/') {
+            return Some(root.to_owned());
+        }
+        if let Some(rest) = root.strip_prefix('~') {
+            let home = self.config.home.as_deref()?;
+            return Some(format!("{}{rest}", home.trim_end_matches('/')));
+        }
+        Some(format!("{}/{root}", cwd.trim_end_matches('/')))
     }
 
     /// Converts local Zsh/session history into deduplicated newest-first overlay entries.
@@ -163,5 +410,263 @@ impl Deck {
             }
         }
         entries
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{DeckConfig, Event, Seq, ShellFrame, ShellMeta, Size};
+
+    const NONCE: &str = "3f2a9c1e7b6d4058a1c2e3f4a5b6c7d8";
+
+    fn marker(body: &str) -> Vec<u8> {
+        format!("\x1b]7734;{NONCE};{body}\x07").into_bytes()
+    }
+
+    fn booted(config: DeckConfig) -> Deck {
+        let config = DeckConfig {
+            session_nonce: NONCE.into(),
+            show_info_panel: false,
+            home: Some("/home/me".into()),
+            ..config
+        };
+        let mut deck = Deck::new(config, Size::new(80, 24));
+        let mut fx = Vec::new();
+        deck.handle(
+            Event::Shell(ShellFrame::State(ShellMeta {
+                seq: Seq(1),
+                cwd: "/home/me/work".into(),
+                ..ShellMeta::default()
+            })),
+            &mut fx,
+        );
+        deck.handle(Event::Pty(marker("end;1;0;1000.000000")), &mut fx);
+        deck.handle(Event::Pty(marker("ready;1")), &mut fx);
+        deck.handle(
+            Event::Shell(ShellFrame::Sync {
+                typeahead: Vec::new(),
+            }),
+            &mut fx,
+        );
+        deck.handle(Event::Stdin(b"\x1b[5;1R".to_vec()), &mut fx);
+        assert_eq!(deck.mode(), Mode::Prompt);
+        deck
+    }
+
+    fn act(deck: &mut Deck, action: Action) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        deck.on_overlay_action(action, &mut fx);
+        fx
+    }
+
+    fn typed(deck: &mut Deck, text: &str) -> Vec<Effect> {
+        text.chars()
+            .flat_map(|ch| act(deck, Action::InsertChar(ch)))
+            .collect()
+    }
+
+    fn file(path: &str) -> FileEntry {
+        FileEntry {
+            path: path.into(),
+            is_dir: false,
+        }
+    }
+
+    fn file_walks(fx: &[Effect]) -> Vec<(Generation, String)> {
+        fx.iter()
+            .filter_map(|effect| match effect {
+                Effect::StartQuery(QueryRequest {
+                    generation,
+                    kind: QueryKind::FileWalk { root, .. },
+                    ..
+                }) => Some((*generation, root.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn open_files(deck: &mut Deck) -> (Generation, String) {
+        let mut fx = Vec::new();
+        deck.open_files_overlay(&mut fx);
+        let walks = file_walks(&fx);
+        assert_eq!(walks.len(), 1);
+        walks[0].clone()
+    }
+
+    fn reply(deck: &mut Deck, generation: Generation, paths: &[&str], done: bool) {
+        let mut fx = Vec::new();
+        let entries = paths.iter().map(|p| file(p)).collect();
+        deck.on_files_reply(generation, entries, done, false, &mut fx);
+    }
+
+    fn themes_config() -> DeckConfig {
+        DeckConfig {
+            available_themes: vec![
+                ("nord".into(), "cool".into()),
+                ("dracula".into(), "dark".into()),
+                ("solarized".into(), "light".into()),
+            ],
+            active_theme: "dracula".into(),
+            ..DeckConfig::default()
+        }
+    }
+
+    #[test]
+    fn files_overlay_walks_cwd_and_filters_locally_while_streaming() {
+        let mut deck = booted(DeckConfig::default());
+        let (generation, root) = open_files(&mut deck);
+        assert_eq!(root, "/home/me/work");
+        assert_eq!(deck.overlay().unwrap().open_generation(), generation);
+
+        let fx = typed(&mut deck, "ma");
+        assert!(
+            file_walks(&fx).is_empty(),
+            "typing must not restart the walk"
+        );
+        assert!(!fx.iter().any(|e| matches!(e, Effect::CancelQueries { .. })));
+
+        reply(&mut deck, generation, &["src/main.rs", "README.md"], false);
+        reply(
+            &mut deck,
+            Generation(generation.0.wrapping_sub(1)),
+            &["stale.ma"],
+            true,
+        );
+        reply(&mut deck, generation, &["Makefile"], true);
+        let overlay = deck.overlay().unwrap();
+        assert_eq!(overlay.file_entries().len(), 3);
+        assert!(!overlay.is_loading());
+    }
+
+    #[test]
+    fn files_overlay_close_cancels_the_walk_and_ignores_late_batches() {
+        let mut deck = booted(DeckConfig::default());
+        let (generation, _) = open_files(&mut deck);
+        let fx = act(&mut deck, Action::Dismiss);
+        assert!(fx.contains(&Effect::CancelSource(SourceId::Files)));
+        assert!(deck.overlay().is_none());
+        reply(&mut deck, generation, &["late.rs"], true);
+        assert!(deck.overlay().is_none());
+    }
+
+    #[test]
+    fn files_overlay_accept_inserts_quoted_path_without_submitting() {
+        let mut deck = booted(DeckConfig::default());
+        deck.editor.set_text("rm");
+        let (generation, _) = open_files(&mut deck);
+        reply(&mut deck, generation, &["-rf", "my file"], true);
+        let fx = act(&mut deck, Action::Submit);
+        assert!(fx.contains(&Effect::CancelSource(SourceId::Files)));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::SendShell(_))));
+        assert_eq!(deck.editor.text(), "rm ./-rf ");
+        assert_eq!(deck.mode(), Mode::Prompt);
+        assert!(deck.editor.undo());
+        assert_eq!(deck.editor.text(), "rm");
+    }
+
+    #[test]
+    fn files_overlay_inserts_marked_paths_joined_by_spaces() {
+        let mut deck = booted(DeckConfig::default());
+        deck.editor.set_text("cat ");
+        let (generation, _) = open_files(&mut deck);
+        reply(&mut deck, generation, &["b.txt", "a b.txt", "c.txt"], true);
+        typed(&mut deck, "txt");
+        // Ranked shorter-first: b.txt, c.txt, a b.txt.
+        act(&mut deck, Action::OverlayToggleMark);
+        act(&mut deck, Action::MenuNext);
+        act(&mut deck, Action::OverlayToggleMark);
+        act(&mut deck, Action::Submit);
+        assert_eq!(deck.editor.text(), "cat 'a b.txt' b.txt ");
+    }
+
+    #[test]
+    fn files_overlay_seeded_from_path_prefix_replaces_the_word() {
+        let mut deck = booted(DeckConfig::default());
+        deck.editor.set_text("vim src/de");
+        let (generation, root) = open_files(&mut deck);
+        assert_eq!(root, "/home/me/work/src/");
+        assert_eq!(deck.overlay().unwrap().query(), "de");
+        reply(&mut deck, generation, &["deck.rs", "lib.rs"], true);
+        act(&mut deck, Action::Submit);
+        assert_eq!(deck.editor.text(), "vim src/deck.rs ");
+
+        deck.editor.set_text("ls ~/Doc");
+        let (_, root) = open_files(&mut deck);
+        assert_eq!(root, "/home/me/");
+    }
+
+    #[test]
+    fn files_walk_error_stops_loading_with_a_hint() {
+        let mut deck = booted(DeckConfig::default());
+        let (generation, _) = open_files(&mut deck);
+        let mut fx = Vec::new();
+        deck.on_files_error(generation, &mut fx);
+        let overlay = deck.overlay().unwrap();
+        assert!(!overlay.is_loading());
+        assert_eq!(overlay.empty_hint(), Some(FILE_WALK_FAILED_HINT));
+    }
+
+    #[test]
+    fn theme_overlay_previews_commits_and_reverts() {
+        let mut deck = booted(themes_config());
+        let mut fx = Vec::new();
+        deck.open_theme_overlay(&mut fx);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::StartQuery(_))));
+        assert_eq!(deck.overlay().unwrap().selected_theme(), Some("dracula"));
+
+        let fx = act(&mut deck, Action::MenuNext);
+        assert!(fx.contains(&Effect::PreviewTheme("solarized".into())));
+        let fx = act(&mut deck, Action::Submit);
+        assert!(fx.contains(&Effect::CommitTheme("solarized".into())));
+        assert!(!fx.contains(&Effect::RevertTheme));
+        assert_eq!(deck.config.active_theme, "solarized");
+
+        let mut fx = Vec::new();
+        deck.open_theme_overlay(&mut fx);
+        assert_eq!(deck.overlay().unwrap().selected_theme(), Some("solarized"));
+        act(&mut deck, Action::MenuPrev);
+        let fx = act(&mut deck, Action::Dismiss);
+        assert_eq!(fx.first(), Some(&Effect::RevertTheme));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::CommitTheme(_))));
+    }
+
+    #[test]
+    fn theme_overlay_previews_on_filter_and_reverts_on_empty_accept() {
+        let mut deck = booted(themes_config());
+        let mut fx = Vec::new();
+        deck.open_theme_overlay(&mut fx);
+        let fx = typed(&mut deck, "nor");
+        assert_eq!(
+            fx.iter()
+                .filter(|e| matches!(e, Effect::PreviewTheme(_)))
+                .collect::<Vec<_>>(),
+            vec![&Effect::PreviewTheme("nord".into())]
+        );
+        typed(&mut deck, "zzz");
+        let fx = act(&mut deck, Action::Submit);
+        assert!(fx.contains(&Effect::RevertTheme));
+        assert!(deck.overlay().is_none());
+    }
+
+    #[test]
+    fn empty_theme_list_shows_a_hint() {
+        let mut deck = booted(DeckConfig::default());
+        let mut fx = Vec::new();
+        deck.open_theme_overlay(&mut fx);
+        assert_eq!(deck.overlay().unwrap().empty_hint(), Some(NO_THEMES_HINT));
+    }
+
+    #[test]
+    fn closing_history_overlay_bumps_generation() {
+        let mut deck = booted(DeckConfig::default());
+        let mut fx = Vec::new();
+        deck.open_overlay(OverlayKind::History, &mut fx);
+        let before = deck.generation;
+        let fx = act(&mut deck, Action::Dismiss);
+        assert!(deck.generation > before);
+        assert!(fx.contains(&Effect::CancelQueries {
+            before: deck.generation
+        }));
     }
 }
