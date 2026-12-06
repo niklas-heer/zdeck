@@ -410,12 +410,17 @@ impl Deck {
             self.session.boot_timer_armed = false;
             effects.push(Effect::CancelTimer(TimerId::BOOT_TIMEOUT));
         }
-        self.last_duration_ms = self
-            .session
-            .command_start
-            .take()
-            .map(|start| at.saturating_since(start).as_millis());
-        self.last_exit = exit_code;
+        let was_abort = std::mem::replace(&mut self.session.awaiting_abort_end, false);
+        if was_abort {
+            self.session.command_start = None;
+        } else {
+            self.last_duration_ms = self
+                .session
+                .command_start
+                .take()
+                .map(|start| at.saturating_since(start).as_millis());
+            self.last_exit = exit_code;
+        }
 
         let resets = self.scanner.reset_leaked_modes();
         if !resets.is_empty() {
@@ -425,9 +430,11 @@ impl Deck {
             effects.push(Effect::WriteTerminal(PARTIAL_LINE_FIX.to_vec()));
             self.column.reset();
         }
-        effects.push(Effect::WriteTerminal(term::osc133_command_finished(
-            exit_code,
-        )));
+        if !was_abort {
+            effects.push(Effect::WriteTerminal(term::osc133_command_finished(
+                exit_code,
+            )));
+        }
         if !self.last_meta.cwd.is_empty() {
             effects.push(Effect::WriteTerminal(term::osc7_cwd(
                 "",
@@ -450,21 +457,18 @@ impl Deck {
         }
     }
 
-    /// Zsh judged the submitted line incomplete (`PS2`): take it back.
+    /// Zsh judged the submitted line incomplete (`PS2`): abort `PS2` and wait
+    /// for Zsh's `end` + `ready` handshake before restoring the multiline buffer
+    /// and replaying any held stdin, so a queued Enter can never race `Abort`.
     fn on_continuation(&mut self, effects: &mut Vec<Effect>) {
-        effects.push(Effect::SendShell(ShellRequest::Abort));
+        if self.session.awaiting_abort_end {
+            return;
+        }
         let mut text = std::mem::take(&mut self.session.submitted_text);
         text.push('\n');
-        self.editor.reset();
-        self.editor.set_text(text);
-        self.session.set_mode(Mode::Prompt);
-        effects.push(Effect::WriteTerminal(BRACKETED_PASTE_ON.to_vec()));
-        self.open_viewport(effects);
-        let held = self.session.take_held();
-        if !held.is_empty() {
-            let out = self.decoder.feed(&held);
-            self.on_decoded(out, effects);
-        }
+        self.session.restore_after_abort = Some(text);
+        self.session.awaiting_abort_end = true;
+        effects.push(Effect::SendShell(ShellRequest::Abort));
     }
 
     // ------------------------------------------------------------------
@@ -505,6 +509,10 @@ impl Deck {
             col: 0,
         };
         self.cursor_anchor = Some(pos.unwrap_or(bottom));
+        if let Some(restored) = self.session.restore_after_abort.take() {
+            self.editor.reset();
+            self.editor.set_text(restored);
+        }
         self.session.set_mode(Mode::Prompt);
         effects.push(Effect::WriteTerminal(term::osc133_prompt_start().to_vec()));
         effects.push(Effect::WriteTerminal(BRACKETED_PASTE_ON.to_vec()));
@@ -561,6 +569,9 @@ impl Deck {
 
     fn on_resize(&mut self, size: Size, effects: &mut Vec<Effect>) {
         self.size = size;
+        if size.rows < view::MIN_ROWS_FOR_DRAWER {
+            self.overlay = None;
+        }
         effects.push(Effect::ResizePty(size));
         self.redraw_if_prompt(effects);
     }
@@ -1000,6 +1011,9 @@ impl Deck {
     }
 
     fn open_overlay(&mut self, kind: OverlayKind, effects: &mut Vec<Effect>) {
+        if self.size.rows < view::MIN_ROWS_FOR_DRAWER {
+            return;
+        }
         self.menu.close();
         let mut overlay = OverlayState::new(kind);
         let query = match kind {

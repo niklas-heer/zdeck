@@ -732,17 +732,19 @@ fn continuation_aborts_ps2_and_restores_buffer() {
     assert_eq!(h.deck.submitted_text(), "echo hi");
     let fx = h.pty(&marker(NONCE, "cont"));
     assert!(has(&fx, &Effect::SendShell(ShellRequest::Abort)));
+    assert_eq!(h.deck.mode(), Mode::Submitting);
+
+    // Zsh aborts PS2 and runs precmd (`end` + `ready`), then Deck syncs and
+    // restores the multiline buffer without losing held input or racing.
+    h.seq = 9;
+    h.sync(1, "5.0", b"");
+    let fx = h.stdin(b"\x1b[4;1R");
     assert_eq!(h.deck.mode(), Mode::Prompt);
     assert_eq!(h.deck.editor_text(), "echo hi\n");
     assert!(
         fx.iter()
             .any(|e| matches!(e, Effect::Present(PresentOp::Open { .. })))
     );
-    // The abort's `precmd` cycle never disturbs the restored buffer.
-    h.pty(&end(9, 1, "5.0"));
-    h.pty(&ready(9));
-    assert_eq!(h.deck.mode(), Mode::Prompt);
-    assert_eq!(h.deck.editor_text(), "echo hi\n");
 }
 
 // ---------------------------------------------------------------------------

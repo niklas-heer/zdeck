@@ -11,10 +11,12 @@ pub use transcript::format_committed_lines;
 use crate::proto::{DeckConfig, DrawerView, EditorView, Mode, Size, StatusView, ViewModel};
 
 /// Terminals shorter than this lose their drawer so the editor stays usable.
-const MIN_ROWS_FOR_DRAWER: u16 = 6;
-/// Rows reserved for the contextual info panel when shown on its own.
+pub const MIN_ROWS_FOR_DRAWER: u16 = 6;
+/// Top and bottom border rows drawn by bordered drawer widgets (`menu`, `info`, `overlay`).
+const DRAWER_BORDER_ROWS: u16 = 2;
+/// Inner content rows reserved for the contextual info panel when shown on its own.
 const INFO_PANEL_ROWS: u16 = 3;
-/// Rows reserved for the search input line above an overlay's results.
+/// Inner row reserved for the search input line above an overlay's results.
 const OVERLAY_HEADER_ROWS: u16 = 1;
 
 /// Computes a safe inline viewport height that never exceeds `size.rows.saturating_sub(1).max(1)`.
@@ -46,18 +48,48 @@ pub fn empty_view(mode: Mode, size: Size, config: &DeckConfig) -> ViewModel {
     }
 }
 
-/// Returns how many viewport rows a drawer occupies below the editor.
+/// Returns how many viewport rows a drawer occupies below the editor,
+/// including top/bottom widget borders and completion group headers.
 ///
-/// Completion and overlay lists are capped at `config.max_menu_rows`.
+/// Completion and overlay lists are capped at `config.max_menu_rows` candidate
+/// rows before adding border/header overhead.
 #[must_use]
 pub fn drawer_rows(drawer: &DrawerView, config: &DeckConfig) -> u16 {
     match drawer {
         DrawerView::None => 0,
-        DrawerView::Completion { menu, .. } => capped_rows(menu.rows.len(), config.max_menu_rows),
-        DrawerView::InfoOnly(_) => INFO_PANEL_ROWS,
-        DrawerView::Overlay(overlay) => OVERLAY_HEADER_ROWS
-            .saturating_add(capped_rows(overlay.rows.len(), config.max_menu_rows)),
+        DrawerView::Completion { menu, .. } => {
+            if menu.rows.is_empty() {
+                return 0;
+            }
+            let candidates = capped_rows(menu.rows.len(), config.max_menu_rows);
+            let headers = count_group_headers(&menu.rows, usize::from(candidates));
+            DRAWER_BORDER_ROWS
+                .saturating_add(candidates)
+                .saturating_add(headers)
+        }
+        DrawerView::InfoOnly(_) => DRAWER_BORDER_ROWS.saturating_add(INFO_PANEL_ROWS),
+        DrawerView::Overlay(overlay) => {
+            let entries = capped_rows(overlay.rows.len(), config.max_menu_rows).max(1);
+            DRAWER_BORDER_ROWS
+                .saturating_add(OVERLAY_HEADER_ROWS)
+                .saturating_add(entries)
+        }
     }
+}
+
+fn count_group_headers(rows: &[crate::proto::MenuRowView], limit: usize) -> u16 {
+    let mut count = 0_u16;
+    let mut last_group: Option<&str> = None;
+    for row in rows.iter().take(limit) {
+        if let Some(group) = row.group.as_deref()
+            && !group.is_empty()
+            && last_group != Some(group)
+        {
+            count = count.saturating_add(1);
+            last_group = Some(group);
+        }
+    }
+    count
 }
 
 /// Assembles a complete [`ViewModel`] and derives its `desired_height`.

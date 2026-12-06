@@ -113,8 +113,11 @@ fn two_thousand_seeds_hold_every_invariant() {
         failures.len(),
         failures.join("\n")
     );
-    println!("{} seeds hit known core bugs: {known:?}", known.len());
-    assert!(known.len() < usize::try_from(SEEDS / 10).unwrap());
+    assert!(
+        known.is_empty(),
+        "{} of {SEEDS} seeds hit known core bugs: {known:?}",
+        known.len()
+    );
     // The quiescent-prompt check (I9) must actually apply to most seeds.
     assert!(
         prompts_verified > SEEDS / 2,
@@ -420,7 +423,6 @@ fn menu_order_is_independent_of_provider_arrival_order() {
 /// the overlay opens with `view().drawer == DrawerView::None`, yet it still
 /// captures every keystroke, so the user types into an invisible modal.
 #[test]
-#[ignore = "bug: Ctrl-R/Alt-C overlay captures keys but is not rendered on short terminals (20x4)"]
 fn bug_overlay_invisible_on_short_terminal() {
     for key in [Key::AltC, Key::CtrlR] {
         let config = ScenarioConfig {
@@ -432,14 +434,11 @@ fn bug_overlay_invisible_on_short_terminal() {
     }
 }
 
-/// Found by seed 990 (minimized by `ddmin` from the generated workload):
-/// typed-ahead Enter replayed right after a `cont` marker re-submits before
-/// Zsh processed the `Abort`; the `Abort`'s `end` marker ends the new
-/// submission early, the deck returns to `Prompt` while Zsh is still at
-/// `PS2`, and the next command (`echo busy`) is bounced back as
-/// `"echo busy\nls"` instead of running.
+/// Regression for seed 990 (minimized by `ddmin` from the generated workload):
+/// typed-ahead Enter held across a `cont` marker used to re-submit before Zsh
+/// processed `Abort`, desyncing the deck (`Prompt`) from Zsh (`PS2`) and
+/// dropping subsequent commands.
 #[test]
-#[ignore = "bug: held Enter replayed after a cont marker races the Abort; deck desyncs from Zsh at PS2"]
 fn bug_continuation_abort_race_drops_next_command() {
     let scenario = generate(990);
     let actions = vec![
@@ -450,15 +449,21 @@ fn bug_continuation_abort_race_drops_next_command() {
             command: "echo busy".into(),
             typeahead: "ls".into(),
         },
+        Action::Key(Key::CtrlC),
+        Action::Command("echo recovered".into()),
     ];
     let out = run_actions(990, &scenario.config, &actions);
     out.result.unwrap();
+    assert_eq!(out.world.deck.mode(), Mode::Prompt);
+    assert_eq!(out.world.zsh.phase(), zdeck_sim::fake_zsh::ZshPhase::Prompt);
     assert!(
         out.world
             .zsh
             .commands_run()
             .iter()
-            .any(|c| c == "echo busy")
+            .any(|c| c == "echo recovered"),
+        "expected recovery command to run, got {:?}",
+        out.world.zsh.commands_run()
     );
 }
 

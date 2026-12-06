@@ -12,7 +12,6 @@ description = "Real-Zsh outer PTY end-to-end test suite for zdeck"
 portable-pty.workspace = true
 tempfile.workspace = true
 vt100.workspace = true
-zdeck-core.workspace = true
 
 [lints]
 workspace = true

@@ -346,7 +346,6 @@ fn e10_tab_completion_shows_candidates_without_corruption() {
 }
 
 #[test]
-#[ignore = "bug: completion drawer height omits the menu's 2 border rows, clipping candidates"]
 fn e10_completion_menu_shows_every_candidate() {
     let s = boot_with_completion_menu();
     s.wait_for_screen_contains("alpha_one.txt", T).unwrap();
@@ -397,17 +396,25 @@ fn looks_like_nonce(word: &str) -> bool {
 
 #[test]
 fn e12_child_environment_and_fds_are_isolated() {
+    let inherited: std::collections::HashMap<String, String> = std::env::vars().collect();
     let s = boot_default();
     run(&s, "env > env.txt; ls -l /proc/self/fd > fds.txt");
     let env = fs::read_to_string(s.home().join("env.txt")).unwrap();
     for line in env.lines() {
-        assert!(!line.contains("NONCE"), "nonce variable leaked: {line}");
-        let value = line.split_once('=').map_or("", |(_, value)| value);
+        let (key, value) = line.split_once('=').unwrap_or((line, ""));
+        assert!(
+            !key.contains("NONCE") && !key.starts_with("__zdeck"),
+            "nonce variable leaked: {line}"
+        );
+        // Ignore unchanged env entries inherited from the host test runner (e.g. hex paths in PATH).
+        if inherited.get(key).map(String::as_str) == Some(value) {
+            continue;
+        }
         assert!(
             !value
                 .split(|c: char| !c.is_ascii_alphanumeric())
                 .any(looks_like_nonce),
-            "nonce-shaped value leaked: {line}"
+            "nonce-shaped value leaked in new/modified env var: {line}"
         );
     }
     let fds = fs::read_to_string(s.home().join("fds.txt")).unwrap();

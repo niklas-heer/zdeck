@@ -36,6 +36,12 @@ pub struct Session {
     pub names_stamp_requested: Option<u64>,
     /// Text of the last submitted command line.
     pub submitted_text: String,
+    /// Whether `ShellRequest::Abort` is in flight for a `PS2` continuation and
+    /// we are waiting for its `precmd` `end` marker before reopening `Prompt`.
+    pub awaiting_abort_end: bool,
+    /// Multiline buffer (`submitted_text + "\n"`) to restore once the `Abort`
+    /// cycle finishes and `Prompt` reopens.
+    pub restore_after_abort: Option<String>,
 }
 
 impl Session {

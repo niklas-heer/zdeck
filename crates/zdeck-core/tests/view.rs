@@ -392,11 +392,14 @@ fn drawer_rows_respect_max_menu_rows() {
         ..DeckConfig::default()
     };
     assert_eq!(drawer_rows(&DrawerView::None, &config), 0);
-    assert_eq!(drawer_rows(&completion_drawer(10), &config), 4);
-    assert_eq!(drawer_rows(&overlay_drawer(10), &config), 5);
+    // 2 border rows + 4 capped candidate rows.
+    assert_eq!(drawer_rows(&completion_drawer(10), &config), 6);
+    // 2 border rows + 1 search header row + 4 capped overlay rows.
+    assert_eq!(drawer_rows(&overlay_drawer(10), &config), 7);
+    // 2 border rows + 3 info panel content rows.
     assert_eq!(
         drawer_rows(&DrawerView::InfoOnly(InfoView::default()), &config),
-        3
+        5
     );
 }
 
