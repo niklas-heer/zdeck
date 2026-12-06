@@ -3,6 +3,8 @@
 //! `zdeck-cli` is a binary crate, so the two modules under test are compiled
 //! into this test crate directly from their source files.
 
+#![allow(clippy::expect_used)]
+
 // The test crate uses only part of each module; the rest is exercised by the binary.
 #[allow(dead_code)]
 #[path = "../src/config.rs"]
@@ -18,10 +20,16 @@ use config::{
     CobraSetting, ConfigError, FileConfig, ThemeEnv, UpKeySetting, build_theme, icon_mode_for,
     path_from_env, truecolor_from, utf8_locale,
 };
-use doctor::{Check, DoctorReport, Status};
+use doctor::{
+    Check, DoctorReport, ShellProbe, Status, active_shell_check, alternate_shell_check,
+    bash_features_check, bash_summary, bashrc_loads_blesh, blesh_check, newer_bash_hint,
+    shell_setting_check, source_label,
+};
 use std::ffi::{OsStr, OsString};
+use std::process::{Command, Output};
 use zdeck_core::{DeckConfig, Micros, UpKeyMode};
 use zdeck_providers::cobra::CobraMode;
+use zdeck_shell::{BashCapabilities, BashVersion, ResolvedShell, ShellKind, ShellSource};
 use zdeck_tui::Theme;
 use zdeck_tui::icons::IconMode;
 
@@ -380,9 +388,10 @@ fn session_themes_downgrade_without_truecolor() {
 
 #[test]
 fn doctor_reports_the_v0_2_settings() {
-    let report = DoctorReport::collect();
+    let report = DoctorReport::collect(&ResolvedShell::default_zsh());
     for name in [
         "theme",
+        "shell",
         "up_key_mode",
         "icons",
         "cobra_complete",
@@ -398,7 +407,7 @@ fn doctor_reports_the_v0_2_settings() {
 
 #[test]
 fn collect_detects_local_zsh() {
-    let report = DoctorReport::collect();
+    let report = DoctorReport::collect(&ResolvedShell::default_zsh());
     let zsh = report
         .checks
         .iter()
@@ -406,12 +415,19 @@ fn collect_detects_local_zsh() {
         .expect("zsh check present");
     assert!(zsh.required);
     assert_eq!(zsh.status, Status::Ok, "zsh detail: {}", zsh.detail);
-    assert!(zsh.detail.starts_with(|c: char| c.is_ascii_digit()));
+    assert!(zsh.detail.starts_with("zsh "), "{}", zsh.detail);
+    assert!(zsh.detail.ends_with("[source: default]"), "{}", zsh.detail);
+    let bash = report
+        .checks
+        .iter()
+        .find(|check| check.name == "bash")
+        .expect("optional bash check present");
+    assert!(!bash.required, "bash is optional while zsh is active");
 }
 
 #[test]
 fn collect_renders_without_panicking() {
-    let report = DoctorReport::collect();
+    let report = DoctorReport::collect(&ResolvedShell::default_zsh());
     let text = report.render_text();
     assert!(text.starts_with("zdeck doctor"));
     assert!(text.contains("zsh"));
@@ -477,4 +493,328 @@ fn config_path_is_absolute_when_derived() {
     if let Some(path) = FileConfig::default_path() {
         assert!(Path::new(&path).is_absolute());
     }
+}
+
+const fn caps(major: u32, minor: u32, patch: u32) -> BashCapabilities {
+    BashCapabilities::for_version(BashVersion::new(major, minor, patch))
+}
+
+fn bash_shell(path: &str, source: ShellSource) -> ResolvedShell {
+    ResolvedShell {
+        kind: ShellKind::Bash,
+        path: PathBuf::from(path),
+        source,
+    }
+}
+
+#[test]
+fn bash_version_lines_parse_into_tiers() {
+    let probe = ShellProbe::from_version_line(
+        ShellKind::Bash,
+        "GNU bash, version 5.3.20(1)-release (x86_64-pc-linux-gnu)",
+    );
+    assert_eq!(probe, ShellProbe::Bash(caps(5, 3, 20)));
+    assert_eq!(
+        bash_summary(&caps(5, 3, 20)),
+        "GNU bash 5.3.20 (tier 4: full)"
+    );
+    assert_eq!(
+        bash_summary(&caps(3, 2, 57)),
+        "GNU bash 3.2.57 (tier 1: basic)"
+    );
+    assert_eq!(
+        bash_summary(&caps(4, 4, 23)),
+        "GNU bash 4.4.23 (tier 2: typeahead recovery)"
+    );
+    assert_eq!(
+        ShellProbe::from_version_line(ShellKind::Zsh, "zsh 5.9 (x86_64-pc-linux-gnu)"),
+        ShellProbe::Zsh("5.9".to_owned())
+    );
+    assert_eq!(
+        ShellProbe::from_version_line(ShellKind::Bash, "not a version"),
+        ShellProbe::Unrecognized("not a version".to_owned())
+    );
+}
+
+#[test]
+fn source_labels_name_every_origin() {
+    assert_eq!(source_label(ShellSource::Flag), "flag");
+    assert_eq!(source_label(ShellSource::Config), "config");
+    assert_eq!(source_label(ShellSource::EnvShell), "$SHELL");
+    assert_eq!(source_label(ShellSource::Default), "default");
+}
+
+#[test]
+fn bash_3_2_is_healthy_and_lists_what_it_lacks() {
+    let shell = bash_shell("/bin/bash", ShellSource::EnvShell);
+    let old = caps(3, 2, 57);
+    let active = active_shell_check(&shell, &ShellProbe::Bash(old));
+    assert_eq!(active.name, "bash");
+    assert!(active.required);
+    assert_eq!(active.status, Status::Ok);
+    assert_eq!(
+        active.detail,
+        "GNU bash 3.2.57 (tier 1: basic) at /bin/bash [source: $SHELL]"
+    );
+    let features = bash_features_check(&old, None).expect("tier 1 lacks features");
+    assert!(!features.required);
+    assert_eq!(features.status, Status::Ok);
+    assert_eq!(features.detail, old.missing_notes().join("; "));
+    assert!(
+        features.detail.contains("needs bash 4.3+"),
+        "{}",
+        features.detail
+    );
+    assert!(
+        features.detail.contains("needs bash 5.1+"),
+        "{}",
+        features.detail
+    );
+
+    let report = DoctorReport {
+        checks: vec![active, features],
+    };
+    assert!(report.is_healthy());
+    let text = report.render_text();
+    assert!(text.contains("GNU bash 3.2.57 (tier 1: basic)"), "{text}");
+    assert!(text.contains("bash features"), "{text}");
+    assert!(text.contains("result: ok"), "{text}");
+    let json = report.render_json();
+    assert!(json.starts_with("{\"healthy\":true,"), "{json}");
+    assert!(
+        json.contains(r#""name":"bash","status":"ok","required":true"#),
+        "{json}"
+    );
+    assert!(json.contains("(tier 1: basic)"), "{json}");
+    assert!(json.contains(r#""name":"bash features""#), "{json}");
+    assert!(!json.contains('\n'), "single-line JSON");
+}
+
+#[test]
+fn bash_5_3_is_full_tier_with_no_feature_notes() {
+    let shell = bash_shell("/usr/bin/bash", ShellSource::Flag);
+    let new = caps(5, 3, 20);
+    let active = active_shell_check(&shell, &ShellProbe::Bash(new));
+    assert_eq!(active.status, Status::Ok);
+    assert_eq!(
+        active.detail,
+        "GNU bash 5.3.20 (tier 4: full) at /usr/bin/bash [source: flag]"
+    );
+    assert_eq!(bash_features_check(&new, None), None);
+    let report = DoctorReport {
+        checks: vec![active],
+    };
+    assert!(report.render_json().contains("(tier 4: full)"));
+}
+
+#[test]
+fn bash_older_than_3_2_is_unhealthy() {
+    let shell = bash_shell("/opt/old/bash", ShellSource::Config);
+    let active = active_shell_check(&shell, &ShellProbe::Bash(caps(3, 1, 17)));
+    assert_eq!(active.status, Status::Warn);
+    assert!(
+        active.detail.contains("needs bash 3.2+"),
+        "{}",
+        active.detail
+    );
+    let report = DoctorReport {
+        checks: vec![active],
+    };
+    assert!(!report.is_healthy());
+    assert!(report.render_text().contains("required dependency missing"));
+}
+
+#[test]
+fn missing_selected_shell_is_unhealthy() {
+    let shell = bash_shell("/nonexistent/bash", ShellSource::Flag);
+    let active = active_shell_check(&shell, &ShellProbe::NotFound);
+    assert_eq!(active.status, Status::Missing);
+    assert!(active.required);
+    assert!(
+        active.detail.starts_with("/nonexistent/bash not found;"),
+        "{}",
+        active.detail
+    );
+    let zsh = active_shell_check(&ResolvedShell::default_zsh(), &ShellProbe::NotFound);
+    assert!(
+        zsh.detail.starts_with("zsh not found on PATH"),
+        "{}",
+        zsh.detail
+    );
+}
+
+#[test]
+fn zsh_active_reports_bash_as_optional_with_its_tier() {
+    let zsh = active_shell_check(
+        &ResolvedShell::default_zsh(),
+        &ShellProbe::Zsh("5.9".to_owned()),
+    );
+    assert_eq!(zsh.status, Status::Ok);
+    assert!(zsh.detail.starts_with("zsh 5.9 at "), "{}", zsh.detail);
+    assert!(zsh.detail.ends_with("[source: default]"), "{}", zsh.detail);
+    let bash = alternate_shell_check(ShellKind::Bash, &ShellProbe::Bash(caps(5, 2, 21)));
+    assert!(!bash.required);
+    assert_eq!(bash.status, Status::Ok);
+    assert_eq!(
+        bash.detail,
+        "GNU bash 5.2.21 (tier 4: full) (optional; select with --shell bash)"
+    );
+    let missing = alternate_shell_check(ShellKind::Zsh, &ShellProbe::NotFound);
+    assert_eq!(missing.status, Status::Missing);
+    assert_eq!(missing.detail, "not found on PATH (optional)");
+    let report = DoctorReport {
+        checks: vec![zsh, bash, missing],
+    };
+    assert!(report.is_healthy(), "an absent alternate shell is fine");
+}
+
+#[test]
+fn shell_setting_reports_config_and_active_shell() {
+    let shell = bash_shell("bash", ShellSource::Config);
+    let check = shell_setting_check(Some("bash"), &shell);
+    assert_eq!(check.name, "shell");
+    assert_eq!(check.status, Status::Ok);
+    assert_eq!(check.detail, "\"bash\"; using bash [source: config]");
+    let unset = shell_setting_check(None, &ResolvedShell::default_zsh());
+    assert_eq!(unset.detail, "not set; using zsh [source: default]");
+    let invalid = shell_setting_check(Some("/usr/bin/fish"), &ResolvedShell::default_zsh());
+    assert_eq!(invalid.status, Status::Warn);
+    assert!(invalid.detail.contains("is invalid"), "{}", invalid.detail);
+}
+
+#[test]
+fn blesh_lines_are_detected_but_comments_are_not() {
+    assert!(bashrc_loads_blesh(
+        "[[ $- == *i* ]] && source ~/.local/share/blesh/ble.sh --noattach\n"
+    ));
+    assert!(bashrc_loads_blesh("  . \"$HOME/.blesh/out/ble.sh\""));
+    assert!(!bashrc_loads_blesh(
+        "# source ~/.local/share/blesh/ble.sh\n"
+    ));
+    assert!(!bashrc_loads_blesh("alias ll='ls -l'\n"));
+
+    let home = tempfile::tempdir().expect("tempdir");
+    assert_eq!(blesh_check(home.path()), None, "no .bashrc");
+    std::fs::write(home.path().join(".bashrc"), "export EDITOR=vi\n").expect("bashrc");
+    assert_eq!(blesh_check(home.path()), None);
+    std::fs::write(
+        home.path().join(".bashrc"),
+        "source ~/.local/share/blesh/ble.sh\n",
+    )
+    .expect("bashrc");
+    let check = blesh_check(home.path()).expect("ble.sh detected");
+    assert_eq!(check.name, "ble.sh");
+    assert_eq!(check.status, Status::Warn);
+    assert!(!check.required);
+    assert!(
+        check.detail.contains("replaces Readline"),
+        "{}",
+        check.detail
+    );
+}
+
+#[test]
+fn newer_bash_hint_points_at_homebrew_bash() {
+    let old = BashVersion::new(3, 2, 57);
+    let brew = |path: &Path| path == Path::new("/opt/homebrew/bin/bash");
+    let hint = newer_bash_hint(Path::new("/bin/bash"), old, brew).expect("hint");
+    assert!(hint.contains("--shell /opt/homebrew/bin/bash"), "{hint}");
+    assert_eq!(
+        newer_bash_hint(Path::new("/bin/bash"), BashVersion::new(5, 2, 0), brew),
+        None
+    );
+    assert_eq!(
+        newer_bash_hint(Path::new("/bin/bash"), old, |_| false),
+        None
+    );
+    let features = bash_features_check(&caps(3, 2, 57), Some(hint)).expect("notes");
+    assert!(
+        features
+            .detail
+            .ends_with("shell = \"/opt/homebrew/bin/bash\"")
+    );
+}
+
+/// Runs the `zdeck` binary with an isolated `HOME` and config directory.
+fn zdeck_doctor(home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_zdeck"))
+        .arg("doctor")
+        .args(args)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env_remove("SHELL")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run zdeck doctor")
+}
+
+#[test]
+fn doctor_binary_fails_for_a_missing_custom_bash() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let output = zdeck_doctor(home.path(), &["--shell", "/nonexistent/bash"]);
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("/nonexistent/bash not found"), "{text}");
+    assert!(text.contains("required dependency missing"), "{text}");
+
+    let output = zdeck_doctor(home.path(), &["--json", "--shell", "/nonexistent/bash"]);
+    assert_eq!(output.status.code(), Some(1));
+    let json = String::from_utf8_lossy(&output.stdout);
+    assert!(json.trim_end().starts_with("{\"healthy\":false,"), "{json}");
+    assert_eq!(json.trim_end().lines().count(), 1, "{json}");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_binary_reports_bash_tier_and_blesh() {
+    let home = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        home.path().join(".bashrc"),
+        "source ~/.local/share/blesh/ble.sh\n",
+    )
+    .expect("bashrc");
+    let probe = ShellProbe::run(ShellKind::Bash, Path::new("bash"));
+    let ShellProbe::Bash(local) = probe else {
+        eprintln!("skipping: no bash on PATH ({probe:?})");
+        return;
+    };
+    let output = zdeck_doctor(home.path(), &["--shell", "bash"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains(&bash_summary(&local)), "{text}");
+    assert!(text.contains("[source: flag]"), "{text}");
+    assert!(text.contains("ble.sh"), "{text}");
+    assert!(text.contains("replaces Readline"), "{text}");
+
+    let output = zdeck_doctor(home.path(), &["--shell", "bash", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let json = String::from_utf8_lossy(&output.stdout);
+    let json = json.trim_end();
+    assert!(json.starts_with("{\"healthy\":true,\"checks\":["), "{json}");
+    assert!(json.ends_with("]}"), "{json}");
+    assert!(
+        json.contains(r#""name":"bash","status":"ok","required":true"#),
+        "{json}"
+    );
+    assert!(
+        json.contains(r#""name":"ble.sh","status":"warn""#),
+        "{json}"
+    );
+    assert!(
+        json.contains(&format!("(tier {}:", local.tier.number())),
+        "{json}"
+    );
+}
+
+#[test]
+fn doctor_binary_follows_the_config_shell() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let config_dir = home.path().join("config").join("zdeck");
+    std::fs::create_dir_all(&config_dir).expect("config dir");
+    std::fs::write(config_dir.join("config.toml"), "shell = \"bash\"\n").expect("config");
+    let output = zdeck_doctor(home.path(), &["--json"]);
+    let json = String::from_utf8_lossy(&output.stdout);
+    assert!(json.contains(r#""name":"bash","status":"#), "{json}");
+    assert!(json.contains("[source: config]"), "{json}");
+    assert!(json.contains(r#""name":"shell","status":"ok""#), "{json}");
 }

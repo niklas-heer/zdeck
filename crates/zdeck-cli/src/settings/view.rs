@@ -695,6 +695,16 @@ mod tests {
     }
 
     #[test]
+    fn behavior_tab_shows_the_shell_selector() {
+        let mut model = model();
+        model.handle_key(Key::char('2'));
+        let text = screen(&model, 110, 30);
+        assert!(text.contains("Shell"), "{text}");
+        assert!(text.contains("zsh"), "{text}");
+        assert!(text.contains("Shell wrapped by zdeck"), "{text}");
+    }
+
+    #[test]
     fn tiny_windows_get_a_message_instead_of_a_panic() {
         let text = screen(&model(), 18, 4);
         assert!(text.contains("Window"), "{text}");

@@ -196,3 +196,59 @@ fn a_read_only_directory_reports_an_error_and_keeps_the_file() {
         );
     }
 }
+
+fn shell_patch(value: &str) -> ConfigPatch {
+    ConfigPatch {
+        shell: Some(value.to_owned()),
+        ..ConfigPatch::default()
+    }
+}
+
+#[test]
+fn shell_round_trips_and_keeps_comments_and_unknown_keys() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    fs::write(&path, COMMENTED).expect("seed");
+    for value in ["bash", "auto", "zsh", "/opt/homebrew/bin/bash"] {
+        let outcome = save_config_updates(&path, &shell_patch(value)).expect("save");
+        assert!(outcome.changed, "{value}");
+        let (config, warning) = FileConfig::load_from(&path);
+        assert!(warning.is_none(), "{warning:?}");
+        assert_eq!(config.shell.as_deref(), Some(value));
+        assert_eq!(config.theme_spec(), "dracula");
+    }
+    let text = fs::read_to_string(&path).expect("read back");
+    for needle in [
+        "# zdeck config, managed by chezmoi\n",
+        "theme = \"dracula\"   # night mode",
+        "future_option = \"keep me\"",
+        "# git\ngs = \"git status -sb\"",
+    ] {
+        assert!(text.contains(needle), "missing {needle:?}:\n{text}");
+    }
+    assert_eq!(text.matches("shell =").count(), 1, "{text}");
+    let shell = text.find("shell =").expect("shell key");
+    let table = text.find("[abbr]").expect("abbr table");
+    assert!(shell < table, "root keys stay above tables:\n{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_is_written_through_a_symlink() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target = dir.path().join("dotfiles.toml");
+    fs::write(&target, "shell = \"zsh\" # keep\n").expect("seed");
+    let link = dir.path().join("config.toml");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+    save_config_updates(&link, &shell_patch("bash")).expect("save");
+    assert!(
+        fs::symlink_metadata(&link)
+            .expect("meta")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(&target).expect("target"),
+        "shell = \"bash\" # keep\n"
+    );
+}

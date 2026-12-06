@@ -38,6 +38,8 @@ static TEMP_COUNTER: AtomicU32 = AtomicU32::new(0);
 pub struct ConfigPatch {
     /// New `theme` value.
     pub theme: Option<String>,
+    /// New `shell` value: `zsh`, `bash`, `auto`, or an executable path.
+    pub shell: Option<String>,
     /// New `up_key_mode` value.
     pub up_key_mode: Option<UpKeySetting>,
     /// New `icons` value.
@@ -138,6 +140,9 @@ pub fn apply_patch(source: &str, patch: &ConfigPatch) -> Result<String, String> 
     let root = doc.as_table_mut();
     if let Some(theme) = &patch.theme {
         set_value(root, "theme", Value::from(theme.as_str()));
+    }
+    if let Some(shell) = &patch.shell {
+        set_value(root, "shell", Value::from(shell.as_str()));
     }
     if let Some(mode) = patch.up_key_mode {
         set_value(root, "up_key_mode", Value::from(mode.as_str()));
@@ -378,6 +383,13 @@ fn temp_path(dir: &Path, target: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    fn shell_patch(value: &str) -> ConfigPatch {
+        ConfigPatch {
+            shell: Some(value.to_owned()),
+            ..ConfigPatch::default()
+        }
+    }
+
     #[test]
     fn patch_sets_keys_and_keeps_comments_and_unknown_keys() {
         let source = "# my zdeck\ntheme = \"dracula\" # favourite\nfuture_key = 1\n\n[abbr]\n# git\ngs = \"git status\"\n";
@@ -436,6 +448,29 @@ mod tests {
     }
 
     #[test]
+    fn shell_patch_updates_in_place_and_keeps_comments() {
+        let source = "# zdeck\nshell = \"zsh\" # login shell\ntheme = \"nord\"\n";
+        for value in ["bash", "auto", "/opt/homebrew/bin/bash"] {
+            let out = apply_patch(source, &shell_patch(value)).expect("patch");
+            assert!(out.starts_with("# zdeck\n"), "{out}");
+            assert!(
+                out.contains(&format!("shell = \"{value}\" # login shell")),
+                "{out}"
+            );
+            assert!(out.contains("theme = \"nord\""), "{out}");
+            let config = FileConfig::from_toml(&out).expect("valid config");
+            assert_eq!(config.shell.as_deref(), Some(value));
+        }
+        let added = apply_patch("theme = \"nord\"\n", &shell_patch("bash")).expect("patch");
+        assert_eq!(added, "theme = \"nord\"\nshell = \"bash\"\n");
+        assert_eq!(
+            apply_patch(source, &shell_patch("zsh")).expect("patch"),
+            source,
+            "an unchanged shell leaves the text alone"
+        );
+    }
+
+    #[test]
     fn invalid_toml_is_refused() {
         assert!(apply_patch("theme = [", &ConfigPatch::theme("nord")).is_err());
     }
@@ -444,6 +479,7 @@ mod tests {
     fn every_field_round_trips_through_the_loader() {
         let patch = ConfigPatch {
             theme: Some("tokyo-night".into()),
+            shell: Some("bash".into()),
             up_key_mode: Some(UpKeySetting::Cycle),
             icons: Some(true),
             cobra_complete: Some(CobraSetting::Off),
@@ -455,6 +491,7 @@ mod tests {
         let out = apply_patch("", &patch).expect("patch");
         let config = FileConfig::from_toml(&out).expect("valid config");
         assert_eq!(config.theme.as_deref(), Some("tokyo-night"));
+        assert_eq!(config.shell.as_deref(), Some("bash"));
         assert_eq!(config.up_key_mode, Some(UpKeySetting::Cycle));
         assert_eq!(config.icons, Some(true));
         assert_eq!(config.cobra_complete, Some(CobraSetting::Off));
