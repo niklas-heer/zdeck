@@ -23,7 +23,10 @@
 //! | response  | `state`      | seq        | `cwd`, `exit`, `pipestatus` (space-separated), `jobs`, `venv` (empty = none), `names_stamp` |
 //! | response  | `sync`       | 0          | `typeahead`                                               |
 //! | response  | `candidates` | generation | 4 per candidate: `word`, `display`, `tag`, `suffix`        |
-//! | response  | `names`      | 0          | NUL-joined `aliases`, `functions`, `builtins`, `named_dirs`|
+//! | response  | `names`      | 0          | NUL-joined `aliases`, `functions`, `builtins`, `named_dirs`, `alias_values` (`name=body`), `commands` |
+//!
+//! Older `names` frames with only the first 4 or 5 fields still decode; the
+//! missing fields default to empty.
 //!
 //! ```
 //! use zdeck_core::ShellRequest;
@@ -359,6 +362,7 @@ pub fn encode_frame(frame: &ShellFrame) -> Vec<u8> {
                     names.builtins.join("\0"),
                     names.named_dirs.join("\0"),
                     alias_values,
+                    names.commands.join("\0"),
                 ],
             )
         }
@@ -413,31 +417,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(ShellFrame, usize), CodecError> {
                     .collect(),
             }
         }
-        "names" => match raw.fields.as_slice() {
-            [aliases, functions, builtins, named_dirs] => ShellFrame::Names(ShellNames {
-                aliases: split_names(aliases),
-                functions: split_names(functions),
-                builtins: split_names(builtins),
-                named_dirs: split_names(named_dirs),
-                alias_values: std::collections::BTreeMap::new(),
-                commands: Vec::new(),
-            }),
-            [aliases, functions, builtins, named_dirs, alias_values] => {
-                ShellFrame::Names(ShellNames {
-                    aliases: split_names(aliases),
-                    functions: split_names(functions),
-                    builtins: split_names(builtins),
-                    named_dirs: split_names(named_dirs),
-                    alias_values: split_alias_values(alias_values),
-                    commands: Vec::new(),
-                })
-            }
-            _ => {
-                return Err(CodecError::InvalidHeader(
-                    "`names` frame needs 4 or 5 fields".to_owned(),
-                ));
-            }
-        },
+        "names" => ShellFrame::Names(decode_names(&raw.fields)?),
         "history" => {
             let [entries] = expect_fields::<1>(&raw)?;
             ShellFrame::History(split_names(entries))
@@ -445,6 +425,31 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(ShellFrame, usize), CodecError> {
         _ => return Err(unknown(raw, consumed)),
     };
     Ok((frame, consumed))
+}
+
+/// Decodes the 4, 5, or 6 `names` fields; later fields default to empty.
+fn decode_names(fields: &[Vec<u8>]) -> Result<ShellNames, CodecError> {
+    let [aliases, functions, builtins, named_dirs, rest @ ..] = fields else {
+        return Err(names_field_count());
+    };
+    let (alias_values, commands) = match rest {
+        [] => (None, None),
+        [values] => (Some(values), None),
+        [values, commands] => (Some(values), Some(commands)),
+        _ => return Err(names_field_count()),
+    };
+    Ok(ShellNames {
+        aliases: split_names(aliases),
+        functions: split_names(functions),
+        builtins: split_names(builtins),
+        named_dirs: split_names(named_dirs),
+        alias_values: alias_values.map_or_else(Default::default, |v| split_alias_values(v)),
+        commands: commands.map_or_else(Vec::new, |c| split_names(c)),
+    })
+}
+
+fn names_field_count() -> CodecError {
+    CodecError::InvalidHeader("`names` frame needs 4 to 6 fields".to_owned())
 }
 
 fn unknown(raw: RawFrame, consumed: usize) -> CodecError {
@@ -669,8 +674,9 @@ mod tests {
                     ("ll".to_owned(), "ls -la".to_owned()),
                     ("g".to_owned(), "git".to_owned()),
                 ]),
-                commands: vec![],
+                commands: vec!["git".to_owned(), "ls".to_owned(), "sh".to_owned()],
             }),
+            ShellFrame::Names(ShellNames::default()),
         ]
     }
 
@@ -919,5 +925,55 @@ mod tests {
                 commands: vec![],
             })
         );
+    }
+
+    #[test]
+    fn five_field_names_frame_defaults_commands_to_empty() {
+        let bytes = encode_raw("names", 0, &["g", "", "cd", "", "g=git"]);
+        let (frame, _) = decode_frame(&bytes).unwrap();
+        let ShellFrame::Names(names) = frame else {
+            panic!("expected names");
+        };
+        assert_eq!(names.alias_values.get("g").map(String::as_str), Some("git"));
+        assert_eq!(names.commands, Vec::<String>::new());
+    }
+
+    #[test]
+    fn six_field_names_frame_decodes_commands() {
+        let bytes = encode_raw("names", 0, &["", "", "cd", "", "", "ls\0sh\0\0git"]);
+        let (frame, used) = decode_frame(&bytes).unwrap();
+        assert_eq!(used, bytes.len());
+        let ShellFrame::Names(names) = frame else {
+            panic!("expected names");
+        };
+        assert_eq!(names.commands, ["ls", "sh", "git"]);
+    }
+
+    #[test]
+    fn names_frame_rejects_bad_field_counts() {
+        for n in [0, 3, 7] {
+            let fields = vec![""; n];
+            assert!(
+                matches!(
+                    decode_frame(&encode_raw("names", 0, &fields)),
+                    Err(CodecError::InvalidHeader(_))
+                ),
+                "{n} fields"
+            );
+        }
+    }
+
+    #[test]
+    fn many_command_names_fit_in_one_frame() {
+        let commands: Vec<String> = (0..crate::script::MAX_COMMANDS)
+            .map(|i| format!("command-name-{i:05}"))
+            .collect();
+        let frame = ShellFrame::Names(ShellNames {
+            commands,
+            ..ShellNames::default()
+        });
+        let bytes = encode_frame(&frame);
+        assert!(bytes.len() < MAX_FRAME_BYTES / 8, "{} bytes", bytes.len());
+        assert_eq!(decode_frame(&bytes), Ok((frame, bytes.len())));
     }
 }

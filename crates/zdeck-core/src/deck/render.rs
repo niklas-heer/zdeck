@@ -38,7 +38,7 @@ impl Deck {
     pub(super) fn refresh_view(&mut self) {
         let status = self.status_view();
         let text = self.editor.text();
-        let spans = syntax::highlight(text);
+        let spans = syntax::highlight_with_names_at(text, self.editor.cursor(), &self.names);
         let ghost = self.ghost.suffix_for(text).map(str::to_owned);
         let editor = view::build_editor_view(
             &self.editor,

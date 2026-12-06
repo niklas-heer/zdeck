@@ -45,6 +45,12 @@
 /// child environment otherwise. The shim unsets it before any user file runs.
 pub const USER_ZDOTDIR_ENV: &str = "ZDECK_USER_ZDOTDIR";
 
+/// Maximum number of external command names reported in a `names` frame.
+///
+/// 8192 typical names take roughly 100 KiB, well below
+/// [`crate::codec::MAX_FRAME_BYTES`].
+pub const MAX_COMMANDS: usize = 8192;
+
 /// Configuration used to template the Zsh integration script.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptConfig {
@@ -153,7 +159,8 @@ fi
         &BRIDGE
             .replace("@NONCE@", &zsh_quote(&config.nonce))
             .replace("@REQ_FIFO@", &zsh_quote(&config.req_fifo))
-            .replace("@RSP_FIFO@", &zsh_quote(&config.rsp_fifo)),
+            .replace("@RSP_FIFO@", &zsh_quote(&config.rsp_fifo))
+            .replace("@MAX_COMMANDS@", &MAX_COMMANDS.to_string()),
     );
     out
 }
@@ -252,7 +259,9 @@ __zdeck_end() {
   local ps=${(j: :)__zdeck_st[2,-1]}
   local venv= sig
   (( ++__zdeck_seq ))
-  sig="${(j: :)${(ok)aliases}}|${(j: :)${(ok)functions}}|${(j: :)${(ok)nameddirs}}"
+  # $PATH and the size of the command hash table catch PATH edits,
+  # `rehash`, and binaries Zsh hashed after running them.
+  sig="${(j: :)${(ok)aliases}}|${(j: :)${(ok)functions}}|${(j: :)${(ok)nameddirs}}|${#commands}|$PATH"
   if [[ $sig != $__zdeck_names_sig ]]; then
     __zdeck_names_sig=$sig
     (( ++__zdeck_names_stamp ))
@@ -368,7 +377,7 @@ __zdeck_complete() {
 
 __zdeck_names() {
   emulate -L zsh
-  local -a a f b d av
+  local -a a f b d av cm
   local k
   a=(${(k)aliases})
   for k in $a; do
@@ -377,7 +386,10 @@ __zdeck_names() {
   f=(${${(k)functions}:#__zdeck_*})
   b=(${(k)builtins})
   d=(${(k)nameddirs})
-  __zdeck_send names 0 "${(pj:\0:)a}" "${(pj:\0:)f}" "${(pj:\0:)b}" "${(pj:\0:)d}" "${(pj:\0:)av}"
+  # External commands from the in-memory hash table, capped by array slicing.
+  cm=(${(ko)commands})
+  cm=(${cm[1,@MAX_COMMANDS@]})
+  __zdeck_send names 0 "${(pj:\0:)a}" "${(pj:\0:)f}" "${(pj:\0:)b}" "${(pj:\0:)d}" "${(pj:\0:)av}" "${(pj:\0:)cm}"
 }
 
 # Sends the last $1 history events, oldest first, NUL-separated.
@@ -512,6 +524,16 @@ mod tests {
         let rc = render_zshrc(&config());
         assert!(rc.contains("__zdeck_history \"${reply[1]-}\""));
         assert!(rc.contains(r#"__zdeck_send history 0 "${(pj:\0:)out}""#));
+    }
+
+    #[test]
+    fn names_reports_capped_commands_and_stamps_path() {
+        let rc = render_zshrc(&config());
+        assert!(rc.contains("cm=(${(ko)commands})"));
+        assert!(rc.contains(&format!("cm=(${{cm[1,{MAX_COMMANDS}]}})")));
+        assert!(rc.contains(r#""${(pj:\0:)av}" "${(pj:\0:)cm}""#));
+        assert!(rc.contains("|${#commands}|$PATH\""));
+        assert!(!rc.contains("@MAX_COMMANDS@"));
     }
 
     #[test]
