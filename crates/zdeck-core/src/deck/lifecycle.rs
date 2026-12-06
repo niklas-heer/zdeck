@@ -437,8 +437,14 @@ impl Deck {
                     self.merge_candidates(items, effects);
                 }
             }
-            ShellFrame::Names(names) => self.names = names,
-            ShellFrame::History(entries) => self.history.seed(entries),
+            ShellFrame::Names(names) => {
+                self.names = names;
+                self.redraw_if_prompt(effects);
+            }
+            ShellFrame::History(entries) => {
+                self.history.seed(entries);
+                self.on_history_seeded(effects);
+            }
             ShellFrame::Sync { .. } => {}
         }
     }
@@ -474,7 +480,10 @@ impl Deck {
                 self.on_decoded(out, effects);
             }
             TimerId::COMPLETION_DEBOUNCE
-                if mode == Mode::Prompt && self.overlay.is_none() && !self.editor.is_empty() =>
+                if mode == Mode::Prompt
+                    && self.overlay.is_none()
+                    && self.recall.is_none()
+                    && !self.editor.is_empty() =>
             {
                 self.start_completion(false, effects);
                 self.start_info_query(effects);

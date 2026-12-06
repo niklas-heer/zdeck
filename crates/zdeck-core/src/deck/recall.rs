@@ -157,6 +157,20 @@ impl Deck {
         true
     }
 
+    /// Merges newly seeded Zsh shell history into an open recall drawer without
+    /// mutating the editor buffer (I14).
+    pub(super) fn on_history_seeded(&mut self, effects: &mut Vec<Effect>) {
+        let Some(state) = self.recall.as_mut() else {
+            return;
+        };
+        let seeded: Vec<HistoryEntry> = self.history.records().iter().rev().cloned().collect();
+        if seeded.is_empty() {
+            return;
+        }
+        state.merge_remote(seeded);
+        self.redraw(effects);
+    }
+
     /// Stops the loading indicator when the recall enrichment query failed.
     ///
     /// Returns `false` when recall is closed or `generation` does not match.
