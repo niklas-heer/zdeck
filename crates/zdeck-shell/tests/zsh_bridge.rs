@@ -556,3 +556,139 @@ fn passed_user_zdotdir_is_restored_for_user_files() {
             .any(|l| l == format!("ZDOTDIR={}", zd.display()))
     );
 }
+
+#[test]
+fn spelling_correction_never_blocks_before_preexec() {
+    let (mut shell, _) = Shell::boot(|home| {
+        fs::write(home.join(".zshrc"), "setopt correct correct_all\n").unwrap();
+        None
+    });
+    // `ehco` is one transposition away from the `echo` builtin, which would
+    // trigger a `correct 'ehco' to 'echo' [nyae]?` prompt with `correct` set.
+    let (start, end, state) = shell.run("ehco hi");
+    assert_eq!(state.exit_code, 127);
+    assert_eq!(end.args[1], "127");
+    let output = shell.output();
+    let text = String::from_utf8_lossy(&output[..end.at]);
+    assert!(!text.contains("[nyae]"), "correction prompt: {text:?}");
+    let between = String::from_utf8_lossy(&output[start.end..end.at]);
+    assert!(between.contains("command not found"), "output: {between:?}");
+}
+
+/// Submits `text`, which fails before `preexec`, and returns the text between
+/// `accept` and `echoed`, and between `echoed` and `end`.
+fn submit_failing_line(shell: &mut Shell, text: &str) -> (String, String) {
+    shell.request(&ShellRequest::Submit {
+        text: text.to_owned(),
+    });
+    let accept = shell.marker("accept");
+    let echoed = shell.marker("echoed");
+    assert_eq!(echoed.args, Vec::<String>::new());
+    let end = shell.marker("end");
+    let state = shell.state();
+    shell.marker("ready");
+    assert_ne!(state.exit_code, 0);
+    let output = shell.output();
+    let before = String::from_utf8_lossy(&output[accept.end..echoed.at]).into_owned();
+    let after = String::from_utf8_lossy(&output[echoed.end..end.at]).into_owned();
+    // The line never reached `preexec`.
+    let start = shell
+        .markers_from(accept.end)
+        .into_iter()
+        .find(|m| m.kind == "start");
+    assert!(start.is_none_or(|m| m.at > end.at), "start fired");
+    (before, after)
+}
+
+#[test]
+fn echoed_marker_precedes_parse_and_history_errors() {
+    let (mut shell, _) = Shell::boot(no_user_files);
+
+    let (before, after) = submit_failing_line(&mut shell, "echo )");
+    assert!(before.contains("echo )"), "echo: {before:?}");
+    assert!(!before.contains("parse error"), "early error: {before:?}");
+    assert!(after.contains("parse error"), "diagnostics: {after:?}");
+
+    let (before, after) = submit_failing_line(&mut shell, "!nonexistent_history_xyz");
+    assert!(
+        before.contains("!nonexistent_history_xyz"),
+        "echo: {before:?}"
+    );
+    assert!(
+        !before.contains("event not found"),
+        "early error: {before:?}"
+    );
+    assert!(after.contains("event not found"), "diagnostics: {after:?}");
+
+    // Successful commands emit `echoed` between `accept` and `start`.
+    shell.request(&ShellRequest::Submit {
+        text: "echo fine".to_owned(),
+    });
+    let accept = shell.marker("accept");
+    let echoed = shell.marker("echoed");
+    let start = shell.marker("start");
+    assert!(accept.end <= echoed.at && echoed.end <= start.at);
+    shell.marker("end");
+    shell.state();
+    shell.marker("ready");
+}
+
+fn history(shell: &mut Shell, limit: usize) -> Vec<String> {
+    shell.request(&ShellRequest::History { limit });
+    match shell.frame() {
+        ShellFrame::History(entries) => entries,
+        other => panic!("expected history frame, got {other:?}"),
+    }
+}
+
+#[test]
+fn history_returns_histfile_entries_oldest_first() {
+    let (mut shell, _) = Shell::boot(|home| {
+        fs::write(
+            home.join(".zshrc"),
+            "HISTFILE=$HOME/.zsh_history\nHISTSIZE=1000\nSAVEHIST=1000\n",
+        )
+        .unwrap();
+        fs::write(
+            home.join(".zsh_history"),
+            "echo one\ngit status\nls -la \u{00fc}\n",
+        )
+        .unwrap();
+        None
+    });
+    assert_eq!(
+        history(&mut shell, 50),
+        vec!["echo one", "git status", "ls -la \u{00fc}"]
+    );
+    assert_eq!(
+        history(&mut shell, 2),
+        vec!["git status", "ls -la \u{00fc}"]
+    );
+    assert_eq!(history(&mut shell, 0), Vec::<String>::new());
+
+    // Commands submitted through the bridge join the end of the history.
+    shell.run("echo four");
+    assert_eq!(
+        history(&mut shell, 50),
+        vec!["echo one", "git status", "ls -la \u{00fc}", "echo four"]
+    );
+    // The editor buffer is untouched and the prompt keeps working.
+    assert_eq!(shell.sync(), b"");
+    let (_, end, _) = shell.run("true");
+    assert_eq!(end.args[1], "0");
+}
+
+#[test]
+fn history_is_empty_without_events() {
+    let (mut shell, _) = Shell::boot(|home| {
+        fs::write(home.join(".zshrc"), "HISTSIZE=0\n").unwrap();
+        None
+    });
+    assert_eq!(history(&mut shell, 500), Vec::<String>::new());
+    // Zsh clamps `HISTSIZE` to 1, so only the latest event survives.
+    shell.run("echo first");
+    shell.run("echo second");
+    assert_eq!(history(&mut shell, 500), vec!["echo second"]);
+    let (mut shell, _) = Shell::boot(no_user_files);
+    assert_eq!(history(&mut shell, 500), Vec::<String>::new());
+}

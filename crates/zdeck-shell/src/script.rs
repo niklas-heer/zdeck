@@ -20,8 +20,14 @@
 //! | `end`    | `<seq>;<exit>;<EPOCHREALTIME>`| first `precmd` hook                |
 //! | `ready`  | `<seq>`                       | `PROMPT` render                    |
 //! | `accept` | (none)                        | `submit` RPC before `accept-line`  |
+//! | `echoed` | (none)                        | ZLE exit, after the line is echoed |
 //! | `start`  | `<seq>;<EPOCHREALTIME>`       | last `preexec` hook                |
 //! | `cont`   | (none)                        | `PS2` render                       |
+//!
+//! `echoed` rides on `zle_bracketed_paste[2]`, which ZLE prints right after
+//! its final redraw of the accepted line and before Zsh parses it. Everything
+//! between `echoed` and the next `start`, `cont`, or `end` is therefore shell
+//! diagnostics such as `parse error` or `event not found`, never the echo.
 //!
 //! # Typeahead
 //!
@@ -265,7 +271,11 @@ __zdeck_prompt() {
   RPROMPT=
   RPS2=
   PS2="%{"$'\e]7734;'"${__zdeck_nonce};cont"$'\a'"%}"
-  unsetopt prompt_sp prompt_cr beep
+  # ZLE prints this when it exits, after echoing the accepted line and before
+  # Zsh parses it, so parse and history-expansion errors follow `echoed`.
+  zle_bracketed_paste[2]=$'\e[?2004l\e]7734;'"${__zdeck_nonce};echoed"$'\a'
+  # Spelling correction would block on a `[nyae]` prompt before `preexec`.
+  unsetopt prompt_sp prompt_cr beep correct correct_all
   setopt prompt_percent
   KEYTIMEOUT=1
   __zdeck_strip_hooks
@@ -365,6 +375,23 @@ __zdeck_names() {
   __zdeck_send names 0 "${(pj:\0:)a}" "${(pj:\0:)f}" "${(pj:\0:)b}" "${(pj:\0:)d}"
 }
 
+# Sends the last $1 history events, oldest first, NUL-separated.
+__zdeck_history() {
+  emulate -L zsh
+  local lim=$1 k
+  local -a keys out
+  [[ $lim == <-> ]] || lim=0
+  (( ${#lim} > 9 )) && lim=999999999
+  keys=(${(onk)history})
+  if (( lim < $#keys )); then
+    keys=(${keys[$#keys-lim+1,-1]})
+  fi
+  for k in $keys; do
+    out+=("${history[$k]}")
+  done
+  __zdeck_send history 0 "${(pj:\0:)out}"
+}
+
 __zdeck_rpc() {
   emulate -L zsh
   local REPLY tb
@@ -390,6 +417,9 @@ __zdeck_rpc() {
       ;;
     names)
       __zdeck_names
+      ;;
+    history)
+      __zdeck_history "${reply[1]-}"
       ;;
     abort)
       zle send-break
@@ -461,6 +491,22 @@ mod tests {
         let source = env.find("source ${ZDOTDIR:-$HOME}/.zshenv");
         let back = env.rfind("ZDOTDIR=$__zdeck_shim_zdotdir");
         assert!(matches!((source, back), (Some(s), Some(b)) if s < b));
+    }
+
+    #[test]
+    fn prompt_disables_correction_and_emits_echoed_marker() {
+        let rc = render_zshrc(&config());
+        assert!(rc.contains("unsetopt prompt_sp prompt_cr beep correct correct_all"));
+        assert!(rc.contains(
+            r#"zle_bracketed_paste[2]=$'\e[?2004l\e]7734;'"${__zdeck_nonce};echoed"$'\a'"#
+        ));
+    }
+
+    #[test]
+    fn rpc_handles_history_requests() {
+        let rc = render_zshrc(&config());
+        assert!(rc.contains("__zdeck_history \"${reply[1]-}\""));
+        assert!(rc.contains(r#"__zdeck_send history 0 "${(pj:\0:)out}""#));
     }
 
     #[test]
