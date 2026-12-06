@@ -3,10 +3,12 @@
 mod editor;
 mod labels;
 mod transcript;
+mod wrap;
 
 pub use editor::build_editor_view;
 pub use labels::{format_duration, shorten_cwd, signal_name};
 pub use transcript::format_committed_lines;
+pub use wrap::{PROMPT_PREFIX_CELLS, wrap_editor_view};
 
 use crate::proto::{DeckConfig, DrawerView, EditorView, Mode, Size, StatusView, ViewModel};
 
@@ -95,7 +97,10 @@ fn count_group_headers(rows: &[crate::proto::MenuRowView], limit: usize) -> u16 
 /// Assembles a complete [`ViewModel`] and derives its `desired_height`.
 ///
 /// On terminals shorter than six rows the drawer is dropped, so the prompt stays
-/// usable. `desired_height` always satisfies the bound given in [`ViewModel`].
+/// usable. Editor lines wider than `size.cols` minus the prompt prefix are
+/// soft-wrapped with [`wrap_editor_view`], so `cursor_row`, `cursor_col`, and
+/// `desired_height` count visual rows and long lines never clip.
+/// `desired_height` always satisfies the bound given in [`ViewModel`].
 #[must_use]
 pub fn build_view_model(
     mode: Mode,
@@ -110,6 +115,7 @@ pub fn build_view_model(
     } else {
         drawer
     };
+    let editor = wrap_editor_view(editor, size.cols, config.max_editor_lines);
     let editor_lines = u16::try_from(editor.lines.len()).unwrap_or(u16::MAX);
     let desired_height =
         compute_desired_height(size, editor_lines, drawer_rows(&drawer, config), config);

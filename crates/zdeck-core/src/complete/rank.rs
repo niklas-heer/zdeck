@@ -87,18 +87,27 @@ pub struct RankKey<'a> {
 }
 
 impl<'a> RankKey<'a> {
-    /// Builds the ranking key for `candidate` with its match `outcome`.
+    /// Builds the ranking key for `candidate` with its match `outcome` for `query`.
+    ///
+    /// Display length only breaks ties for a non-empty query, where a shorter
+    /// name is a tighter match. An empty query has nothing to match, so the
+    /// list keeps `(source, frecency, value)` order instead of shortest-first.
     pub fn new(
         candidate: &'a Candidate,
         outcome: &MatchOutcome,
         position: &CursorPositionKind,
+        query: &str,
     ) -> Self {
         Self {
             class: outcome.class,
             source: source_priority(position, candidate.source),
             frecency: Reverse(frecency_bucket(candidate.weight)),
             score: Reverse(outcome.score),
-            display_len: candidate.display.chars().count(),
+            display_len: if query.is_empty() {
+                0
+            } else {
+                candidate.display.chars().count()
+            },
             value: candidate.value.as_bytes(),
             kind: candidate.kind,
         }

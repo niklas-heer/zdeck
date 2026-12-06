@@ -7,6 +7,10 @@
 //! highlighted row follows its candidate identity `(value, kind)`, so late or
 //! reordered results never move the highlight onto a different candidate.
 //!
+//! Candidates are stably grouped by `tag` whenever the list is replaced: groups
+//! appear in the order of their highest-ranked candidate and keep rank order
+//! inside, so each group header prints once instead of between every row.
+//!
 //! [`GhostState`] holds the inline autosuggestion and keeps it on screen while
 //! the user types characters that still match it, avoiding flicker between
 //! keystrokes and async history replies.
@@ -75,7 +79,7 @@ impl MenuState {
     /// assert!(!menu.is_open());
     /// ```
     pub fn open_with(&mut self, items: Vec<RankedCandidate>, select_first: bool) {
-        self.items = items;
+        self.items = group_by_tag(items);
         self.scroll_offset = 0;
         if self.items.is_empty() {
             self.close();
@@ -96,7 +100,7 @@ impl MenuState {
     pub fn update_candidates(&mut self, items: Vec<RankedCandidate>, max_visible: usize) {
         let identity = self.selected_candidate().map(identity_of);
         let identity = identity.map(|(value, kind)| (value.to_owned(), kind));
-        self.items = items;
+        self.items = group_by_tag(items);
         if self.items.is_empty() {
             self.close();
             return;
@@ -242,6 +246,51 @@ impl MenuState {
         let max_offset = self.items.len().saturating_sub(max_visible.max(1));
         self.scroll_offset = self.scroll_offset.min(max_offset);
     }
+}
+
+/// Stably groups ranked candidates by `tag`.
+///
+/// Groups are ordered by where their first (highest-ranked) candidate appears,
+/// and candidates keep their rank order inside each group. Untagged candidates
+/// form their own group. Already grouped input is returned unchanged.
+///
+/// ```
+/// use zdeck_core::complete::RankedCandidate;
+/// use zdeck_core::menu::group_by_tag;
+/// use zdeck_core::{Candidate, CandidateKind, SourceId, Suffix};
+///
+/// let item = |value: &str, tag: &str| RankedCandidate {
+///     candidate: Candidate {
+///         value: value.into(),
+///         display: value.into(),
+///         description: None,
+///         tag: Some(tag.into()),
+///         kind: CandidateKind::Subcommand,
+///         source: SourceId::Carapace,
+///         weight: None,
+///         suffix: Suffix::Space,
+///     },
+///     match_indices: Vec::new(),
+/// };
+/// let grouped = group_by_tag(vec![item("main", "branch"), item("v1", "tag"), item("dev", "branch")]);
+/// let values: Vec<_> = grouped.iter().map(|r| r.candidate.value.as_str()).collect();
+/// assert_eq!(values, ["main", "dev", "v1"]);
+/// ```
+#[must_use]
+pub fn group_by_tag(items: Vec<RankedCandidate>) -> Vec<RankedCandidate> {
+    let mut groups: Vec<(Option<String>, Vec<RankedCandidate>)> = Vec::new();
+    for item in items {
+        let tag = item.candidate.tag.as_deref();
+        if let Some((_, members)) = groups.iter_mut().find(|(group, _)| group.as_deref() == tag) {
+            members.push(item);
+        } else {
+            groups.push((item.candidate.tag.clone(), vec![item]));
+        }
+    }
+    groups
+        .into_iter()
+        .flat_map(|(_, members)| members)
+        .collect()
 }
 
 /// Candidate identity used to track the selection across list updates.

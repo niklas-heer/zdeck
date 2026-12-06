@@ -231,12 +231,72 @@ fn open_menu_captures_vertical_navigation() {
         check(&[
             (key(KeyCode::Down), ctx, Action::MenuNext),
             (ctrl('n'), ctx, Action::MenuNext),
-            (key(KeyCode::Up), ctx, Action::MenuPrev),
-            (ctrl('p'), ctx, Action::MenuPrev),
             (key(KeyCode::PageDown), ctx, Action::MenuPageDown),
             (key(KeyCode::PageUp), ctx, Action::MenuPageUp),
         ]);
     }
+    check(&[
+        (key(KeyCode::Up), MENU_SELECTED, Action::MenuPrev),
+        (ctrl('p'), MENU_SELECTED, Action::MenuPrev),
+        (
+            key(KeyCode::Up),
+            KeymapContext {
+                multiline: true,
+                ..MENU_SELECTED
+            },
+            Action::MenuPrev,
+        ),
+    ]);
+}
+
+#[test]
+fn up_reaches_history_while_speculative_menu_has_no_selection() {
+    let multi = KeymapContext {
+        multiline: true,
+        ..MENU_SPECULATIVE
+    };
+    check(&[
+        (key(KeyCode::Up), MENU_SPECULATIVE, Action::HistoryPrev),
+        (ctrl('p'), MENU_SPECULATIVE, Action::HistoryPrev),
+        (key(KeyCode::Up), multi, Action::MoveUp),
+        (ctrl('p'), multi, Action::MoveUp),
+        // Down enters the speculative menu instead of walking history.
+        (key(KeyCode::Down), MENU_SPECULATIVE, Action::MenuNext),
+        (ctrl('n'), MENU_SPECULATIVE, Action::MenuNext),
+        (key(KeyCode::Down), multi, Action::MenuNext),
+    ]);
+}
+
+#[test]
+fn up_is_never_menu_prev_without_a_selection() {
+    for ctx in all_contexts() {
+        if ctx.overlay_open || ctx.menu_has_selection {
+            continue;
+        }
+        for event in [key(KeyCode::Up), ctrl('p')] {
+            let action = resolve(&event, ctx);
+            let expected = if ctx.multiline {
+                Action::MoveUp
+            } else {
+                Action::HistoryPrev
+            };
+            assert_eq!(action, expected, "event {event:?} in context {ctx:?}");
+        }
+    }
+}
+
+#[test]
+fn down_from_speculative_menu_selects_first_row() {
+    let mut menu = MenuState::new();
+    menu.open_with(list(&["alpha", "beta"]), false);
+    let ctx = KeymapContext {
+        menu_open: menu.is_open(),
+        menu_has_selection: menu.selected().is_some(),
+        ..PROMPT
+    };
+    assert_eq!(resolve(&key(KeyCode::Down), ctx), Action::MenuNext);
+    menu.select_next(5);
+    assert_eq!(selected_value(&menu), Some("alpha"));
 }
 
 #[test]
@@ -409,6 +469,45 @@ fn control_shortcuts_table() {
         (key(KeyCode::F(2)), PROMPT, Action::Noop),
         (ctrl('q'), PROMPT, Action::Noop),
     ]);
+}
+
+#[test]
+fn ctrl_d_is_eof_on_empty_buffer_and_delete_forward_otherwise() {
+    let empty = KeymapContext {
+        buffer_empty: true,
+        ..PROMPT
+    };
+    check(&[
+        (ctrl('d'), empty, Action::Eof),
+        (ctrl('d'), PROMPT, Action::DeleteForward),
+        (
+            ctrl('d'),
+            KeymapContext {
+                multiline: true,
+                ..PROMPT
+            },
+            Action::DeleteForward,
+        ),
+        // Delete never ends the session, even on an empty buffer.
+        (key(KeyCode::Delete), empty, Action::DeleteForward),
+        // An open overlay keeps the keyboard; Ctrl-D never leaks out as Eof.
+        (
+            ctrl('d'),
+            KeymapContext {
+                overlay_open: true,
+                ..empty
+            },
+            Action::Noop,
+        ),
+    ]);
+    for ctx in all_contexts() {
+        let action = resolve(&ctrl('d'), ctx);
+        assert_eq!(
+            action == Action::Eof,
+            ctx.buffer_empty && !ctx.overlay_open,
+            "context {ctx:?} resolved to {action:?}"
+        );
+    }
 }
 
 #[test]
@@ -854,6 +953,108 @@ fn view_marks_group_headers_and_repeats_on_scroll() {
         groups,
         [Some("tags".to_owned()), None, Some("remotes".to_owned())]
     );
+}
+
+#[test]
+fn interleaved_tags_are_grouped_so_each_header_prints_once() {
+    let mut menu = MenuState::new();
+    menu.open_with(
+        vec![
+            ranked_tag("main", "branches"),
+            ranked_tag("v1.0", "tags"),
+            ranked_tag("dev", "branches"),
+            ranked("HEAD"),
+            ranked_tag("v2.0", "tags"),
+            ranked_tag("origin", "remotes"),
+            ranked_tag("fix", "branches"),
+        ],
+        false,
+    );
+    let values: Vec<_> = menu
+        .items()
+        .iter()
+        .map(|item| item.candidate.value.as_str())
+        .collect();
+    // Groups follow their best-ranked member; members keep rank order.
+    assert_eq!(
+        values,
+        ["main", "dev", "fix", "v1.0", "v2.0", "HEAD", "origin"]
+    );
+    let headers: Vec<_> = menu
+        .to_view(10)
+        .rows
+        .iter()
+        .filter_map(|row| row.group.clone())
+        .collect();
+    assert_eq!(headers, ["branches", "tags", "remotes"]);
+}
+
+#[test]
+fn grouping_is_stable_and_idempotent() {
+    let input = vec![
+        ranked_tag("a", "x"),
+        ranked_tag("b", "y"),
+        ranked_tag("c", "x"),
+        ranked_tag("d", "y"),
+    ];
+    let once = zdeck_core::menu::group_by_tag(input);
+    let twice = zdeck_core::menu::group_by_tag(once.clone());
+    assert_eq!(once, twice);
+    let values: Vec<_> = once
+        .iter()
+        .map(|item| item.candidate.value.as_str())
+        .collect();
+    assert_eq!(values, ["a", "c", "b", "d"]);
+}
+
+#[test]
+fn update_candidates_regroups_and_keeps_selection_identity() {
+    let mut menu = MenuState::new();
+    menu.open_with(
+        vec![ranked_tag("main", "branches"), ranked_tag("v1.0", "tags")],
+        false,
+    );
+    menu.select_next(5);
+    menu.select_next(5);
+    assert_eq!(selected_value(&menu), Some("v1.0"));
+
+    menu.update_candidates(
+        vec![
+            ranked_tag("v2.0", "tags"),
+            ranked_tag("main", "branches"),
+            ranked_tag("v1.0", "tags"),
+        ],
+        5,
+    );
+    let values: Vec<_> = menu
+        .items()
+        .iter()
+        .map(|item| item.candidate.value.as_str())
+        .collect();
+    assert_eq!(values, ["v2.0", "v1.0", "main"]);
+    assert_eq!(selected_value(&menu), Some("v1.0"));
+    assert_eq!(menu.selected(), Some(1));
+}
+
+#[test]
+fn refilter_keeps_groups_contiguous() {
+    let position = CursorPositionKind::SubcommandOrArg;
+    let raw = [
+        candidate("checkout", CandidateKind::Subcommand, Some("subcommands")),
+        candidate(
+            "cherry-pick",
+            CandidateKind::Subcommand,
+            Some("subcommands"),
+        ),
+        candidate("c-alias", CandidateKind::Subcommand, Some("aliases")),
+        candidate("ci", CandidateKind::Subcommand, Some("aliases")),
+    ];
+    let mut menu = MenuState::new();
+    menu.open_with(merge_and_rank(&raw, "c", &position), false);
+    menu.refilter("c", &position, 10);
+    let view = menu.to_view(10);
+    let headers = view.rows.iter().filter(|row| row.group.is_some()).count();
+    assert_eq!(headers, 2);
 }
 
 // ---------------------------------------------------------------------------

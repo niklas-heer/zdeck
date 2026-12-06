@@ -32,7 +32,9 @@ impl OverlayState {
     ///
     /// `OverlayView::selected` is the absolute index among matching rows, the same value
     /// returned by [`OverlayState::selected`]. Each row's `selected` flag marks the
-    /// highlighted row when it falls inside the window.
+    /// highlighted row when it falls inside the window. `OverlayView::empty_hint`
+    /// carries the hint set with [`OverlayState::set_empty_hint`] only while no
+    /// row matches, so it never competes with real results.
     #[must_use]
     pub fn to_view(&self, max_visible: usize) -> OverlayView {
         let len = self.visible.len();
@@ -57,7 +59,11 @@ impl OverlayState {
             rows,
             selected: self.selected,
             total_count: len,
-            empty_hint: None,
+            empty_hint: if len == 0 {
+                self.empty_hint.clone()
+            } else {
+                None
+            },
         }
     }
 

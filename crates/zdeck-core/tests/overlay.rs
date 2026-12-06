@@ -481,3 +481,57 @@ fn seeded_random_operations_preserve_overlay_invariants() {
         }
     }
 }
+
+// --- empty hint ------------------------------------------------------------
+
+#[test]
+fn empty_hint_defaults_to_none() {
+    let overlay = OverlayState::new(OverlayKind::History);
+    assert_eq!(overlay.empty_hint(), None);
+    assert_eq!(overlay.to_view(5).empty_hint, None);
+}
+
+#[test]
+fn empty_hint_is_shown_while_nothing_matches() {
+    let mut overlay = OverlayState::new(OverlayKind::History);
+    overlay.set_empty_hint(Some("atuin not installed".to_owned()));
+    assert_eq!(overlay.empty_hint(), Some("atuin not installed"));
+    let view = overlay.to_view(5);
+    assert_eq!(view.rows.len(), 0);
+    assert_eq!(view.empty_hint.as_deref(), Some("atuin not installed"));
+
+    // A query that filters every row away shows the hint again.
+    let mut filtered = history_overlay(&["ls", "pwd"]);
+    filtered.set_empty_hint(Some("no matches".to_owned()));
+    filtered.insert_str("zzz");
+    assert_eq!(
+        filtered.to_view(5).empty_hint.as_deref(),
+        Some("no matches")
+    );
+}
+
+#[test]
+fn empty_hint_is_hidden_when_rows_match() {
+    let mut overlay = history_overlay(&["ls", "pwd"]);
+    overlay.set_empty_hint(Some("atuin not installed".to_owned()));
+    let view = overlay.to_view(5);
+    assert_eq!(view.rows.len(), 2);
+    assert_eq!(view.empty_hint, None);
+    // The hint is kept for later and returns once the list empties.
+    assert_eq!(overlay.empty_hint(), Some("atuin not installed"));
+    overlay.set_history(Vec::new());
+    assert_eq!(
+        overlay.to_view(5).empty_hint.as_deref(),
+        Some("atuin not installed")
+    );
+}
+
+#[test]
+fn empty_hint_can_be_cleared() {
+    let mut overlay = OverlayState::new(OverlayKind::Directory);
+    overlay.set_empty_hint(Some("zoxide not installed".to_owned()));
+    overlay.set_empty_hint(None);
+    assert_eq!(overlay.to_view(5).empty_hint, None);
+    overlay.set_empty_hint(Some(String::new()));
+    assert_eq!(overlay.empty_hint(), None);
+}

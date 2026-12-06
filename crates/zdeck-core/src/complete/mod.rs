@@ -10,6 +10,8 @@
 //!    with `nucleo-matcher`, recording `char` match indices into `display`.
 //! 3. **Rank**: sort by `(match class, source priority for the cursor position,
 //!    frecency bucket desc, fuzzy score desc, display length, value bytes)`.
+//!    Display length is skipped for an empty query, so a bare `git <Tab>`
+//!    lists by source, frecency, and name rather than shortest name first.
 //!    The final `value` and `kind` tiebreak makes this a strict total order, so
 //!    provider arrival order never changes the result.
 
@@ -111,8 +113,8 @@ fn rank(
         })
         .collect();
     matched.sort_by(|(a, a_outcome), (b, b_outcome)| {
-        RankKey::new(a, a_outcome, position)
-            .cmp(&RankKey::new(b, b_outcome, position))
+        RankKey::new(a, a_outcome, position, query)
+            .cmp(&RankKey::new(b, b_outcome, position, query))
             .then_with(|| full_tiebreak(a, b))
     });
     matched

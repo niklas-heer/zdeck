@@ -35,6 +35,8 @@ pub struct OverlayState {
     visible: Vec<usize>,
     selected: usize,
     scroll_offset: usize,
+    /// Status shown instead of rows when nothing matches, e.g. `"atuin not installed"`.
+    empty_hint: Option<String>,
 }
 
 impl OverlayState {
@@ -49,6 +51,7 @@ impl OverlayState {
             visible: Vec::new(),
             selected: 0,
             scroll_offset: 0,
+            empty_hint: None,
         }
     }
 
@@ -86,6 +89,29 @@ impl OverlayState {
     #[must_use]
     pub fn visible_indices(&self) -> &[usize] {
         &self.visible
+    }
+
+    /// Returns the hint shown when no row matches, if one is set.
+    #[must_use]
+    pub fn empty_hint(&self) -> Option<&str> {
+        self.empty_hint.as_deref()
+    }
+
+    /// Sets or clears the hint shown when no row matches.
+    ///
+    /// Use it to explain an empty list, for example a missing provider or a
+    /// provider error. An empty string clears the hint.
+    ///
+    /// ```
+    /// use zdeck_core::OverlayKind;
+    /// use zdeck_core::overlay::OverlayState;
+    ///
+    /// let mut overlay = OverlayState::new(OverlayKind::History);
+    /// overlay.set_empty_hint(Some("atuin not installed".into()));
+    /// assert_eq!(overlay.to_view(5).empty_hint.as_deref(), Some("atuin not installed"));
+    /// ```
+    pub fn set_empty_hint(&mut self, hint: Option<String>) {
+        self.empty_hint = hint.filter(|text| !text.is_empty());
     }
 
     /// Returns all history entries received from the provider.

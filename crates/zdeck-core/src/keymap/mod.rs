@@ -8,9 +8,12 @@
 //! 3. `Enter` accepts the highlighted completion only when the menu is open
 //!    *and* a row is selected; otherwise it always submits. It is never dropped.
 //! 4. `Tab` / `Shift-Tab` drive completion.
-//! 5. An open completion menu captures vertical navigation.
+//! 5. An open completion menu captures vertical navigation. While the menu is
+//!    only speculative (no row highlighted), `Up` / `Ctrl-P` keep their editor
+//!    meaning so history stays reachable, and `Down` / `Ctrl-N` enter the menu.
 //! 6. Visible ghost text at the end of the line captures the accept keys.
-//! 7. Everything else is the regular line-editor contract.
+//! 7. Everything else is the regular line-editor contract. `Ctrl-D` on an
+//!    empty buffer is [`Action::Eof`]; otherwise it deletes forward.
 //!
 //! ```
 //! use zdeck_core::keymap::{KeymapContext, resolve};
@@ -149,7 +152,7 @@ const fn resolve_prompt(key: &Key, ctx: KeymapContext) -> Action {
         Nav::Enter if ctx.menu_open && ctx.menu_has_selection => return Action::MenuAccept,
         Nav::Enter => return Action::Submit,
         Nav::NewlineEnter => return Action::InsertNewline,
-        Nav::Up if ctx.menu_open => return Action::MenuPrev,
+        Nav::Up if ctx.menu_open && ctx.menu_has_selection => return Action::MenuPrev,
         Nav::Down if ctx.menu_open => return Action::MenuNext,
         Nav::PageUp if ctx.menu_open => return Action::MenuPageUp,
         Nav::PageDown if ctx.menu_open => return Action::MenuPageDown,
@@ -171,6 +174,7 @@ const fn resolve_prompt(key: &Key, ctx: KeymapContext) -> Action {
             Action::AcceptGhost
         }
         (KeyCode::Char('f'), Mods::Alt) if ctx.has_ghost_at_eol => Action::AcceptGhostWord,
+        (KeyCode::Char('d'), Mods::Ctrl) if ctx.buffer_empty => Action::Eof,
         (KeyCode::Char('z'), Mods::Ctrl) if ctx.buffer_empty => Action::SuspendOrFg,
         (KeyCode::Char('z'), Mods::Ctrl) => Action::Noop,
         (KeyCode::Char(ch), Mods::Ctrl) => resolve_ctrl_char(ch),

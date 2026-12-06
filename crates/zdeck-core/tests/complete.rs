@@ -327,3 +327,77 @@ fn longest_common_prefix_cases() {
     assert_eq!(longest_common_prefix(&ranked(&["äpfel", "öl"])), "");
     assert_eq!(longest_common_prefix(&ranked(&["日本語", "日本"])), "日本");
 }
+
+// --- empty-query ordering --------------------------------------------------
+
+fn values(ranked: &[RankedCandidate]) -> Vec<&str> {
+    ranked.iter().map(|r| r.candidate.value.as_str()).collect()
+}
+
+#[test]
+fn empty_query_sorts_by_name_not_shortest_first() {
+    let input: Vec<_> = ["status", "add", "cherry-pick", "am", "bisect"]
+        .iter()
+        .map(|value| candidate(value, CandidateKind::Subcommand, SourceId::Carapace))
+        .collect();
+    let ranked = merge_and_rank(&input, "", &CursorPositionKind::SubcommandOrArg);
+    assert_eq!(
+        values(&ranked),
+        ["add", "am", "bisect", "cherry-pick", "status"]
+    );
+}
+
+#[test]
+fn empty_query_orders_by_source_then_frecency_then_name() {
+    use CandidateKind::Subcommand;
+    let input = vec![
+        candidate("zz-zsh", Subcommand, SourceId::Zsh),
+        candidate("long-carapace-name", Subcommand, SourceId::Carapace),
+        with(
+            candidate("frequent-but-long", Subcommand, SourceId::Carapace),
+            |c| {
+                c.weight = Some(500);
+            },
+        ),
+        candidate("ab", Subcommand, SourceId::Carapace),
+    ];
+    let ranked = merge_and_rank(&input, "", &CursorPositionKind::SubcommandOrArg);
+    // Carapace outranks Zsh here; frecency first, then plain byte order.
+    assert_eq!(
+        values(&ranked),
+        ["frequent-but-long", "ab", "long-carapace-name", "zz-zsh"]
+    );
+}
+
+#[test]
+fn empty_query_ordering_is_permutation_invariant() {
+    let base: Vec<_> = ["push", "pull", "p", "prune", "pack-refs", "pr"]
+        .iter()
+        .map(|value| candidate(value, CandidateKind::Subcommand, SourceId::Carapace))
+        .collect();
+    let expected = merge_and_rank(&base, "", &CursorPositionKind::SubcommandOrArg);
+    assert_eq!(
+        values(&expected),
+        ["p", "pack-refs", "pr", "prune", "pull", "push"]
+    );
+    let mut rng = SplitMix64(0xE4D7);
+    for _ in 0..32 {
+        let mut shuffled = base.clone();
+        rng.shuffle(&mut shuffled);
+        assert_eq!(
+            merge_and_rank(&shuffled, "", &CursorPositionKind::SubcommandOrArg),
+            expected
+        );
+    }
+}
+
+#[test]
+fn non_empty_query_still_prefers_shorter_display_on_ties() {
+    // "st" scores identically as a prefix of both names; the shorter wins.
+    let input: Vec<_> = ["stash-list", "stat"]
+        .iter()
+        .map(|value| candidate(value, CandidateKind::Subcommand, SourceId::Carapace))
+        .collect();
+    let ranked = merge_and_rank(&input, "st", &CursorPositionKind::SubcommandOrArg);
+    assert_eq!(values(&ranked), ["stat", "stash-list"]);
+}
