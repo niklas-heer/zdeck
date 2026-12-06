@@ -1,37 +1,104 @@
 # zdeck
 
-A flight deck for Zsh: one fast Rust binary that wraps a real, persistent Zsh session in a modern IDE-style terminal interface.
+`zdeck` is a flight deck for Zsh. It runs your real Zsh session inside a small inline interface with a multi-line editor, completions, and a context panel. Your `.zshrc`, aliases, functions, hooks, and job control keep working as before.
 
-## Vision
+Full-screen programs such as `vim`, `less`, `btop`, and `ssh` run without changes. When a command starts, `zdeck` steps aside and passes your keys straight to the program.
 
-Zsh already owns the shell ecosystem: `.zshrc`, aliases, functions, job control, scripts, and every tool's `init zsh`. Instead of replacing Zsh, `zdeck` sits in front of a persistent Zsh PTY and gives interactive editing a modern application feel:
+Status: early development. The core engine, the Zsh bridge, the renderer, the config loader, and `zdeck doctor` are built and tested. The live interactive session is not wired up yet. See [Status](#status).
 
-- **Inline IDE frontend:** Powered by Ratatui (`Viewport::Inline`) with syntax-aware editing, live autocomplete where Enter and Tab behave predictably, and a contextual info panel describing the active command, subcommands, and flags.
-- **Native passthrough during execution:** Once a command is submitted, `zdeck` hands the raw PTY to Zsh so full-screen TUIs (`vim`, `btop`, `less`, SSH) run untouched, while tracking cwd, exit status, and duration.
-- **Ecosystem integration:** Designed to combine real Zsh completions and Carapace specs with Atuin history and Zoxide directory ranking.
-- **Deterministic simulation testing (DST):** The interaction state machine lives in a pure sans-I/O crate (`zdeck-core`) so keyboard bytes, PTY chunks, terminal resizes, and async provider races can be fuzzed deterministically against a virtual terminal.
+## Key capabilities
 
-## Workspace layout
+- **Inline flight deck.** The editor, completions, and status bar draw in a band at the bottom of the screen. Output above the band stays in your scrollback.
+- **Persistent real Zsh.** `zdeck` runs one Zsh process in a pseudo-terminal (PTY). Commands, history, and state persist between prompts.
+- **Passthrough while running.** After you submit a command, every key goes to the running program unchanged.
+- **Predictable keys.** In the prompt, `Enter` submits the line unless a completion row is highlighted. `Tab` drives completion. `Esc` closes whatever is open and never edits the line.
+- **Ecosystem integration.** Built to use Carapace completions and info, Atuin history (`Ctrl-R`), Zoxide directories (`Alt-C`), Git status, and live Zsh completions and aliases.
+- **Contextual info panel.** Shows a short synopsis, subcommands, and flags for the command you are typing.
+- **Deterministic testing.** The state machine has no I/O. A seeded simulation runs keystrokes, PTY output, resizes, and slow providers, and checks the terminal state after each step.
 
-- `crates/zdeck-core`: Sans-I/O state machine, protocol model, and deterministic simulation logic.
-- `crates/zdeck-cli`: The `zdeck` binary (PTY host, Zsh bridge, terminal UI).
-- `decisions/`: Architecture and tooling decisions in [vrdx](https://github.com/niklas-heer/vrdx) format.
+## Quickstart
+
+You need a stable Rust toolchain. The version is pinned in `rust-toolchain.toml`. You also need `zsh` on your `PATH`.
+
+```sh
+# Print the usage line
+cargo run
+
+# Check your setup: zsh, optional helpers, terminal variables, and config file
+cargo run -- doctor
+
+# Same report as JSON
+cargo run -- doctor --json
+
+# Install the zdeck binary into ~/.cargo/bin
+cargo install --path crates/zdeck-cli
+```
+
+The `--native` flag is the entry point for the interactive session. It is not wired up yet, so it prints a message and exits with a failure status.
+
+```sh
+zdeck --native
+```
+
+### Command-line options
+
+| Option | Effect |
+| --- | --- |
+| `zdeck` or `zdeck --help` | Print the usage line. |
+| `zdeck --version` | Print the version. |
+| `zdeck doctor` | Print the environment report. Exits with failure when `zsh` is missing. |
+| `zdeck doctor --json` | Print the report as one line of JSON. |
+| `zdeck --native` | Start the interactive session. Not wired up yet. |
+
+## Configuration
+
+`zdeck` reads an optional file at `$XDG_CONFIG_HOME/zdeck/config.toml`. It sets the theme, the info panel, menu and editor sizes, and timing limits. See [docs/configuration.md](docs/configuration.md) for every option.
+
+## Documentation
+
+- [docs/architecture.md](docs/architecture.md): crate layout, the sans-I/O core, the Zsh bridge, rendering, and testing.
+- [docs/keybindings.md](docs/keybindings.md): every key in the editor, completion menu, ghost text, overlays, and running mode.
+- [docs/configuration.md](docs/configuration.md): config file, options and limits, themes, `NO_COLOR`, and `zdeck doctor`.
+- [decisions/](decisions/): accepted architecture and tooling decisions, in [vrdx](https://github.com/niklas-heer/vrdx) format.
+
+## Workspace crates
+
+| Crate | Description |
+| --- | --- |
+| `zdeck-core` | Sans-I/O state machine, protocol model, and deterministic simulation logic. Has no dependencies. |
+| `zdeck-shell` | Headless ZLE Zsh bootstrap, runtime directory, and FIFO frame codec. |
+| `zdeck-pty` | Unix PTY host, raw-mode terminal guard, FIFOs, and signal handling. |
+| `zdeck-tui` | Ratatui `DeckBackend` without crossterm, inline presenter, widgets, and themes. |
+| `zdeck-providers` | Bounded worker pool and completion, history, directory, and Git providers. |
+| `zdeck-sim` | Deterministic simulation testing harness. |
+| `zdeck-e2e` | End-to-end tests against a real Zsh on an outer PTY. |
+| `zdeck-cli` | The `zdeck` binary: entrypoint, config loader, `zdeck doctor`, and the runtime reactor. |
 
 ## Development
 
 Prerequisites:
 
-- Rust (`stable`, pinned in `rust-toolchain.toml`)
-- [mise](https://mise.jdx.dev/) for task shortcuts
-- [vrdx](https://github.com/niklas-heer/vrdx) (`brew install niklas-heer/tap/vrdx`) for decision records
+- Rust, using the `stable` channel from `rust-toolchain.toml`.
+- [mise](https://mise.jdx.dev/) for task shortcuts.
+- [vrdx](https://github.com/niklas-heer/vrdx) (`brew install niklas-heer/tap/vrdx`) to validate decision records.
+- `zsh`, for the end-to-end tests.
 
-Run the full verification suite:
+### Verification
+
+Run the full check before you commit. It runs formatting, Clippy with warnings denied, unit, integration and doc tests, and decision record validation:
 
 ```sh
 mise run check
 ```
 
-Or run Cargo checks directly:
+Run the simulation and end-to-end suites on their own:
+
+```sh
+mise run test-sim   # deterministic simulation tests
+mise run test-e2e   # real-Zsh outer PTY tests
+```
+
+The Cargo commands behind these tasks:
 
 ```sh
 cargo fmt --all -- --check
@@ -40,11 +107,25 @@ cargo test --workspace --all-features
 cargo test --workspace --doc
 ```
 
-Clean generated build output when finished:
+Remove debug build output when disk space is tight:
 
 ```sh
 mise run clean-debug
 ```
+
+## Status
+
+Built and tested:
+
+- The keymap, editor, completion ranking, syntax highlighting, and info panel, in `zdeck-core`.
+- The Zsh bridge: the shim `ZDOTDIR`, the lifecycle markers, and the request and response FIFOs.
+- The renderer, the presenter, the color themes, and the TOML theme loader.
+- The completion, history, directory, and Git providers, on a bounded worker pool.
+- The config loader and `zdeck doctor`.
+
+Not built yet:
+
+- The interactive reactor that connects the terminal, the PTY, and the state machine. Until it lands, `zdeck --native` exits with a message, and the config file does not change the running UI.
 
 ## License
 
