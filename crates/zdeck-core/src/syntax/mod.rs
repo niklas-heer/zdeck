@@ -1,38 +1,155 @@
 //! Tolerant Zsh lexer, multiline completeness analyzer, cursor context extractor,
 //! and syntax highlighting span producer.
+//!
+//! Everything here is pure and total: arbitrary UTF-8 input (including malformed
+//! quoting, NUL bytes, and emoji) never panics, and every returned
+//! [`ByteSpan`](crate::proto::ByteSpan)
+//! lies on UTF-8 character boundaries within the input.
 
-use crate::proto::{ByteSpan, Completeness, CursorContext, HighlightSpan, Role, Token};
+mod cursor;
+mod highlight;
+mod lexer;
+mod scan;
+mod unquote;
+
+use crate::proto::{Completeness, CursorContext, HighlightSpan, IncompleteReason, Token};
+use lexer::{Block, Lexer};
+use scan::OpenKind;
 
 /// Lexes a Zsh command line into non-overlapping checked tokens.
+///
+/// Tokens appear in source order. Whitespace and line continuations are not
+/// covered by any token. A word may produce several adjacent tokens, for example
+/// `--out="$HOME/x"` yields a [`TokenKind::Flag`](crate::proto::TokenKind::Flag)
+/// for `--out=` followed by string and variable tokens. Assignments produce an
+/// [`TokenKind::Assignment`](crate::proto::TokenKind::Assignment) token for the
+/// `NAME=` prefix followed by tokens for the value. Reserved words (`if`, `do`,
+/// `{`, ...) and newlines are reported as operators; heredoc bodies are strings
+/// and their closing delimiter lines are redirects.
+///
+/// ```
+/// use zdeck_core::proto::TokenKind;
+/// use zdeck_core::syntax::lex;
+///
+/// let kinds: Vec<_> = lex("git log | wc -l").into_iter().map(|t| t.kind).collect();
+/// assert_eq!(
+///     kinds,
+///     [
+///         TokenKind::Command,
+///         TokenKind::Subcommand,
+///         TokenKind::Pipe,
+///         TokenKind::Command,
+///         TokenKind::Flag,
+///     ]
+/// );
+/// ```
 #[must_use]
-#[allow(clippy::missing_const_for_fn)]
-pub fn lex(_input: &str) -> Vec<Token> {
-    Vec::new()
+pub fn lex(input: &str) -> Vec<Token> {
+    Lexer::run(input).tokens
 }
 
 /// Checks whether a Zsh command line appears syntactically complete.
+///
+/// When several constructs are open, the innermost lexical construct wins,
+/// followed by a trailing backslash, a pending heredoc, a trailing `|`/`&&`/`||`,
+/// and finally the innermost open compound command.
+///
+/// ```
+/// use zdeck_core::proto::{Completeness, IncompleteReason};
+/// use zdeck_core::syntax::check_completeness;
+///
+/// assert_eq!(check_completeness("echo hi"), Completeness::Complete);
+/// assert_eq!(
+///     check_completeness("for f in *; do"),
+///     Completeness::Incomplete(IncompleteReason::UnclosedKeyword)
+/// );
+/// ```
 #[must_use]
-#[allow(clippy::missing_const_for_fn)]
-pub fn check_completeness(_input: &str) -> Completeness {
-    Completeness::Complete
+pub fn check_completeness(input: &str) -> Completeness {
+    let lexer = Lexer::run(input);
+    let reason = if let Some(open) = lexer.opens().first() {
+        Some(match open.kind {
+            OpenKind::Single => IncompleteReason::UnclosedSingleQuote,
+            OpenKind::Double | OpenKind::Ansi => IncompleteReason::UnclosedDoubleQuote,
+            OpenKind::Subst | OpenKind::Group => IncompleteReason::UnclosedSubshell,
+            OpenKind::Param => IncompleteReason::UnclosedBrace,
+        })
+    } else if lexer.trailing_backslash {
+        Some(IncompleteReason::TrailingBackslash)
+    } else if !lexer.heredocs.is_empty() {
+        Some(IncompleteReason::PendingHeredoc)
+    } else if lexer.trailing_op {
+        Some(IncompleteReason::TrailingOperator)
+    } else {
+        lexer.stack.last().map(|block| match block {
+            Block::Subshell => IncompleteReason::UnclosedSubshell,
+            Block::Brace => IncompleteReason::UnclosedBrace,
+            Block::If | Block::Loop | Block::Case => IncompleteReason::UnclosedKeyword,
+        })
+    };
+    reason.map_or(Completeness::Complete, Completeness::Incomplete)
 }
 
 /// Derives the active simple command, word list, replacement span, and position kind at `cursor`.
+///
+/// `cursor` is clamped onto a UTF-8 boundary no greater than `input.len()`.
+/// The active simple command is delimited by `|`, `&&`, `||`, `;`, `&`, newlines,
+/// subshell parentheses, and reserved words; leading `KEY=VAL` assignments and
+/// redirections are skipped. Inside an unterminated `$(...)` the context is
+/// computed for the inner command line.
+///
+/// `words` holds the unquoted full words of the simple command up to and
+/// including the current one, and `command` names the first word unless the
+/// cursor is on it. `current_word` is the unquoted text between the start of the
+/// word and the cursor, and `replace_span` covers the whole raw word (or is empty
+/// at the cursor after whitespace). For [`CursorPositionKind::VariableName`]
+/// both refer to the parameter name only; for `--flag=value` and `NAME=value`
+/// they refer to the value after `=`.
+///
+/// [`CursorPositionKind::VariableName`]: crate::proto::CursorPositionKind::VariableName
+///
+/// ```
+/// use zdeck_core::proto::CursorPositionKind;
+/// use zdeck_core::syntax::cursor_context;
+///
+/// let ctx = cursor_context("FOO=1 git che", 13);
+/// assert_eq!(ctx.command.as_deref(), Some("git"));
+/// assert_eq!(ctx.current_word, "che");
+/// assert_eq!(ctx.position_kind, CursorPositionKind::SubcommandOrArg);
+/// ```
 #[must_use]
-pub fn cursor_context(_input: &str, _cursor: usize) -> CursorContext {
-    CursorContext::default()
+pub fn cursor_context(input: &str, cursor: usize) -> CursorContext {
+    cursor::cursor_context(input, cursor)
 }
 
 /// Produces syntax highlight spans covering the entire input buffer without gaps.
+///
+/// Every command word is treated as a known command. Use
+/// [`highlight_with_known`] to flag unknown commands.
 #[must_use]
 pub fn highlight(input: &str) -> Vec<HighlightSpan> {
-    if input.is_empty() {
-        return Vec::new();
-    }
-    ByteSpan::new(0, input.len()).map_or_else(Vec::new, |span| {
-        vec![HighlightSpan {
-            span,
-            role: Role::Default,
-        }]
-    })
+    highlight::highlight_with_known(input, |_| true)
+}
+
+/// Produces gap-free highlight spans, marking command words for which
+/// `is_known_command` returns `false` as
+/// [`Role::SyntaxCommandInvalid`](crate::proto::Role::SyntaxCommandInvalid).
+///
+/// The callback receives the unquoted command word. Spans tile `0..input.len()`
+/// exactly, with adjacent spans of the same role merged.
+///
+/// ```
+/// use zdeck_core::proto::Role;
+/// use zdeck_core::syntax::highlight_with_known;
+///
+/// let spans = highlight_with_known("lss -la", |cmd| cmd == "ls");
+/// assert_eq!(spans[0].role, Role::SyntaxCommandInvalid);
+/// assert_eq!(spans.last().map(|s| s.span.end), Some(7));
+/// ```
+#[must_use]
+pub fn highlight_with_known(
+    input: &str,
+    is_known_command: impl Fn(&str) -> bool,
+) -> Vec<HighlightSpan> {
+    highlight::highlight_with_known(input, is_known_command)
 }
