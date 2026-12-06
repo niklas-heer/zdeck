@@ -51,6 +51,10 @@ pub struct Session {
     /// Whether one leading `\r\r\n` / `\r\n` should be stripped from the
     /// next PTY bytes after `Marker::Echoed`.
     pub strip_echo_newline: bool,
+    /// Whether `Sync`/`Names`/`History` were already requested in the
+    /// current prompt cycle. Only consulted when
+    /// [`crate::proto::DeckConfig::defer_sync_to_ready`] is set.
+    pub sync_requested_for_cycle: bool,
     /// Whether the Zsh history seed was requested.
     pub history_requested: bool,
     /// Whether the boot-timeout warning was already printed.
@@ -82,6 +86,7 @@ impl Session {
         self.ready_seen = false;
         self.sync_typeahead = None;
         self.awaiting_cursor = false;
+        self.sync_requested_for_cycle = false;
         self.set_mode(Mode::Syncing);
     }
 
@@ -106,10 +111,13 @@ impl Session {
     }
 
     /// Records `Marker::Echoed`: later PTY bytes are shell output, not ZLE echo.
-    pub const fn mark_echoed(&mut self) {
+    ///
+    /// `strip_newline` arms [`Session::strip_after_echo`] for the next chunk;
+    /// pass `false` for shells that do not print a newline after the echo.
+    pub const fn mark_echoed(&mut self, strip_newline: bool) {
         if matches!(self.mode, Mode::Submitting) && !self.echoed_seen {
             self.echoed_seen = true;
-            self.strip_echo_newline = true;
+            self.strip_echo_newline = strip_newline;
         }
     }
 

@@ -1499,6 +1499,7 @@ pub enum UpKeyMode {
 
 /// Deterministic configuration parameters for `Deck`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct DeckConfig {
     /// Handshake timeout before falling back to `Mode::Degraded`.
     pub boot_timeout: Micros,
@@ -1530,6 +1531,30 @@ pub struct DeckConfig {
     pub available_themes: Vec<(String, String)>,
     /// Name of the theme active when the session started.
     pub active_theme: String,
+    /// Whether to strip one leading `\r\n` from PTY output right after
+    /// `Marker::Echoed`. Zsh's ZLE prints that newline itself (`true`); Bash
+    /// emits `echoed` before running the line, so the first byte is real
+    /// command output and must be kept (`false`).
+    pub strip_after_echo: bool,
+    /// Whether `Sync`, `Names`, and the history seed wait for the first
+    /// `Marker::Ready` of a prompt cycle. Zsh reads requests as soon as
+    /// `precmd` returns (`false`); Bash only runs `bind -x` handlers once
+    /// Readline is reading the line (`true`).
+    pub defer_sync_to_ready: bool,
+    /// Whether aborting a `PS2` continuation writes raw `Ctrl-C` to the PTY
+    /// (`true`, Bash) instead of sending `ShellRequest::Abort` (`false`, Zsh).
+    pub abort_via_ctrl_c: bool,
+}
+
+impl DeckConfig {
+    /// Sets the shell-trait fields to the values Bash integration needs.
+    ///
+    /// The [`Default`] values describe Zsh, so a Zsh session needs no call.
+    pub const fn set_bash_traits(&mut self) {
+        self.strip_after_echo = false;
+        self.defer_sync_to_ready = true;
+        self.abort_via_ctrl_c = true;
+    }
 }
 
 impl Default for DeckConfig {
@@ -1550,6 +1575,9 @@ impl Default for DeckConfig {
             abbrs: BTreeMap::new(),
             available_themes: Vec::new(),
             active_theme: String::from("default"),
+            strip_after_echo: true,
+            defer_sync_to_ready: false,
+            abort_via_ctrl_c: false,
         }
     }
 }

@@ -193,7 +193,7 @@ impl Deck {
                 self.on_command_end(seq, exit_code, at_micros, effects);
             }
             Marker::Echoed if mode == Mode::Submitting => {
-                self.session.mark_echoed();
+                self.session.mark_echoed(self.config.strip_after_echo);
                 if !self.session.awaiting_abort_end {
                     let held = self.session.take_held();
                     if !held.is_empty() {
@@ -203,6 +203,9 @@ impl Deck {
             }
             Marker::Ready { .. } if mode == Mode::Syncing => {
                 self.session.ready_seen = true;
+                if self.config.defer_sync_to_ready && !self.session.sync_requested_for_cycle {
+                    self.request_sync(effects);
+                }
                 self.try_finish_sync(effects);
             }
             Marker::Start { at_micros, .. } if mode == Mode::Submitting => {
@@ -270,6 +273,17 @@ impl Deck {
 
         self.prompt_filter.clear();
         self.session.begin_sync();
+        if !self.config.defer_sync_to_ready {
+            self.request_sync(effects);
+        }
+    }
+
+    /// Sends the per-cycle `Sync`, `Names` (when stale), and one-time history
+    /// seed requests. Zsh calls this from `precmd`'s `end` marker; shells with
+    /// [`crate::proto::DeckConfig::defer_sync_to_ready`] call it on the first
+    /// `ready` marker of the cycle and ignore later duplicate `ready` redraws.
+    pub(super) fn request_sync(&mut self, effects: &mut Vec<Effect>) {
+        self.session.sync_requested_for_cycle = true;
         effects.push(Effect::SendShell(ShellRequest::Sync));
         self.maybe_request_names(effects);
         if !self.session.history_requested {
@@ -337,7 +351,11 @@ impl Deck {
         text.push('\n');
         self.session.restore_after_abort = Some(text);
         self.session.awaiting_abort_end = true;
-        effects.push(Effect::SendShell(ShellRequest::Abort));
+        if self.config.abort_via_ctrl_c {
+            effects.push(Effect::WritePty(vec![CTRL_C]));
+        } else {
+            effects.push(Effect::SendShell(ShellRequest::Abort));
+        }
     }
 
     // ------------------------------------------------------------------
@@ -419,7 +437,9 @@ impl Deck {
                     self.osc7_seq = None;
                 }
                 self.last_meta = meta;
-                if self.session.mode() == Mode::Syncing {
+                if self.session.mode() == Mode::Syncing
+                    && (!self.config.defer_sync_to_ready || self.session.sync_requested_for_cycle)
+                {
                     self.maybe_request_names(effects);
                 }
                 self.maybe_emit_osc7(effects);
