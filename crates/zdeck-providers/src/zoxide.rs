@@ -123,7 +123,7 @@ impl ZoxideProvider {
             command.env("_ZO_DATA_DIR", dir);
         }
 
-        let mut child = command.spawn().map_err(|err| spawn_error(&err))?;
+        let mut child = spawn_retry_etxtbsy(&mut command).map_err(|err| spawn_error(&err))?;
         let Some(stdout) = child.stdout.take() else {
             kill_and_reap(&mut child);
             return Err(QueryError::Io("zoxide stdout pipe missing".to_owned()));
@@ -263,6 +263,23 @@ fn shell_quote(path: &str) -> String {
     }
     quoted.push('\'');
     quoted
+}
+
+fn spawn_retry_etxtbsy(command: &mut Command) -> io::Result<Child> {
+    const MAX_ATTEMPTS: usize = 6;
+    for attempt in 0..MAX_ATTEMPTS {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err)
+                if err.kind() == io::ErrorKind::ExecutableFileBusy
+                    && attempt.saturating_add(1) < MAX_ATTEMPTS =>
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    command.spawn()
 }
 
 fn spawn_error(err: &io::Error) -> QueryError {

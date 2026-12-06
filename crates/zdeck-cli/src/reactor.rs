@@ -265,7 +265,7 @@ impl Session {
             zdot_dir: runtime.map(|dir| dir.zdot_dir().to_path_buf()),
             user_zdot_dir: std::env::var("ZDOTDIR").ok().filter(|dir| !dir.is_empty()),
             login: options.login,
-            cwd: None,
+            cwd: std::env::current_dir().ok(),
         };
         let pty = PtyHost::spawn(&spawn)?;
         let (pty_tx, pty_rx) = mpsc::channel::<Vec<u8>>();

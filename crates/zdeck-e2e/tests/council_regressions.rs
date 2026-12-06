@@ -423,9 +423,6 @@ fn assert_fsmonitor_trap_untouched(s: &Session) {
 }
 
 #[test]
-#[ignore = "bug: zdeck-cli spawns Zsh with `SpawnConfig { cwd: None }` (reactor.rs), and \
-            portable-pty then starts the shell in $HOME, not in the directory zdeck was \
-            launched from"]
 fn untrusted_git_fsmonitor_never_executes() {
     let s = boot(trapped_repo(Session::builder()).cwd("repo"));
     run(&s, "pwd > \"$HOME/boot_pwd.txt\"");

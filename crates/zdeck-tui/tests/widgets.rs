@@ -392,8 +392,8 @@ fn menu_drawer(selected: Option<usize>, total: usize) -> DrawerView {
 fn menu_border_title(selected: Option<usize>, total: usize) -> Option<String> {
     let terminal = draw(80, 24, &view(menu_drawer(selected, total)));
     rows(&terminal).iter().find_map(|line| {
-        let start = line.find('┌')?;
-        let rest = line.get(start.saturating_add('┌'.len_utf8())..)?;
+        let start = line.find('╭')?;
+        let rest = line.get(start.saturating_add('╭'.len_utf8())..)?;
         let end = rest.find('─')?;
         let title = rest.get(..end)?;
         (!title.is_empty()).then(|| title.to_owned())

@@ -860,7 +860,9 @@ impl Deck {
             QueryData::History(entries) => {
                 match self.overlay.as_mut() {
                     Some(overlay) if overlay.kind() == OverlayKind::History => {
-                        overlay.set_history(entries);
+                        if !entries.is_empty() {
+                            overlay.set_history(entries);
+                        }
                     }
                     Some(_) => return,
                     None => {
@@ -1373,6 +1375,9 @@ impl Deck {
         }
         self.menu.close();
         let mut overlay = OverlayState::new(kind);
+        if kind == OverlayKind::History {
+            overlay.set_history(self.local_history_entries());
+        }
         let initial = match kind {
             OverlayKind::History => self.editor.text().to_owned(),
             OverlayKind::Directory => String::new(),
@@ -1388,6 +1393,23 @@ impl Deck {
             kind: query,
         }));
         self.redraw(effects);
+    }
+
+    /// Converts local Zsh/session history into deduplicated newest-first overlay entries.
+    fn local_history_entries(&self) -> Vec<crate::proto::HistoryEntry> {
+        let mut seen = std::collections::HashSet::new();
+        let mut entries = Vec::new();
+        for cmd in self.history.entries().iter().rev() {
+            if !cmd.is_empty() && seen.insert(cmd.as_str()) {
+                entries.push(crate::proto::HistoryEntry {
+                    command: cmd.clone(),
+                    cwd: None,
+                    exit_code: None,
+                    duration_ms: None,
+                });
+            }
+        }
+        entries
     }
 
     /// Tab: the first press per generation always asks live Zsh completion,

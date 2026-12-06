@@ -3,12 +3,12 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Padding, Paragraph, Wrap};
 use zdeck_core::{InfoView, Role};
 
 use crate::theme::Theme;
 
-/// Renders `info` into `area` inside a bordered block titled with the command name.
+/// Renders `info` into `area` inside a rounded bordered block titled with the command name.
 ///
 /// The summary wraps to the panel width; lines that do not fit are clipped.
 pub fn render_info(frame: &mut Frame<'_>, area: Rect, info: &InfoView, theme: &Theme) {
@@ -20,8 +20,15 @@ pub fn render_info(frame: &mut Frame<'_>, area: Rect, info: &InfoView, theme: &T
         format!(" {} ", info.title),
         theme.style(Role::InfoTitle),
     ));
+    let padding = if area.width >= 6 {
+        Padding::horizontal(1)
+    } else {
+        Padding::ZERO
+    };
     let block = Block::bordered()
+        .border_type(BorderType::Rounded)
         .border_style(theme.style(Role::MenuBorder))
+        .padding(padding)
         .title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);

@@ -3,7 +3,7 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Block;
+use ratatui::widgets::{Block, BorderType};
 use zdeck_core::{MenuRowView, MenuView, Role, StyledSpan};
 
 use super::text::{draw_spans, fit_spans, span, spans_width, text_width};
@@ -16,7 +16,13 @@ const UNSELECTED_MARKER: &str = "  ";
 /// Minimum width of a description column before it is dropped.
 const MIN_DESCRIPTION_WIDTH: u16 = 4;
 
-/// Renders the completion menu into `area` inside a bordered block.
+/// One laid-out row inside the completion menu.
+struct MenuLine {
+    spans: Vec<StyledSpan>,
+    selected: bool,
+}
+
+/// Renders the completion menu into `area` inside a rounded bordered block.
 ///
 /// The border title shows the selection position as `selected/total`, or only the total
 /// while nothing is selected.
@@ -30,6 +36,7 @@ pub fn render_menu(frame: &mut Frame<'_>, area: Rect, menu: &MenuView, theme: &T
         theme.style(Role::MenuBorder),
     ));
     let block = Block::bordered()
+        .border_type(BorderType::Rounded)
         .border_style(theme.style(Role::MenuBorder))
         .title(title);
     let inner = block.inner(area);
@@ -39,12 +46,31 @@ pub fn render_menu(frame: &mut Frame<'_>, area: Rect, menu: &MenuView, theme: &T
     }
 
     let rows = menu_rows(menu, inner.width);
+    let selected_style = theme.style(Role::MenuItemSelected);
     let buf = frame.buffer_mut();
-    for (offset, spans) in rows.iter().take(usize::from(inner.height)).enumerate() {
+    for (offset, row) in rows.iter().take(usize::from(inner.height)).enumerate() {
         let y = inner
             .y
             .saturating_add(u16::try_from(offset).unwrap_or(u16::MAX));
-        draw_spans(buf, inner.x, y, spans, inner.width, theme);
+        if row.selected {
+            // Paint the full selection bar first, then preserve its background
+            // underneath match highlights and descriptions.
+            for col in inner.x..inner.x.saturating_add(inner.width) {
+                if let Some(cell) = buf.cell_mut((col, y)) {
+                    cell.set_style(selected_style);
+                }
+            }
+        }
+        draw_spans(buf, inner.x, y, &row.spans, inner.width, theme);
+        if row.selected
+            && let Some(bg) = selected_style.bg
+        {
+            for col in inner.x..inner.x.saturating_add(inner.width) {
+                if let Some(cell) = buf.cell_mut((col, y)) {
+                    cell.set_bg(bg);
+                }
+            }
+        }
     }
 }
 
@@ -57,7 +83,7 @@ fn menu_title(menu: &MenuView) -> String {
 }
 
 /// Lays out every menu line (headers and candidates) as styled spans, clipped to `width`.
-fn menu_rows(menu: &MenuView, width: u16) -> Vec<Vec<StyledSpan>> {
+fn menu_rows(menu: &MenuView, width: u16) -> Vec<MenuLine> {
     let has_description = menu.rows.iter().any(|row| row.description.is_some());
     let widest_name = menu
         .rows
@@ -84,7 +110,10 @@ fn menu_rows(menu: &MenuView, width: u16) -> Vec<Vec<StyledSpan>> {
         if let Some(group) = row.group.as_deref()
             && last_group != Some(group)
         {
-            lines.push(fit_spans(vec![span(group, Role::MenuHeader)], width));
+            lines.push(MenuLine {
+                spans: fit_spans(vec![span(group, Role::MenuHeader)], width),
+                selected: false,
+            });
             last_group = Some(group);
         }
 
@@ -92,7 +121,12 @@ fn menu_rows(menu: &MenuView, width: u16) -> Vec<Vec<StyledSpan>> {
         if show_description {
             let used = spans_width(&spans);
             let padding = description_start.saturating_sub(used);
-            spans.push(span(" ".repeat(usize::from(padding)), Role::Default));
+            let pad_role = if row.selected {
+                Role::MenuItemSelected
+            } else {
+                Role::Default
+            };
+            spans.push(span(" ".repeat(usize::from(padding)), pad_role));
             if let Some(description) = &row.description {
                 spans.extend(fit_spans(
                     vec![span(description.clone(), Role::MenuDescription)],
@@ -100,7 +134,10 @@ fn menu_rows(menu: &MenuView, width: u16) -> Vec<Vec<StyledSpan>> {
                 ));
             }
         }
-        lines.push(spans);
+        lines.push(MenuLine {
+            spans,
+            selected: row.selected,
+        });
     }
     lines
 }
