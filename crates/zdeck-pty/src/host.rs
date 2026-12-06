@@ -369,15 +369,21 @@ mod tests {
         let rx = pump(host.take_reader().unwrap());
         let mut seen = String::new();
         read_until(&rx, &mut seen, ">");
-        let term = std::env::var("TERM").unwrap_or_default();
-        let expected = format!(
-            "<{}|{}|{}|{}>",
-            "/zdeck-shim",
-            "/user-zdot",
-            term,
-            cwd.display()
-        );
-        assert!(seen.contains(&expected), "{seen:?} lacks {expected:?}");
+        let expected_cwd = cwd.display().to_string();
+        match std::env::var("TERM").ok().filter(|v| !v.is_empty()) {
+            Some(term) => {
+                let expected = format!("</zdeck-shim|/user-zdot|{term}|{expected_cwd}>");
+                assert!(seen.contains(&expected), "{seen:?} lacks {expected:?}");
+            }
+            None => {
+                // When the parent environment leaves TERM unset, portable-pty/sh may default it.
+                assert!(
+                    seen.contains("</zdeck-shim|/user-zdot|")
+                        && seen.contains(&format!("|{expected_cwd}>")),
+                    "{seen:?} lacks expected env/cwd"
+                );
+            }
+        }
         assert_eq!(host.wait().unwrap(), 0);
     }
 

@@ -250,7 +250,11 @@ mod tests {
         assert_eq!(a.input_modes, b.input_modes);
         assert_eq!(a.output_modes, b.output_modes);
         assert_eq!(a.control_modes, b.control_modes);
-        assert_eq!(a.local_modes, b.local_modes);
+        // BSD/macOS kernels transiently set PENDIN when restoring ICANON via tcsetattr.
+        assert_eq!(
+            a.local_modes.difference(LocalModes::PENDIN),
+            b.local_modes.difference(LocalModes::PENDIN),
+        );
     }
 
     #[test]
