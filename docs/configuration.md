@@ -2,7 +2,7 @@
 
 `zdeck` reads one optional settings file, `config.toml`. It also reads a few environment variables and one optional theme file. This page lists every setting, its limits, and what happens when a value is wrong.
 
-Status: `zdeck doctor` loads and reports these settings today. The interactive session does not apply them yet, because its runtime is still being wired. See [Status](#status).
+Status: the interactive session and `zdeck doctor` both read these settings at startup. Restart `zdeck` after you change the file. See [Status](#status).
 
 ## File location
 
@@ -16,6 +16,8 @@ If `XDG_CONFIG_HOME` is unset or empty, `zdeck` uses `$HOME/.config/zdeck/config
 
 The file is optional. A missing file means defaults.
 
+To read a different file, start `zdeck` with `--config <path>`. That path replaces the default location. A missing file at that path also means defaults.
+
 ## Rules
 
 - Every setting is optional. A setting you leave out keeps its default.
@@ -28,11 +30,11 @@ The file is optional. A missing file means defaults.
 | Key | Type | Default | Allowed values | Meaning |
 | --- | --- | --- | --- | --- |
 | `theme` | string | `"default"` | A preset name or a path to a theme file | Color theme. See [Themes](#themes). |
-| `show_info_panel` | boolean | `true` | `true` or `false` | Show the info panel next to completions. |
+| `show_info_panel` | boolean | `true` | `true` or `false` | Show the info panel next to completions at startup. `F1` shows or hides it for the current session. |
 | `max_menu_rows` | integer | `8` | `1` to `30` | Most completion rows visible at once. |
 | `max_editor_lines` | integer | `8` | `1` to `24` | Most editor lines visible before the editor scrolls. |
 | `duration_threshold_ms` | integer | `2000` | Any value from `0` up | Show the duration badge only for commands that take at least this long. |
-| `boot_timeout_ms` | integer | `5000` | `500` to `30000` | How long to wait for Zsh to finish starting before falling back to plain passthrough. |
+| `boot_timeout_ms` | integer | `5000` | `500` to `30000` | How long to wait for Zsh to finish starting. If Zsh is not ready in time, `zdeck` passes every key straight to Zsh for the rest of the session. |
 | `completion_debounce_ms` | integer | `40` | `0` to `1000` | Wait this long after a keystroke before asking for completions. |
 
 Numbers outside a range are moved to the nearest limit. For example, `max_menu_rows = 100` becomes `30`.
@@ -48,6 +50,12 @@ duration_threshold_ms = 1000
 boot_timeout_ms = 5000
 completion_debounce_ms = 60
 ```
+
+### Cursor position timeout
+
+`zdeck` asks the terminal for the cursor position (a `CSI 6n` query) and waits for the reply. It waits 800 ms. If the reply does not arrive in time, `zdeck` stops waiting and continues with the prompt at the bottom row.
+
+This value is built into `zdeck`. It is not a `config.toml` key, so the file cannot change it.
 
 ## Themes
 
@@ -167,4 +175,4 @@ Each check has a status of `ok`, `warn`, or `missing`.
 
 ## Status
 
-These settings are loaded and validated by `zdeck doctor`. The interactive session still starts with built-in defaults and does not read `config.toml` or apply the theme. The reactor is the part that will apply them.
+The interactive session and `zdeck doctor` read `config.toml` once, at startup. The session applies the settings in the options table and the theme. A change takes effect the next time `zdeck` starts.

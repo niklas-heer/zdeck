@@ -17,9 +17,9 @@ These three keys always do the same thing in the prompt. Enter never gets lost, 
 | Key | Menu closed | Menu open, no row highlighted | Menu open, row highlighted |
 | --- | --- | --- | --- |
 | `Enter` | Submits the line to Zsh | Submits the line to Zsh | Accepts the highlighted item. Does not submit. |
-| `Tab` | Opens the menu, inserts the common prefix of the matches, or selects a row | Advances the selection | Advances the selection |
-| `Shift-Tab` | Moves the selection backward | Moves the selection backward | Moves the selection backward |
-| `Esc` | Does nothing to the buffer | Closes the menu | Closes the menu |
+| `Tab` | Starts completion for the word at the cursor | Inserts the shared prefix, or accepts the only match. Otherwise selects the next row. | Inserts the shared prefix, or accepts the only match. Otherwise selects the next row. |
+| `Shift-Tab` | Starts completion, like `Tab` | Selects the previous row. With no row selected, selects the last row. | Selects the previous row. |
+| `Esc` | Clears ghost text. The line is unchanged. | Closes the menu | Closes the menu |
 
 Rules behind the table:
 
@@ -60,16 +60,18 @@ What `Up` and `Down` do depends on the state of the prompt. `Ctrl-P` and `Ctrl-N
 
 | State | `Up` | `Down` |
 | --- | --- | --- |
-| Completion menu open | Select the previous row | Select the next row |
+| Completion menu open | Select the previous row. With no row selected, select the last row. | Select the next row. With no row selected, select the first row. |
 | Buffer has more than one line | Move the cursor up one line | Move the cursor down one line |
 | Otherwise | Previous history entry | Next history entry |
+
+The menu can be open without a selected row. This happens when suggestions appear while you type. In that state, `Up` selects a menu row and does not reach history. Press `Esc` to close the menu. After that, `Up` moves through history.
 
 ### Editing text
 
 | Key | Action |
 | --- | --- |
 | `Backspace`, `Ctrl-H` | Delete the character before the cursor. |
-| `Delete`, `Ctrl-D` | Delete the character at the cursor. |
+| `Delete`, `Ctrl-D` | Delete the character at the cursor. On an empty line, nothing happens. `Ctrl-D` does not exit `zdeck`. Type `exit` to end the session. |
 | `Ctrl-W` | Delete the word before the cursor. |
 | `Alt-Backspace` | Delete one path segment before the cursor. |
 | `Ctrl-K` | Cut from the cursor to the end of the line. |
@@ -85,19 +87,19 @@ What `Up` and `Down` do depends on the state of the prompt. `Ctrl-P` and `Ctrl-N
 | --- | --- |
 | `Ctrl-R` | Open the history overlay. |
 | `Alt-C` | Open the directory jump overlay. |
-| `F1` | Show or hide the info panel. |
+| `F1` | Show or hide the info panel for this session. |
 | `Ctrl-Z` | When the buffer is empty, run `fg` to resume a suspended job. With text in the buffer, it does nothing. |
 
 ## Completion menu
 
-`Tab` opens the menu and inserts the common prefix of the candidates when they share one. Completions are requested after a short debounce while you type. See [`completion_debounce_ms`](configuration.md#options).
+`Tab` starts completion. Completions are requested after a short debounce while you type. See [`completion_debounce_ms`](configuration.md#options). Accepting a row or pressing `Esc` closes the menu.
 
 | Key | Action |
 | --- | --- |
-| `Tab` | Next row, or open the menu and insert the common prefix. |
-| `Shift-Tab` | Previous row. |
-| `Up`, `Ctrl-P` | Previous row. |
-| `Down`, `Ctrl-N` | Next row. |
+| `Tab` | Start completion when the menu is closed. When it is open, insert the shared prefix, accept the only match, or select the next row. |
+| `Shift-Tab` | Start completion when the menu is closed. When it is open, select the previous row. |
+| `Up`, `Ctrl-P` | Previous row. With no row selected, select the last row. |
+| `Down`, `Ctrl-N` | Next row. With no row selected, select the first row. |
 | `PageUp` | Move up one page of rows. |
 | `PageDown` | Move down one page of rows. |
 | `Enter` | Accept the highlighted row without submitting. Submits when no row is highlighted. |
@@ -140,4 +142,4 @@ Keys that you type while a command runs are not lost. Zsh keeps them in its line
 
 ## Status
 
-The keymap is implemented and tested in `zdeck-core`. The interactive loop that reads your keys and sends them through this keymap is not wired yet. `zdeck --native` currently prints a message and exits. Treat the tables above as the planned behavior that the tests check.
+The keymap in `zdeck-core` defines these bindings, and the interactive session uses it for every key in the prompt. Tests in `zdeck-core` check the keymap and the editor rules on this page.

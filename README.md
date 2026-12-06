@@ -4,12 +4,12 @@
 
 Full-screen programs such as `vim`, `less`, `btop`, and `ssh` run without changes. When a command starts, `zdeck` steps aside and passes your keys straight to the program.
 
-Status: early development. The core engine, the Zsh bridge, the renderer, the config loader, and `zdeck doctor` are built and tested. The live interactive session is not wired up yet. See [Status](#status).
+Status: early development. The interactive session, the Zsh bridge, the renderer, the config loader, and `zdeck doctor` are built and tested. See [Status](#status).
 
 ## Key capabilities
 
 - **Inline flight deck.** The editor, completions, and status bar draw in a band at the bottom of the screen. Output above the band stays in your scrollback.
-- **Persistent real Zsh.** `zdeck` runs one Zsh process in a pseudo-terminal (PTY). Commands, history, and state persist between prompts.
+- **Persistent real Zsh.** `zdeck` runs one Zsh process in a pseudo-terminal (PTY). A PTY makes a program think it runs in a real terminal. Commands, history, and state persist between prompts.
 - **Passthrough while running.** After you submit a command, every key goes to the running program unchanged.
 - **Predictable keys.** In the prompt, `Enter` submits the line unless a completion row is highlighted. `Tab` drives completion. `Esc` closes whatever is open and never edits the line.
 - **Ecosystem integration.** Built to use Carapace completions and info, Atuin history (`Ctrl-R`), Zoxide directories (`Alt-C`), Git status, and live Zsh completions and aliases.
@@ -21,7 +21,7 @@ Status: early development. The core engine, the Zsh bridge, the renderer, the co
 You need a stable Rust toolchain. The version is pinned in `rust-toolchain.toml`. You also need `zsh` on your `PATH`.
 
 ```sh
-# Print the usage line
+# Start the flight deck in the current terminal
 cargo run
 
 # Check your setup: zsh, optional helpers, terminal variables, and config file
@@ -34,25 +34,27 @@ cargo run -- doctor --json
 cargo install --path crates/zdeck-cli
 ```
 
-The `--native` flag is the entry point for the interactive session. It is not wired up yet, so it prints a message and exits with a failure status.
-
-```sh
-zdeck --native
-```
+`zdeck` needs an interactive terminal on stdin. When stdin is a pipe or a file, it exits with an error. Use `zdeck doctor` in scripts.
 
 ### Command-line options
 
 | Option | Effect |
 | --- | --- |
-| `zdeck` or `zdeck --help` | Print the usage line. |
-| `zdeck --version` | Print the version. |
+| `zdeck` | Start the interactive session. `zdeck` runs Zsh in a PTY and draws the editor and panels below the output. |
+| `-l`, `--login` | Start Zsh as a login shell. |
+| `--native` | Run plain Zsh with no zdeck hooks. Keys and output pass straight through. |
+| `--zsh <path>` | Use this Zsh executable instead of `zsh` from `PATH`. `--zsh=<path>` also works. |
+| `--config <path>` | Read this config file instead of the default file. `--config=<path>` also works. |
 | `zdeck doctor` | Print the environment report. Exits with failure when `zsh` is missing. |
 | `zdeck doctor --json` | Print the report as one line of JSON. |
-| `zdeck --native` | Start the interactive session. Not wired up yet. |
+| `zdeck version`, `zdeck --version`, `zdeck -V` | Print the version. |
+| `zdeck help`, `zdeck --help`, `zdeck -h` | Print the usage text. |
+
+`doctor`, `version`, and `help` must be the first argument. For example, `zdeck --login doctor` is an error.
 
 ## Configuration
 
-`zdeck` reads an optional file at `$XDG_CONFIG_HOME/zdeck/config.toml`. It sets the theme, the info panel, menu and editor sizes, and timing limits. See [docs/configuration.md](docs/configuration.md) for every option.
+`zdeck` reads an optional file at `$XDG_CONFIG_HOME/zdeck/config.toml`. When `XDG_CONFIG_HOME` is unset, it reads `$HOME/.config/zdeck/config.toml`. The file sets the theme, the info panel, menu and editor sizes, and timing limits. The interactive session and `zdeck doctor` both read it at startup, so restart `zdeck` after you change it. See [docs/configuration.md](docs/configuration.md) for every option.
 
 ## Documentation
 
@@ -65,13 +67,13 @@ zdeck --native
 
 | Crate | Description |
 | --- | --- |
-| `zdeck-core` | Sans-I/O state machine, protocol model, and deterministic simulation logic. Has no dependencies. |
+| `zdeck-core` | Sans-I/O state machine, keymap, editor, completion ranking, and protocol model. Its only dependencies are three libraries for Unicode text and fuzzy matching. |
 | `zdeck-shell` | Headless ZLE Zsh bootstrap, runtime directory, and FIFO frame codec. |
 | `zdeck-pty` | Unix PTY host, raw-mode terminal guard, FIFOs, and signal handling. |
 | `zdeck-tui` | Ratatui `DeckBackend` without crossterm, inline presenter, widgets, and themes. |
 | `zdeck-providers` | Bounded worker pool and completion, history, directory, and Git providers. |
 | `zdeck-sim` | Deterministic simulation testing harness. |
-| `zdeck-e2e` | End-to-end tests against a real Zsh on an outer PTY. |
+| `zdeck-e2e` | End-to-end tests. They run the compiled `zdeck` binary and a real Zsh on an outer PTY. |
 | `zdeck-cli` | The `zdeck` binary: entrypoint, config loader, `zdeck doctor`, and the runtime reactor. |
 
 ## Development
@@ -122,10 +124,11 @@ Built and tested:
 - The renderer, the presenter, the color themes, and the TOML theme loader.
 - The completion, history, directory, and Git providers, on a bounded worker pool.
 - The config loader and `zdeck doctor`.
+- The interactive session. The reactor connects the terminal, the PTY, and the state machine. The end-to-end suite runs the `zdeck` binary against a real Zsh.
 
-Not built yet:
+Known gaps:
 
-- The interactive reactor that connects the terminal, the PTY, and the state machine. Until it lands, `zdeck --native` exits with a message, and the config file does not change the running UI.
+- `Ctrl-D` on an empty line does nothing. It does not exit `zdeck`. Type `exit` to end the session.
 
 ## License
 

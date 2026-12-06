@@ -10,17 +10,17 @@ The code follows one rule. The state machine is pure. It takes events, such as a
 
 ## Crates
 
-The workspace has eight crates. The `zdeck-core` crate has no dependencies.
+The workspace has eight crates. The `zdeck-core` crate uses no other workspace crate. Its three direct dependencies are libraries for Unicode text and fuzzy matching.
 
 | Crate | Role | Depends on |
 | --- | --- | --- |
-| `zdeck-core` | Pure state machine: keymap, editor, completion ranking, syntax analysis, info panel, and the OSC 7734 parser. It never reads the clock, a PTY, or a process. | Nothing |
+| `zdeck-core` | Pure state machine: keymap, editor, completion ranking, syntax analysis, info panel, and the OSC 7734 parser. It never reads the clock, a PTY, or a process. | Nothing in the workspace |
 | `zdeck-shell` | Zsh bootstrap: writes the `ZDOTDIR` shim, creates the private runtime directory and FIFOs, and encodes the request and response frames. | `zdeck-core` |
 | `zdeck-pty` | OS primitives: spawns Zsh on a PTY, sets raw mode with an RAII guard, opens FIFOs, and handles signals. | `zdeck-core` |
 | `zdeck-tui` | Rendering: a Ratatui backend that writes bytes to any `Write`, an inline presenter, widgets, and color themes. | `zdeck-core` |
 | `zdeck-providers` | Bounded worker pool with cancellation, and adapters for Carapace, Atuin, Zoxide, Git, and the file system. | `zdeck-core` |
-| `zdeck-sim` | Deterministic simulation testing (DST) harness. | `zdeck-core`, `zdeck-tui` |
-| `zdeck-e2e` | End-to-end test kit that runs a real Zsh on an outer PTY. | `zdeck-core` |
+| `zdeck-sim` | Deterministic simulation testing (DST) harness. It also uses the `vt100` and `vte` parsers as oracles. | `zdeck-core`, `zdeck-tui` |
+| `zdeck-e2e` | End-to-end test kit. It starts the compiled `zdeck` binary and a real Zsh on an outer PTY. | Nothing in the workspace |
 | `zdeck-cli` | The `zdeck` binary: entrypoint, config file loader, `zdeck doctor`, and the runtime reactor. | All of the above except `zdeck-sim` and `zdeck-e2e` |
 
 ## Sans-I/O core
@@ -120,7 +120,7 @@ The inline presenter places the UI in a band at the bottom of the screen. When t
 
 ## Runtime
 
-The runtime uses dedicated OS threads instead of an async runtime. One thread reads stdin, one reads the PTY, one reads the FIFOs, and one handles signals. Each sends events into one channel. The planned main loop reads that channel and calls `Deck::handle`.
+The runtime uses dedicated OS threads instead of an async runtime. One thread reads stdin, one reads the PTY, one reads the FIFOs, and one handles signals. Each sends events into one channel. The reactor in `zdeck-cli` reads that channel. For each event, it calls `Deck::handle` and carries out the returned effects.
 
 Completion, history, and Git providers run on a bounded worker pool. Each request has a generation number, and the pool can cancel every request older than a given generation. A provider that times out or is superseded has its child process group killed.
 
@@ -132,7 +132,7 @@ Each crate has unit and integration tests. Three suites go further:
 
 - **Deterministic simulation (`zdeck-sim`).** The harness runs the production `Deck` and presenter. It uses a virtual terminal, a fake Zsh actor, fake providers, and a seeded scheduler. One `u64` seed fixes every random choice: byte chunking, latency, and the workload. A failing seed can be replayed exactly. `minimize_steps` reduces a failing event sequence to a smaller one that still fails. The harness runs thirteen checks, labeled I1 through I13, over terminal state and keybinding behavior.
 - **Virtual terminal oracle.** Every byte that `zdeck` writes goes through two independent parsers, `vt100` and `vte`. The oracle checks that the screen state matches the model.
-- **End-to-end (`zdeck-e2e`).** These tests start a real Zsh on an outer PTY and drive it with real keys.
+- **End-to-end (`zdeck-e2e`).** These tests start a real Zsh on an outer PTY and drive the `zdeck` binary with real keys.
 
 Run them with the commands in the [README](../README.md#verification).
 
@@ -148,4 +148,4 @@ The `decisions/` directory holds the accepted architecture and tooling decisions
 
 ## Status
 
-The core state machine, parsers, keymap, completion ranking, theme loader, `zdeck doctor`, and the Zsh bridge are implemented and tested. The reactor that connects them to a live terminal is not finished. `Deck::handle` currently handles terminal resize and PTY exit. The keymap and the rendering pipeline are tested in simulation, but they do not yet drive an interactive session. Until the reactor is wired, `zdeck --native` exits with a message.
+The crates in the table above are implemented. The reactor in `zdeck-cli` connects the terminal, the PTY, and the state machine, so `zdeck` runs an interactive session. The end-to-end suite runs that session against a real Zsh. Known gap: `Ctrl-D` on an empty line does nothing. See [keybindings](keybindings.md#editing-text).
