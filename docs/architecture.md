@@ -15,8 +15,8 @@ The workspace has eight crates. The `zdeck-core` crate uses no other workspace c
 | Crate | Role | Depends on |
 | --- | --- | --- |
 | `zdeck-core` | Pure state machine: keymap, editor, completion ranking, syntax analysis, info panel, and the OSC 7734 parser. It never reads the clock, a PTY, or a process. | Nothing in the workspace |
-| `zdeck-shell` | Zsh bootstrap: writes the `ZDOTDIR` shim, creates the private runtime directory and FIFOs, and encodes the request and response frames. | `zdeck-core` |
-| `zdeck-pty` | OS primitives: spawns Zsh on a PTY, sets raw mode with an RAII guard, opens FIFOs, and handles signals. | `zdeck-core` |
+| `zdeck-shell` | Shell bootstrap: picks Zsh or Bash, writes the Zsh `ZDOTDIR` shim or the Bash `--rcfile` shim, creates the private runtime directory and FIFOs, encodes the request and response frames, and indexes `$PATH` for Bash. | `zdeck-core` |
+| `zdeck-pty` | OS primitives: spawns Zsh or Bash on a PTY, sets raw mode with an RAII guard, opens FIFOs, and handles signals. | `zdeck-core` |
 | `zdeck-tui` | Rendering: a Ratatui backend that writes bytes to any `Write`, an inline presenter, widgets, and color themes. | `zdeck-core` |
 | `zdeck-providers` | Bounded worker pool with cancellation, and adapters for Carapace, Atuin, Zoxide, Git, and the file system. | `zdeck-core` |
 | `zdeck-sim` | Deterministic simulation testing (DST) harness. It also uses the `vt100` and `vte` parsers as oracles. | `zdeck-core`, `zdeck-tui` |
@@ -85,6 +85,47 @@ Before each `end` marker, Zsh sends a shell state snapshot. It holds the prompt 
 
 While a command runs, the bridge uses a private keymap in which every byte, including Enter, inserts text. Keys you type stay in Zsh's buffer. When the prompt returns, `zdeck` sends a `Sync` request and takes that text back into its editor. Enter arrives as a carriage return, so the line discipline behaves the same as in a normal terminal.
 
+## Bash integration
+
+`zdeck` can host Bash 3.2 to 5.3 instead of Zsh. The user guide is [Bash](bash.md). This section explains how the bridge differs from the Zsh one.
+
+### Shell boundary
+
+`zdeck-shell` names the hosted shell with `ShellKind::Zsh` or `ShellKind::Bash`. `resolve_shell` maps a `--shell`, `--zsh`, or `--bash` flag, the `shell` key in `config.toml`, or `$SHELL` (for `auto`) to a `ShellKind` and an executable. It never runs the shell. Zsh is the default.
+
+For Bash, `zdeck-shell` also parses the version into a `BashTier`. Each tier enables one more capability: typeahead recovery (4.3+), `$EPOCHREALTIME` durations (5.0+), and `PROMPT_COMMAND` arrays (5.1+).
+
+### Core stays shell-agnostic
+
+`zdeck-core` has no `ShellKind`. Three `DeckConfig` flags describe the only behavior that differs between the shells:
+
+| Flag | Zsh (default) | Bash |
+| --- | --- | --- |
+| `strip_after_echo` | `true`: drop the newline ZLE prints after it echoes the line. | `false`: Bash sends `echoed` before the command runs, so the next byte is real output. |
+| `defer_sync_to_ready` | `false`: send `Sync`, `Names`, and the history seed on `end`. | `true`: wait for the first `ready`, because Bash runs `bind -x` handlers only while Readline reads a line. |
+| `abort_via_ctrl_c` | `false`: leave `PS2` with an `Abort` request. | `true`: write a raw `Ctrl-C` to the PTY, since Bash would never read the request. |
+
+`DeckConfig::set_bash_traits()` sets all three for a Bash session. The defaults describe Zsh, so a Zsh session keeps its script, its 6.5 ms cold start, and its simulation traces unchanged.
+
+### Requests and triggers
+
+Bash uses the same request and response FIFOs, with two differences:
+
+- **NUL-delimited requests.** `encode_bash_request` ends every request field with a NUL byte, so Bash reads each field with `IFS= read -r -d ''`. Embedded NULs are dropped. Responses use the same frame format as Zsh.
+- **Two-byte triggers without `ESC`.** Bash 3.2 rejects longer `bind -x` sequences, so the host writes `US r` (`0x1f 0x72`) to run a request and `US s` (`0x1f 0x73`) to submit. A typed-ahead `Escape` can never combine with either trigger.
+
+### Unified submit
+
+Every Bash version from 3.2 to 5.3 and later submits the same way. The submit trigger loads the line from the request FIFO, and Bash runs `__zdeck_pre;eval` on it at top level. `__zdeck_pre` emits the `accept` and `start` markers, then `eval` runs the line. This path avoids `PS0`, which Bash 3.2 lacks, and the gaps of a `DEBUG` trap. On Bash 5.0, which exits on an `eval` syntax error, the bridge checks the line's syntax first.
+
+### File descriptor isolation
+
+The Bash bridge opens each FIFO when a handler needs it and closes it before the handler returns. No control file descriptor stays open while a command runs, so child processes never inherit one. The hooks also run `declare +x PS1 PS2` and `set +x`, so the nonce never reaches a child's environment or a trace.
+
+### Command indexing on the host
+
+Bash has no cheap equivalent of Zsh's `${(ko)commands}`. `compgen -c` takes about 100 ms. Instead, the `names` frame from Bash carries `@PATH@` followed by the value of `$PATH`. The host lists those directories in Rust with `scan_path_commands`, which feeds live command validity and command tags.
+
 ## Lifecycle markers
 
 Zsh reports its state with private OSC 7734 sequences:
@@ -145,6 +186,7 @@ The `decisions/` directory holds the accepted architecture and tooling decisions
 - Authenticating in-band markers with a session nonce.
 - Rendering the inline UI through a custom `DeckBackend`.
 - Using dedicated OS threads without an async runtime.
+- Supporting tiered Bash 3.2 to 5.3 through one unified `eval` submit path.
 
 ## Status
 

@@ -37,6 +37,18 @@ jobs:
       - name: Install Zsh
         if: matrix.install_zsh
         run: sudo apt-get update && sudo apt-get install -y zsh
+      - name: Check Bash (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          command -v bash
+          bash --version
+      - name: Check stock /bin/bash (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          test -x /bin/bash || { echo "::error::/bin/bash is missing"; exit 1; }
+          /bin/bash --version
+          /bin/bash -c '[ "${BASH_VERSINFO[0]}" -eq 3 ] && [ "${BASH_VERSINFO[1]}" -eq 2 ]' \
+            || echo "::warning::/bin/bash is not Bash 3.2"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

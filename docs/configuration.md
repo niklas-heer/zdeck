@@ -2,6 +2,8 @@
 
 `zdeck` reads one optional settings file, `config.toml`. You can edit it directly, update settings interactively with `zdeck settings`, or switch themes live with `F2`.
 
+To host Bash instead of Zsh, see [Bash](bash.md).
+
 ## File location
 
 ```text
@@ -24,6 +26,7 @@ Pass `--config <path>` to load a different file for one session.
 
 | Key | Type | Default | Allowed values | Meaning |
 | --- | --- | --- | --- | --- |
+| `shell` | string | `"zsh"` | `"zsh"`, `"bash"`, `"auto"`, or a path to a `zsh` or `bash` executable | Shell to host. `"auto"` follows `$SHELL` and falls back to Zsh. A `--shell`, `--zsh`, or `--bash` flag overrides it. See [Bash](bash.md). |
 | `theme` | string | `"auto"` | `"auto"`, `"omarchy"`, a preset name, or a TOML file path | Active color theme. See [Themes](#themes). |
 | `up_key_mode` | string | `"search"` | `"search"` or `"cycle"` | `"search"` opens the History Recall drawer on `Up`; `"cycle"` steps inline without a drawer. |
 | `icons` | boolean | `false` | `true` or `false` | `true` uses Nerd Font glyphs; `false` uses portable Unicode (falling back to ASCII on non-UTF-8 locales). |
@@ -33,7 +36,7 @@ Pass `--config <path>` to load a different file for one session.
 | `max_menu_rows` | integer | `8` | `1` to `30` | Maximum visible completion, recall, or overlay rows. |
 | `max_editor_lines` | integer | `8` | `1` to `24` | Maximum visible editor lines before vertical scrolling. |
 | `duration_threshold_ms` | integer | `2000` | `0` or greater | Minimum command duration in milliseconds before showing the status bar duration badge. |
-| `boot_timeout_ms` | integer | `5000` | `500` to `30000` | Handshake timeout before falling back to transparent passthrough until Zsh finishes booting. |
+| `boot_timeout_ms` | integer | `5000` | `500` to `30000` | Handshake timeout before falling back to transparent passthrough until the shell finishes booting. |
 | `cursor_query_timeout_ms` | integer | `800` | `100` to `5000` | Timeout waiting for the terminal's `CSI 6n` cursor position reply. |
 | `completion_debounce_ms` | integer | `40` | `0` to `1000` | Debounce delay after a keystroke before requesting passive completions. |
 | `[abbr]` | table of strings | `{}` | `alias = "expansion"` pairs | Fish-style abbreviations expanded on `Space` at command position (never on `Enter`). |
@@ -41,6 +44,7 @@ Pass `--config <path>` to load a different file for one session.
 ### Example
 
 ```toml
+shell = "zsh"
 theme = "auto"
 up_key_mode = "search"
 icons = true
@@ -65,6 +69,8 @@ Run `zdeck settings` in any interactive terminal to edit Appearance, Behavior, a
 - `Tab` / `Shift-Tab`: switch between Appearance, Behavior, and Abbreviations
 - `s` or `Ctrl-S`: save changes atomically to `config.toml`
 - `Esc` or `q`: quit (asks once to confirm if there are unsaved changes)
+
+The Behavior section includes a `Shell` toggle that cycles `shell` between `zsh`, `bash`, and `auto`. The new shell applies to the next `zdeck` session.
 
 ## Themes
 
@@ -142,10 +148,13 @@ Each table supports `fg`, `bg`, `bold`, `dim`, `italic`, `underlined`, and `reve
 | `XDG_CONFIG_HOME` | Base directory for `zdeck/config.toml`. |
 | `XDG_STATE_HOME` | Base directory for Omarchy's `omarchy/current/theme/colors.toml`. |
 | `XDG_CACHE_HOME` | Cache directory for Cobra binary inspection verdicts (`zdeck/cobra-verdicts.json`, mode `0600`). |
-| `XDG_RUNTIME_DIR` | Private directory for Zsh control FIFOs (falls back to `/tmp`). |
+| `XDG_RUNTIME_DIR` | Private directory for the shell control FIFOs (falls back to `/tmp`). |
+| `SHELL` | Shell to host when `shell = "auto"` or `--shell auto`. |
 | `NO_COLOR` | Disables all colors when non-empty. |
 | `TERM`, `COLORTERM` | Used for truecolor detection (256-color downgrade when absent) and `zdeck doctor`. |
 
 ## `zdeck doctor`
 
-Run `zdeck doctor` (or `zdeck doctor --json`) to inspect `zsh`, optional helpers (`carapace`, `atuin`, `zoxide`, `git`), terminal variables, Omarchy theme detection, active config path, and effective v0.2 settings (`theme`, `up_key_mode`, `icons`, `cobra_complete`, `[abbr]` count).
+Run `zdeck doctor` (or `zdeck doctor --json`) to inspect `zsh`, optional helpers (`carapace`, `atuin`, `zoxide`, `git`), terminal variables, Omarchy theme detection, active config path, and effective settings (`theme`, `up_key_mode`, `icons`, `cobra_complete`, `[abbr]` count).
+
+Run `zdeck doctor --shell bash` (or `--shell <path>`) to inspect a Bash executable instead. The report shows the detected Bash version, its feature tier, and which features a newer Bash would unlock. See [Bash](bash.md#check-your-setup).
