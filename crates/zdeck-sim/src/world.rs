@@ -24,8 +24,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use zdeck_core::{
-    Deck, DeckConfig, Effect, Event, Generation, Micros, PresentOp, QueryData, QueryError,
-    QueryKind, QueryReply, QueryRequest, Size, SourceId, TimerId,
+    Deck, DeckConfig, Effect, Event, Generation, Micros, Mode, PresentOp, QueryData, QueryError,
+    QueryKind, QueryReply, QueryRequest, Size, SourceId, TerminalModes, TimerId,
 };
 use zdeck_tui::{Presenter, Theme};
 
@@ -248,6 +248,28 @@ pub enum TraceEntry {
     },
 }
 
+/// Per-dispatch snapshot used by the invariant checkers.
+///
+/// One record is appended every time an event is fed to `Deck::handle`, after
+/// all of its effects have executed against the simulated peers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchRecord {
+    /// Index of the [`TraceEntry::Event`] that started this dispatch.
+    pub trace_index: usize,
+    /// Deck mode before the event.
+    pub mode_before: Mode,
+    /// Deck mode after the event.
+    pub mode_after: Mode,
+    /// Deck size after the event.
+    pub size_after: Size,
+    /// `view().desired_height` after the event.
+    pub desired_height: u16,
+    /// Virtual terminal modes (independent `vte` audit) after the effects ran.
+    pub term_modes: TerminalModes,
+    /// Whether the virtual terminal shows the alternate screen after the effects ran.
+    pub term_alt_screen: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Channel {
     Pty,
@@ -280,6 +302,7 @@ pub struct SimWorld {
     delivery_counter: u64,
     channel_tail: BTreeMap<Channel, Micros>,
     trace: Vec<TraceEntry>,
+    dispatches: Vec<DispatchRecord>,
     exit_code: Option<i32>,
 }
 
@@ -290,13 +313,19 @@ impl SimWorld {
     /// exercise different nonces.
     #[must_use]
     pub fn new(seed: u64, size: Size) -> Self {
+        Self::with_sim_config(seed, size, SimConfig::default())
+    }
+
+    /// Like [`SimWorld::new`] (seed-derived nonce) but with explicit simulator knobs.
+    #[must_use]
+    pub fn with_sim_config(seed: u64, size: Size, config: SimConfig) -> Self {
         let mut nonce_rng = SimRng::new(seed ^ 0x6e6f_6e63_655f_7a64);
         let nonce = format!("{:016x}{:016x}", nonce_rng.next_u64(), nonce_rng.next_u64());
         let deck_config = DeckConfig {
             session_nonce: nonce,
             ..DeckConfig::default()
         };
-        Self::with_config(seed, size, deck_config, SimConfig::default())
+        Self::with_config(seed, size, deck_config, config)
     }
 
     /// Constructs a world with explicit core and simulator configuration.
@@ -318,6 +347,7 @@ impl SimWorld {
             delivery_counter: 0,
             channel_tail: BTreeMap::new(),
             trace: Vec::new(),
+            dispatches: Vec::new(),
             exit_code: None,
         }
     }
@@ -338,6 +368,12 @@ impl SimWorld {
     #[must_use]
     pub fn trace(&self) -> &[TraceEntry] {
         &self.trace
+    }
+
+    /// Returns one [`DispatchRecord`] per event fed to the deck, in order.
+    #[must_use]
+    pub fn dispatches(&self) -> &[DispatchRecord] {
+        &self.dispatches
     }
 
     /// Returns the exit code requested via [`Effect::Exit`], if any.
@@ -481,6 +517,8 @@ impl SimWorld {
 
     fn dispatch(&mut self, event: Event) {
         let at = self.now();
+        let trace_index = self.trace.len();
+        let mode_before = self.deck.mode();
         self.trace.push(TraceEntry::Event {
             at,
             event: event.clone(),
@@ -494,6 +532,15 @@ impl SimWorld {
             });
             self.execute(effect);
         }
+        self.dispatches.push(DispatchRecord {
+            trace_index,
+            mode_before,
+            mode_after: self.deck.mode(),
+            size_after: self.deck.size(),
+            desired_height: self.deck.view().desired_height,
+            term_modes: self.vterm.modes(),
+            term_alt_screen: self.vterm.in_alt_screen(),
+        });
     }
 
     /// Executes `effect` exactly as if `Deck::handle` had emitted it, recording
