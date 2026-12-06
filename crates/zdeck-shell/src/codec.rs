@@ -26,7 +26,22 @@
 //! | response  | `names`      | 0          | NUL-joined `aliases`, `functions`, `builtins`, `named_dirs`, `alias_values` (`name=body`), `commands` |
 //!
 //! Older `names` frames with only the first 4 or 5 fields still decode; the
-//! missing fields default to empty.
+//! missing fields default to empty. A `commands` field starting with
+//! [`PATH_COMMANDS_PREFIX`] carries `$PATH` instead of names, and the decoder
+//! lists those directories with [`scan_path_commands`] (the Bash bridge uses
+//! this instead of the slow `compgen -c`).
+//!
+//! # Bash request format
+//!
+//! Bash 3.2 cannot read an exact byte count portably, so requests to the Bash
+//! bridge use NUL-terminated fields instead (see [`encode_bash_request`]):
+//!
+//! ```text
+//! <kind> <id> <nfields>\n
+//! <field>\0                     (repeated nfields times)
+//! ```
+//!
+//! Responses from Bash use the length-prefixed format above.
 //!
 //! ```
 //! use zdeck_core::ShellRequest;
@@ -44,6 +59,9 @@ use zdeck_core::{
     Candidate, CandidateKind, Generation, Seq, ShellFrame, ShellMeta, ShellNames, ShellRequest,
     SourceId, Suffix,
 };
+
+use crate::path::{PATH_COMMANDS_PREFIX, scan_path_commands};
+use crate::script::MAX_COMMANDS;
 
 /// Maximum encoded size of a single frame in bytes (4 MiB).
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -257,6 +275,60 @@ pub fn encode_request(request: &ShellRequest) -> Vec<u8> {
     }
 }
 
+/// Encodes a [`ShellRequest`] for the Bash bridge.
+///
+/// The header is `<kind> <id> <nfields>\n`, followed by each field and a
+/// terminating NUL, so Bash can read every field with `IFS= read -r -d ''`.
+/// NUL bytes inside a field are dropped, since they would end the field
+/// early and desynchronize the reader. Kinds and field order match
+/// [`encode_request`]. The header carries `id`, except for
+/// [`ShellRequest::Complete`], which always carries its generation so the
+/// `candidates` reply can be matched.
+///
+/// ```
+/// use zdeck_core::ShellRequest;
+/// use zdeck_shell::codec::encode_bash_request;
+///
+/// let request = ShellRequest::Submit { text: "echo hi".to_owned() };
+/// assert_eq!(encode_bash_request(7, &request), b"submit 7 1\necho hi\0");
+/// ```
+#[must_use]
+pub fn encode_bash_request(id: u64, request: &ShellRequest) -> Vec<u8> {
+    match request {
+        ShellRequest::Sync => encode_nul_fields("sync", id, &[]),
+        ShellRequest::Submit { text } => encode_nul_fields("submit", id, &[text.as_bytes()]),
+        ShellRequest::Complete {
+            generation,
+            buffer,
+            cursor,
+        } => encode_nul_fields(
+            "complete",
+            generation.0,
+            &[buffer.as_bytes(), cursor.to_string().as_bytes()],
+        ),
+        ShellRequest::Names => encode_nul_fields("names", id, &[]),
+        ShellRequest::History { limit } => {
+            encode_nul_fields("history", id, &[limit.to_string().as_bytes()])
+        }
+        ShellRequest::Abort => encode_nul_fields("abort", id, &[]),
+    }
+}
+
+/// Encodes a header and NUL-terminated fields, dropping embedded NULs.
+fn encode_nul_fields(kind: &str, id: u64, fields: &[&[u8]]) -> Vec<u8> {
+    let payload = fields
+        .iter()
+        .map(|field| field.len().saturating_add(1))
+        .fold(0, usize::saturating_add);
+    let mut out = Vec::with_capacity(payload.saturating_add(MAX_HEADER_LINE));
+    out.extend_from_slice(format!("{kind} {id} {}\n", fields.len()).as_bytes());
+    for field in fields {
+        out.extend(field.iter().copied().filter(|byte| *byte != 0));
+        out.push(0);
+    }
+    out
+}
+
 /// Decodes one [`ShellRequest`] from the front of `bytes`, returning `(request, bytes_consumed)`.
 ///
 /// Used by simulated shells; the real decoder lives in the Zsh bridge.
@@ -444,8 +516,16 @@ fn decode_names(fields: &[Vec<u8>]) -> Result<ShellNames, CodecError> {
         builtins: split_names(builtins),
         named_dirs: split_names(named_dirs),
         alias_values: alias_values.map_or_else(Default::default, |v| split_alias_values(v)),
-        commands: commands.map_or_else(Vec::new, |c| split_names(c)),
+        commands: commands.map_or_else(Vec::new, |c| decode_commands(c)),
     })
+}
+
+/// Decodes the `commands` field: NUL-joined names, or `$PATH` to scan.
+fn decode_commands(field: &[u8]) -> Vec<String> {
+    field.strip_prefix(PATH_COMMANDS_PREFIX).map_or_else(
+        || split_names(field),
+        |path_env| scan_path_commands(&String::from_utf8_lossy(path_env), MAX_COMMANDS),
+    )
 }
 
 fn names_field_count() -> CodecError {
@@ -975,5 +1055,54 @@ mod tests {
         let bytes = encode_frame(&frame);
         assert!(bytes.len() < MAX_FRAME_BYTES / 8, "{} bytes", bytes.len());
         assert_eq!(decode_frame(&bytes), Ok((frame, bytes.len())));
+    }
+
+    #[test]
+    fn bash_requests_use_nul_terminated_fields() {
+        assert_eq!(encode_bash_request(3, &ShellRequest::Sync), b"sync 3 0\n");
+        assert_eq!(encode_bash_request(0, &ShellRequest::Names), b"names 0 0\n");
+        assert_eq!(encode_bash_request(0, &ShellRequest::Abort), b"abort 0 0\n");
+        assert_eq!(
+            encode_bash_request(1, &ShellRequest::History { limit: 500 }),
+            b"history 1 1\n500\0"
+        );
+        assert_eq!(
+            encode_bash_request(
+                9,
+                &ShellRequest::Complete {
+                    generation: Generation(42),
+                    buffer: "git ch".to_owned(),
+                    cursor: 6,
+                }
+            ),
+            b"complete 42 2\ngit ch\x006\0"
+        );
+        // Newlines survive; embedded NULs are dropped so the reader stays in sync.
+        assert_eq!(
+            encode_bash_request(
+                0,
+                &ShellRequest::Submit {
+                    text: "printf 'a\\n'\nb\0c".to_owned()
+                }
+            ),
+            b"submit 0 1\nprintf 'a\\n'\nbc\0"
+        );
+    }
+
+    #[test]
+    fn names_commands_field_can_carry_path_to_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["zdeck-b", "zdeck-a"] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let mut path_field = PATH_COMMANDS_PREFIX.to_vec();
+        path_field.extend_from_slice(format!(":{}", dir.path().display()).as_bytes());
+        let bytes = encode_raw("names", 0, &[&b"ll"[..], b"", b"", b"", b"", &path_field]);
+        let (frame, _) = decode_frame(&bytes).unwrap();
+        let ShellFrame::Names(names) = frame else {
+            panic!("expected names");
+        };
+        assert_eq!(names.aliases, ["ll"]);
+        assert_eq!(names.commands, ["zdeck-a", "zdeck-b"]);
     }
 }

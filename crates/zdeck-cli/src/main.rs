@@ -8,6 +8,7 @@ mod config_write;
 mod doctor;
 mod reactor;
 mod settings;
+mod shell;
 mod theme_watch;
 
 use std::fmt::Write as _;
@@ -16,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use reactor::Options;
+use shell::{ShellFlag, parse_shell_value};
 use zdeck_tui::theme::ThemeError;
 
 /// Usage text printed by `zdeck --help`.
@@ -24,7 +26,8 @@ zdeck - a flight deck for Zsh
 
 Usage:
   zdeck [options]             Start an interactive session wrapping a persistent Zsh
-  zdeck doctor [--json]       Check the environment and optional integrations
+  zdeck doctor [--json] [--shell <auto|zsh|bash|path>]
+                              Check the environment and optional integrations
   zdeck settings              Change theme, icons, keys, and abbreviations interactively
   zdeck themes                List color themes with swatches (plain names when piped)
   zdeck version               Print the version
@@ -32,9 +35,12 @@ Usage:
 
 Options:
   -l, --login                 Start Zsh as a login shell
-      --native                Run plain Zsh with no zdeck hooks (raw passthrough)
+      --native                Run the plain shell with no zdeck hooks (raw passthrough)
       --theme <name|path>     Use a built-in theme or a TOML theme file for this session
+      --shell <auto|zsh|bash|path>
+                              Host this shell (default zsh; auto follows $SHELL)
       --zsh <path>            Use this Zsh executable instead of `zsh` from PATH
+      --bash <path>           Host Bash from this executable
       --config <path>         Read this config file instead of the default
   -V, --version               Print the version
   -h, --help                  Print this help
@@ -62,6 +68,8 @@ enum Command {
     Doctor {
         /// Emit JSON instead of a text table.
         json: bool,
+        /// Shell to check instead of the configured one.
+        shell: Option<ShellFlag>,
     },
     /// List the built-in themes.
     Themes,
@@ -86,7 +94,7 @@ fn main() -> ExitCode {
                 ExitCode::from(USAGE_ERROR)
             }
         },
-        Ok(Command::Doctor { json }) => doctor::run_doctor_with_args(json),
+        Ok(Command::Doctor { json, shell }) => run_doctor(json, shell.as_ref()),
         Ok(Command::Themes) => {
             let config_path = config::FileConfig::default_path();
             let (file_config, _) = config::FileConfig::load_default();
@@ -118,6 +126,53 @@ fn main() -> ExitCode {
     }
 }
 
+/// Resolves the shell for `zdeck doctor` and runs the diagnostics.
+fn run_doctor(json: bool, flag: Option<&ShellFlag>) -> ExitCode {
+    let (file_config, _) = config::FileConfig::load_default();
+    let env_shell = std::env::var("SHELL").ok();
+    match shell::resolve_session_shell(flag, file_config.shell.as_deref(), env_shell.as_deref()) {
+        Ok((shell, _)) => doctor::run_doctor_with_args(json, &shell),
+        Err(message) => {
+            eprintln!("zdeck: {message}");
+            ExitCode::from(USAGE_ERROR)
+        }
+    }
+}
+
+/// Records a shell flag, rejecting a second, different shell flag.
+fn set_shell(slot: &mut Option<ShellFlag>, flag: ShellFlag) -> Result<(), String> {
+    match slot {
+        Some(existing) if existing.name() != flag.name() => Err(format!(
+            "{} and {} cannot be combined; pick one shell",
+            existing.name(),
+            flag.name()
+        )),
+        _ => {
+            *slot = Some(flag);
+            Ok(())
+        }
+    }
+}
+
+/// Parses a shell flag (`--shell`, `--zsh`, `--bash`, or their `=` forms).
+///
+/// Returns `Ok(None)` when `arg` is not a shell flag.
+fn shell_flag<'a>(
+    arg: &str,
+    next: &mut impl Iterator<Item = &'a str>,
+) -> Result<Option<ShellFlag>, String> {
+    let (name, inline) = arg
+        .split_once('=')
+        .map_or((arg, None), |(name, value)| (name, Some(value)));
+    let mut value = || inline.or_else(|| next.next());
+    Ok(Some(match name {
+        "--shell" => ShellFlag::Select(parse_shell_value(value())?),
+        "--zsh" => ShellFlag::Zsh(path_value("--zsh", value())?),
+        "--bash" => ShellFlag::Bash(path_value("--bash", value())?),
+        _ => return Ok(None),
+    }))
+}
+
 /// Parses command-line arguments (without the program name).
 fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut iter = args.iter().map(String::as_str);
@@ -135,14 +190,13 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             "-h" | "--help" => return Ok(Command::Help),
             "-l" | "--login" => options.login = true,
             "--native" => options.native = true,
-            "--zsh" => options.zsh_path = Some(path_value("--zsh", iter.next())?),
             "--config" => options.config_path = Some(path_value("--config", iter.next())?),
             "--theme" => options.theme = Some(theme_value(iter.next())?),
             other => {
-                if let Some(value) = other.strip_prefix("--theme=") {
+                if let Some(flag) = shell_flag(other, &mut iter)? {
+                    set_shell(&mut options.shell, flag)?;
+                } else if let Some(value) = other.strip_prefix("--theme=") {
                     options.theme = Some(theme_value(Some(value))?);
-                } else if let Some(value) = other.strip_prefix("--zsh=") {
-                    options.zsh_path = Some(path_value("--zsh", Some(value))?);
                 } else if let Some(value) = other.strip_prefix("--config=") {
                     options.config_path = Some(path_value("--config", Some(value))?);
                 } else if other.starts_with('-') {
@@ -157,15 +211,19 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
 }
 
 /// Parses the arguments after `doctor`.
-fn parse_doctor<'a>(rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
+fn parse_doctor<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
     let mut json = false;
-    for arg in rest {
-        match arg {
-            "--json" => json = true,
-            other => return Err(format!("unknown doctor argument '{other}'")),
+    let mut shell = None;
+    while let Some(arg) = rest.next() {
+        if arg == "--json" {
+            json = true;
+        } else if let Some(flag) = shell_flag(arg, &mut rest)? {
+            set_shell(&mut shell, flag)?;
+        } else {
+            return Err(format!("unknown doctor argument '{arg}'"));
         }
     }
-    Ok(Command::Doctor { json })
+    Ok(Command::Doctor { json, shell })
 }
 
 /// Parses the arguments after `settings`.
@@ -326,7 +384,7 @@ mod tests {
         let expected = Options {
             login: true,
             native: true,
-            zsh_path: Some(PathBuf::from("/opt/zsh")),
+            shell: Some(ShellFlag::Zsh(PathBuf::from("/opt/zsh"))),
             config_path: Some(PathBuf::from("/tmp/zdeck.toml")),
             theme: Some("gruvbox-dark".to_owned()),
         };
@@ -346,18 +404,90 @@ mod tests {
             parse(&["--login", "--zsh=/opt/zsh"]),
             Ok(Command::Run(Options {
                 login: true,
-                zsh_path: Some(PathBuf::from("/opt/zsh")),
+                shell: Some(ShellFlag::Zsh(PathBuf::from("/opt/zsh"))),
                 ..Options::default()
             }))
         );
     }
 
+    fn run_shell(args: &[&str]) -> Result<Option<ShellFlag>, String> {
+        match parse(args)? {
+            Command::Run(options) => Ok(options.shell),
+            other => Err(format!("not a run command: {other:?}")),
+        }
+    }
+
+    #[test]
+    fn shell_flags_parse_in_both_spellings() {
+        use zdeck_shell::ShellSelector;
+        assert_eq!(
+            run_shell(&["--shell", "bash"]),
+            Ok(Some(ShellFlag::Select(ShellSelector::Bash)))
+        );
+        assert_eq!(
+            run_shell(&["--shell=auto"]),
+            Ok(Some(ShellFlag::Select(ShellSelector::Auto)))
+        );
+        assert_eq!(
+            run_shell(&["--shell", "/usr/local/bin/bash"]),
+            Ok(Some(ShellFlag::Select(ShellSelector::Path(PathBuf::from(
+                "/usr/local/bin/bash"
+            )))))
+        );
+        assert_eq!(
+            run_shell(&["--bash", "/opt/b"]),
+            Ok(Some(ShellFlag::Bash(PathBuf::from("/opt/b"))))
+        );
+        assert_eq!(
+            run_shell(&["--bash=/opt/b"]),
+            Ok(Some(ShellFlag::Bash(PathBuf::from("/opt/b"))))
+        );
+        // Repeating the same flag keeps the last value.
+        assert_eq!(
+            run_shell(&["--zsh", "/a/zsh", "--zsh=/b/zsh"]),
+            Ok(Some(ShellFlag::Zsh(PathBuf::from("/b/zsh"))))
+        );
+        assert_eq!(
+            parse(&["doctor", "--shell", "bash", "--json"]),
+            Ok(Command::Doctor {
+                json: true,
+                shell: Some(ShellFlag::Select(ShellSelector::Bash)),
+            })
+        );
+    }
+
+    #[test]
+    fn conflicting_shell_flags_are_rejected() {
+        for args in [
+            &["--zsh", "/bin/zsh", "--shell", "bash"][..],
+            &["--shell=zsh", "--bash=/bin/bash"],
+            &["--bash", "/bin/bash", "--zsh", "/bin/zsh"],
+            &["doctor", "--shell", "zsh", "--bash", "/bin/bash"],
+        ] {
+            let err = parse(args).expect_err("conflict");
+            assert!(err.contains("cannot be combined"), "{args:?}: {err}");
+        }
+        assert!(parse(&["--shell"]).is_err());
+        assert!(parse(&["--shell="]).is_err());
+        assert!(parse(&["--bash"]).is_err());
+        assert!(parse(&["--shell", "/usr/bin/fish"]).is_err());
+    }
+
     #[test]
     fn subcommands_and_info_flags() {
-        assert_eq!(parse(&["doctor"]), Ok(Command::Doctor { json: false }));
+        assert_eq!(
+            parse(&["doctor"]),
+            Ok(Command::Doctor {
+                json: false,
+                shell: None
+            })
+        );
         assert_eq!(
             parse(&["doctor", "--json"]),
-            Ok(Command::Doctor { json: true })
+            Ok(Command::Doctor {
+                json: true,
+                shell: None
+            })
         );
         assert_eq!(parse(&["themes"]), Ok(Command::Themes));
         assert_eq!(

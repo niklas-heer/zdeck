@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::process::{Command, ExitCode, Stdio};
 
 use zdeck_core::DeckConfig;
+use zdeck_shell::ResolvedShell;
 use zdeck_tui::icons::IconMode;
 use zdeck_tui::theme::default_omarchy_colors_path;
 
@@ -142,14 +143,21 @@ impl DoctorReport {
 /// Passing `--json` as any argument switches to JSON output. Exits successfully
 /// when `zsh` is present, and with failure otherwise.
 pub fn run_doctor() -> ExitCode {
-    run_doctor_with_args(std::env::args_os().any(|arg| arg == "--json"))
+    run_doctor_with_args(
+        std::env::args_os().any(|arg| arg == "--json"),
+        &ResolvedShell::default_zsh(),
+    )
 }
 
 /// Runs diagnostics and prints either the text table or JSON.
 ///
+/// `shell` is the shell the session would host. The report does not use it
+/// yet; shell-specific checks build on it.
+///
 /// Returns [`ExitCode::SUCCESS`] when all required dependencies are present,
 /// and [`ExitCode::FAILURE`] otherwise.
-pub fn run_doctor_with_args(json: bool) -> ExitCode {
+pub fn run_doctor_with_args(json: bool, shell: &ResolvedShell) -> ExitCode {
+    let _ = shell;
     let report = DoctorReport::collect();
     if json {
         println!("{}", report.render_json());

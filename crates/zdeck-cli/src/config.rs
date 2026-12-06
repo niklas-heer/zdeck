@@ -43,6 +43,8 @@ const CURSOR_QUERY_TIMEOUT_BOUNDS: (u64, u64) = (100, 5_000);
 pub struct FileConfig {
     /// `auto` (the default), `omarchy`, a preset name, or a path to a TOML theme file.
     pub theme: Option<String>,
+    /// Hosted shell: `zsh` (the default), `bash`, `auto` (follow `$SHELL`), or a path.
+    pub shell: Option<String>,
     /// Behavior of `Up` on a single-line prompt: `search` (default) or `cycle`.
     pub up_key_mode: Option<UpKeySetting>,
     /// Use Nerd Font icons (`true`) instead of portable Unicode symbols (default `false`).

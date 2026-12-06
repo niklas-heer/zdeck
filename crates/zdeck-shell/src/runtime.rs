@@ -4,9 +4,10 @@
 //!
 //! ```text
 //! $XDG_RUNTIME_DIR/zdeck-<pid>-<n>/   (or /tmp/zd-<pid>-<n>/), mode 0700
-//! ├── zdot/            shim ZDOTDIR: .zshenv, .zprofile, .zshrc (mode 0600)
-//! ├── req              request FIFO, host -> Zsh (mode 0600)
-//! └── rsp              response FIFO, Zsh -> host (mode 0600)
+//! ├── zdot/            Zsh only: shim ZDOTDIR with .zshenv, .zprofile, .zshrc (mode 0600)
+//! ├── bashrc           Bash only: `--rcfile` shim (mode 0600)
+//! ├── req              request FIFO, host -> shell (mode 0600)
+//! └── rsp              response FIFO, shell -> host (mode 0600)
 //! ```
 //!
 //! The directory is removed on [`Drop`] or by [`RuntimeDir::cleanup`].
@@ -19,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::bash;
+use crate::kind::ShellKind;
 use crate::script::{self, ScriptConfig, USER_ZDOTDIR_ENV};
 
 /// Longest accepted nonce, in hex digits.
@@ -33,6 +36,7 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Manages the ephemeral per-session runtime directory.
 #[derive(Debug)]
 pub struct RuntimeDir {
+    kind: ShellKind,
     root: PathBuf,
     zdot_dir: PathBuf,
     req_fifo: PathBuf,
@@ -67,15 +71,51 @@ impl RuntimeDir {
         Self::create_in(&parent, prefix, nonce, make_fifo)
     }
 
+    /// Like [`RuntimeDir::create_with_fifos`], but writes the shim files for
+    /// `kind`: the Zsh `zdot/` directory, or the Bash `bashrc`.
+    ///
+    /// `login` only affects Bash, whose shim sources the login files itself
+    /// because `bash -l` ignores `--rcfile`. Zsh gets `-l` on its command line.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if the nonce is invalid, creation fails, or
+    /// `make_fifo` leaves something other than a FIFO at the path.
+    pub fn create_for_shell<F>(
+        kind: ShellKind,
+        nonce: &str,
+        login: bool,
+        make_fifo: F,
+    ) -> io::Result<Self>
+    where
+        F: FnMut(&Path) -> io::Result<()>,
+    {
+        let (parent, prefix) = default_parent();
+        Self::create_in_for_shell(&parent, prefix, kind, nonce, login, make_fifo)
+    }
+
     /// Creates the runtime directory as `<parent>/<prefix><pid>-<n>`.
     ///
     /// # Errors
     /// Returns an `io::Error` if the nonce is invalid, creation fails, or
     /// `make_fifo` leaves something other than a FIFO at the path.
-    pub fn create_in<F>(
+    pub fn create_in<F>(parent: &Path, prefix: &str, nonce: &str, make_fifo: F) -> io::Result<Self>
+    where
+        F: FnMut(&Path) -> io::Result<()>,
+    {
+        Self::create_in_for_shell(parent, prefix, ShellKind::Zsh, nonce, false, make_fifo)
+    }
+
+    /// Creates the runtime directory for `kind` as `<parent>/<prefix><pid>-<n>`.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if the nonce is invalid, creation fails, or
+    /// `make_fifo` leaves something other than a FIFO at the path.
+    pub fn create_in_for_shell<F>(
         parent: &Path,
         prefix: &str,
+        kind: ShellKind,
         nonce: &str,
+        login: bool,
         mut make_fifo: F,
     ) -> io::Result<Self>
     where
@@ -85,6 +125,7 @@ impl RuntimeDir {
         let root = create_unique_dir(parent, prefix)?;
         // From here on, Drop removes the directory if a later step fails.
         let dir = Self {
+            kind,
             zdot_dir: root.join("zdot"),
             req_fifo: root.join("req"),
             rsp_fifo: root.join("rsp"),
@@ -92,7 +133,9 @@ impl RuntimeDir {
             nonce: nonce.to_owned(),
             armed: true,
         };
-        DirBuilder::new().mode(0o700).create(&dir.zdot_dir)?;
+        if kind == ShellKind::Zsh {
+            DirBuilder::new().mode(0o700).create(&dir.zdot_dir)?;
+        }
         for fifo in [&dir.req_fifo, &dir.rsp_fifo] {
             make_fifo(fifo)?;
             if !fs::symlink_metadata(fifo)?.file_type().is_fifo() {
@@ -104,10 +147,30 @@ impl RuntimeDir {
             fs::set_permissions(fifo, Permissions::from_mode(0o600))?;
         }
         let config = dir.script_config()?;
-        write_private(&dir.zdot_dir.join(".zshenv"), &script::render_zshenv())?;
-        write_private(&dir.zdot_dir.join(".zprofile"), &script::render_zprofile())?;
-        write_private(&dir.zdot_dir.join(".zshrc"), &script::render_zshrc(&config))?;
+        match kind {
+            ShellKind::Zsh => {
+                write_private(&dir.zdot_dir.join(".zshenv"), &script::render_zshenv())?;
+                write_private(&dir.zdot_dir.join(".zprofile"), &script::render_zprofile())?;
+                write_private(&dir.zdot_dir.join(".zshrc"), &script::render_zshrc(&config))?;
+            }
+            ShellKind::Bash => {
+                write_private(&dir.bash_rcfile(), &bash::render_bashrc(&config, login))?;
+            }
+        }
         Ok(dir)
+    }
+
+    /// Shell family whose shim files this directory holds.
+    #[must_use]
+    pub const fn kind(&self) -> ShellKind {
+        self.kind
+    }
+
+    /// Bash `--rcfile` shim path, `<root>/bashrc`. It exists only for
+    /// [`ShellKind::Bash`].
+    #[must_use]
+    pub fn bash_rcfile(&self) -> PathBuf {
+        self.root.join("bashrc")
     }
 
     /// Root runtime directory path.
@@ -116,7 +179,7 @@ impl RuntimeDir {
         &self.root
     }
 
-    /// Shim `ZDOTDIR` path passed to Zsh.
+    /// Shim `ZDOTDIR` path passed to Zsh. It exists only for [`ShellKind::Zsh`].
     #[must_use]
     pub fn zdot_dir(&self) -> &Path {
         &self.zdot_dir
@@ -368,6 +431,39 @@ mod tests {
             (USER_ZDOTDIR_ENV.into(), "/home/u/.config/zsh".into())
         );
         assert_eq!(dir.shell_env(None).len(), 1);
+    }
+
+    #[test]
+    fn bash_layout_writes_rcfile_without_zdot() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = RuntimeDir::create_in_for_shell(
+            parent.path(),
+            "zd-",
+            ShellKind::Bash,
+            NONCE,
+            true,
+            mkfifo_command,
+        )
+        .unwrap();
+        assert_eq!(dir.kind(), ShellKind::Bash);
+        assert_eq!(dir.bash_rcfile(), dir.root().join("bashrc"));
+        assert_eq!(mode(&dir.bash_rcfile()), 0o600);
+        let rc = fs::read_to_string(dir.bash_rcfile()).unwrap();
+        assert!(rc.starts_with("# zdeck shim"));
+        assert!(rc.contains("/etc/profile"), "login shim sources profiles");
+        assert!(!dir.zdot_dir().exists());
+        for fifo in [dir.req_fifo(), dir.rsp_fifo()] {
+            assert!(fs::symlink_metadata(fifo).unwrap().file_type().is_fifo());
+        }
+    }
+
+    #[test]
+    fn zsh_layout_has_no_bashrc() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = RuntimeDir::create_in(parent.path(), "zd-", NONCE, mkfifo_command).unwrap();
+        assert_eq!(dir.kind(), ShellKind::Zsh);
+        assert!(dir.zdot_dir().join(".zshrc").exists());
+        assert!(!dir.bash_rcfile().exists());
     }
 
     #[test]

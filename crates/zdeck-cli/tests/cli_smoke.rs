@@ -13,6 +13,10 @@ mod config;
 mod config_write;
 
 #[allow(dead_code)]
+#[path = "../src/shell.rs"]
+mod shell;
+
+#[allow(dead_code)]
 #[path = "../src/theme_watch.rs"]
 mod theme_watch;
 

@@ -1,4 +1,4 @@
-//! Persistent Zsh PTY spawning, sizing, reading, writing, and process reaping.
+//! Persistent shell PTY spawning, sizing, reading, writing, and process reaping.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -14,10 +14,12 @@ pub const ZDOTDIR_VAR: &str = "ZDOTDIR";
 /// Environment variable carrying the user's original `ZDOTDIR` through the shim.
 pub const USER_ZDOTDIR_VAR: &str = "ZDECK_USER_ZDOTDIR";
 
-/// Configuration for spawning the persistent Zsh PTY child.
+/// Configuration for spawning the persistent shell PTY child.
+///
+/// The defaults describe Zsh; [`SpawnConfig::for_bash`] builds a Bash command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpawnConfig {
-    /// Path to `zsh` executable (defaults to `"zsh"`).
+    /// Shell executable (defaults to `"zsh"`; any shell when `program_args` is set).
     pub zsh_path: PathBuf,
     /// Initial terminal size.
     pub size: Size,
@@ -29,6 +31,11 @@ pub struct SpawnConfig {
     pub login: bool,
     /// Working directory for Zsh.
     pub cwd: Option<PathBuf>,
+    /// Complete shell argument list replacing [`SpawnConfig::args`]'s Zsh
+    /// `-i`/`-l` defaults when set. `login` is then ignored.
+    pub program_args: Option<Vec<OsString>>,
+    /// Extra environment variables set on the child after the `ZDOTDIR` handling.
+    pub extra_env: Vec<(OsString, OsString)>,
 }
 
 impl Default for SpawnConfig {
@@ -40,14 +47,58 @@ impl Default for SpawnConfig {
             user_zdot_dir: None,
             login: false,
             cwd: None,
+            program_args: None,
+            extra_env: Vec::new(),
         }
     }
 }
 
 impl SpawnConfig {
-    /// Returns the shell arguments: `-i`, plus `-l` for a login shell.
+    /// Builds a Bash spawn configuration.
+    ///
+    /// With a shim, the arguments are `--rcfile <shim> -i`. Bash requires
+    /// `--rcfile` before `-i`, and ignores it in login mode, so `-l` is never
+    /// passed; the shim sources the login files itself when `login` is set.
+    /// Without a shim (`--native`), the arguments are `-i`, plus `-l` for a
+    /// login shell.
+    #[must_use]
+    pub fn for_bash(
+        bash_path: PathBuf,
+        rcfile: Option<PathBuf>,
+        login: bool,
+        size: Size,
+        cwd: Option<PathBuf>,
+    ) -> Self {
+        let mut args = Vec::new();
+        if let Some(rcfile) = rcfile {
+            args.push(OsString::from("--rcfile"));
+            args.push(rcfile.into_os_string());
+            args.push(OsString::from("-i"));
+        } else {
+            args.push(OsString::from("-i"));
+            if login {
+                args.push(OsString::from("-l"));
+            }
+        }
+        Self {
+            zsh_path: bash_path,
+            size,
+            zdot_dir: None,
+            user_zdot_dir: None,
+            login,
+            cwd,
+            program_args: Some(args),
+            extra_env: Vec::new(),
+        }
+    }
+
+    /// Returns the shell arguments: `program_args` when set, else `-i`, plus
+    /// `-l` for a login shell.
     #[must_use]
     pub fn args(&self) -> Vec<OsString> {
+        if let Some(args) = &self.program_args {
+            return args.clone();
+        }
         let mut args = vec![OsString::from("-i")];
         if self.login {
             args.push(OsString::from("-l"));
@@ -84,6 +135,9 @@ impl SpawnConfig {
                 cmd.env_remove(USER_ZDOTDIR_VAR);
             }
             (None, _) => cmd.env_remove(USER_ZDOTDIR_VAR),
+        }
+        for (key, value) in &self.extra_env {
+            cmd.env(key, value);
         }
         if let Some(cwd) = &self.cwd {
             cmd.cwd(cwd);
@@ -292,6 +346,50 @@ mod tests {
         assert_eq!(
             config.args(),
             vec![OsString::from("-i"), OsString::from("-l")]
+        );
+    }
+
+    #[test]
+    fn bash_args_put_rcfile_before_interactive_and_never_login() {
+        let shim = SpawnConfig::for_bash(
+            PathBuf::from("/bin/bash"),
+            Some(PathBuf::from("/run/zd/bashrc")),
+            true,
+            Size::default(),
+            None,
+        );
+        assert_eq!(
+            shim.args(),
+            vec![
+                OsString::from("--rcfile"),
+                OsString::from("/run/zd/bashrc"),
+                OsString::from("-i"),
+            ]
+        );
+        assert_eq!(shim.zsh_path, PathBuf::from("/bin/bash"));
+        assert_eq!(shim.zdot_dir, None);
+
+        let native = |login| {
+            SpawnConfig::for_bash(PathBuf::from("bash"), None, login, Size::default(), None).args()
+        };
+        assert_eq!(native(false), vec![OsString::from("-i")]);
+        assert_eq!(
+            native(true),
+            vec![OsString::from("-i"), OsString::from("-l")]
+        );
+    }
+
+    #[test]
+    fn extra_env_is_applied() {
+        let config = SpawnConfig {
+            extra_env: vec![(OsString::from("ZDECK_TEST"), OsString::from("1"))],
+            ..SpawnConfig::default()
+        };
+        assert_eq!(
+            config
+                .command(std::iter::empty::<&OsStr>())
+                .get_env("ZDECK_TEST"),
+            Some(OsStr::new("1"))
         );
     }
 

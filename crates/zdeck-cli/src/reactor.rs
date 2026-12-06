@@ -38,12 +38,14 @@ use zdeck_pty::fifo::{create_fifo, open_fifo_rdwr};
 use zdeck_pty::guard::TerminalGuard;
 use zdeck_pty::host::{PtyHost, SpawnConfig};
 use zdeck_pty::signals::{SignalBridge, ignore_sigtstp};
-use zdeck_shell::codec::{CodecError, decode_frame, encode_request};
+use zdeck_shell::codec::{CodecError, decode_frame, encode_bash_request, encode_request};
 use zdeck_shell::runtime::RuntimeDir;
+use zdeck_shell::{ResolvedShell, ShellKind};
 use zdeck_tui::{Presenter, Theme};
 
 use crate::config::{self, FileConfig, ThemeEnv};
 use crate::config_write::{ConfigPatch, save_config_updates};
+use crate::shell::{ShellFlag, resolve_session_shell};
 use crate::theme_watch::{self, LiveTheme, ReloadSource, ThemeReloader};
 
 /// Number of provider worker threads.
@@ -80,12 +82,12 @@ const RESTORE_FALLBACK: &[u8] = b"\x1b[?2004l\x1b[?25h\x1b[0m";
 /// Options for an interactive session, parsed from the command line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
-    /// Launch Zsh as a login shell (`-l`).
+    /// Launch the shell as a login shell.
     pub login: bool,
-    /// Transparent passthrough to plain Zsh without any `zdeck` hooks.
+    /// Transparent passthrough to the plain shell without any `zdeck` hooks.
     pub native: bool,
-    /// Custom Zsh executable path.
-    pub zsh_path: Option<PathBuf>,
+    /// Shell chosen with `--shell`, `--zsh`, or `--bash`.
+    pub shell: Option<ShellFlag>,
     /// Custom config file path.
     pub config_path: Option<PathBuf>,
     /// Theme preset name or theme file path that overrides the config file's `theme`.
@@ -162,22 +164,32 @@ fn run(options: &Options) -> io::Result<i32> {
             "stdin is not a terminal; run zdeck from an interactive terminal (or try `zdeck doctor`)",
         ));
     }
-    if options.native {
-        return run_native(options);
-    }
-
-    let nonce = generate_nonce()?;
     let (mut file_cfg, warning) = options
         .config_path
         .as_deref()
         .map_or_else(FileConfig::load_default, FileConfig::load_from);
+    let env_shell = std::env::var("SHELL").ok();
+    let (shell, shell_warning) = resolve_session_shell(
+        options.shell.as_ref(),
+        file_cfg.shell.as_deref(),
+        env_shell.as_deref(),
+    )
+    .map_err(io::Error::other)?;
+    if options.native {
+        return run_native(options, &shell);
+    }
+
+    let nonce = generate_nonce()?;
     if let Some(theme) = &options.theme {
         file_cfg.theme = Some(theme.clone());
     }
-    if let Some(warning) = warning {
+    for warning in [warning, shell_warning].into_iter().flatten() {
         eprintln!("zdeck: config: {warning}");
     }
     let mut deck_config = file_cfg.to_deck_config(config::omarchy_available());
+    if shell.kind == ShellKind::Bash {
+        deck_config.set_bash_traits();
+    }
     deck_config.session_nonce.clone_from(&nonce);
     deck_config.is_ssh = is_ssh_session();
     deck_config.home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
@@ -194,12 +206,12 @@ fn run(options: &Options) -> io::Result<i32> {
 
     // Create both FIFOs and open our ends read-write before Zsh starts, so neither side
     // ever blocks on open order.
-    let runtime = RuntimeDir::create_with_fifos(&nonce, create_fifo)?;
+    let runtime = RuntimeDir::create_for_shell(shell.kind, &nonce, options.login, create_fifo)?;
     let req_fifo = open_fifo_rdwr(runtime.req_fifo())?;
     let rsp_fifo = open_fifo_rdwr(runtime.rsp_fifo())?;
 
     let (tx, rx) = mpsc::sync_channel::<ReactorMsg>(REACTOR_QUEUE);
-    let session = Session::start(options, Some(&runtime), &tx)?;
+    let session = Session::start(options, &shell, Some(&runtime), &tx)?;
     spawn_fifo_reader(rsp_fifo, tx.clone())?;
     let (req_tx, req_rx) = mpsc::sync_channel::<Vec<u8>>(REQUEST_QUEUE);
     spawn_writer("zdeck-req-fifo", req_fifo, req_rx)?;
@@ -228,6 +240,7 @@ fn run(options: &Options) -> io::Result<i32> {
         deck: Deck::new(deck_config, size),
         presenter: Presenter::new(theme.clone(), size),
         session,
+        shell_kind: shell.kind,
         req_tx,
         pool,
         timers: Timers::default(),
@@ -305,10 +318,11 @@ struct Session {
 }
 
 impl Session {
-    /// Enters raw mode, installs signal forwarding, spawns Zsh, and starts the stdin and
-    /// PTY reader threads and the PTY writer thread.
+    /// Enters raw mode, installs signal forwarding, spawns the shell, and starts the stdin
+    /// and PTY reader threads and the PTY writer thread.
     fn start(
         options: &Options,
+        shell: &ResolvedShell,
         runtime: Option<&RuntimeDir>,
         tx: &SyncSender<ReactorMsg>,
     ) -> io::Result<Self> {
@@ -321,18 +335,7 @@ impl Session {
         })?;
         let size = TerminalGuard::query_size().unwrap_or_default();
 
-        let spawn = SpawnConfig {
-            zsh_path: options
-                .zsh_path
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("zsh")),
-            size,
-            zdot_dir: runtime.map(|dir| dir.zdot_dir().to_path_buf()),
-            user_zdot_dir: std::env::var("ZDOTDIR").ok().filter(|dir| !dir.is_empty()),
-            login: options.login,
-            cwd: std::env::current_dir().ok(),
-        };
-        let pty = PtyHost::spawn(&spawn)?;
+        let pty = PtyHost::spawn(&spawn_config(options, shell, runtime, size))?;
         let (pty_tx, pty_rx) = mpsc::channel::<Vec<u8>>();
         spawn_writer("zdeck-pty-writer", pty.take_writer()?, pty_rx)?;
         spawn_stdin_reader(tx.clone())?;
@@ -369,6 +372,34 @@ impl Session {
     }
 }
 
+/// Builds the PTY spawn configuration for `shell`; `runtime` is `None` in `--native` mode.
+fn spawn_config(
+    options: &Options,
+    shell: &ResolvedShell,
+    runtime: Option<&RuntimeDir>,
+    size: Size,
+) -> SpawnConfig {
+    let cwd = std::env::current_dir().ok();
+    match shell.kind {
+        ShellKind::Zsh => SpawnConfig {
+            zsh_path: shell.path.clone(),
+            size,
+            zdot_dir: runtime.map(|dir| dir.zdot_dir().to_path_buf()),
+            user_zdot_dir: std::env::var("ZDOTDIR").ok().filter(|dir| !dir.is_empty()),
+            login: options.login,
+            cwd,
+            ..SpawnConfig::default()
+        },
+        ShellKind::Bash => SpawnConfig::for_bash(
+            shell.path.clone(),
+            runtime.map(RuntimeDir::bash_rcfile),
+            options.login,
+            size,
+            cwd,
+        ),
+    }
+}
+
 /// Writes `bytes` to the outer terminal and flushes. The main thread is the only writer.
 fn write_terminal(bytes: &[u8]) -> io::Result<()> {
     let mut out = io::stdout().lock();
@@ -376,7 +407,12 @@ fn write_terminal(bytes: &[u8]) -> io::Result<()> {
     out.flush()
 }
 
-/// Queues `request` for the request FIFO writer thread, then wakes Zsh's RPC widget.
+/// Queues `request` for the request FIFO writer thread, then wakes the shell's RPC handler.
+///
+/// Zsh gets length-prefixed frames and [`zdeck_shell::RPC_TRIGGER`]. Bash gets
+/// NUL-terminated frames and [`zdeck_shell::BASH_SUBMIT_TRIGGER`] for `Submit`
+/// or [`zdeck_shell::BASH_RPC_TRIGGER`] for everything else. Bash never receives
+/// `Abort`: the deck interrupts a Bash continuation with a raw `Ctrl-C` instead.
 ///
 /// The frame is never written on the calling thread. A frame larger than the pipe buffer
 /// (64 KiB on Linux) only drains once Zsh reacts to the trigger, so writing it before
@@ -387,14 +423,27 @@ fn write_terminal(bytes: &[u8]) -> io::Result<()> {
 /// Returns an error when the request FIFO writer thread has stopped.
 fn send_shell(
     request: &ShellRequest,
+    kind: ShellKind,
     req_tx: &SyncSender<Vec<u8>>,
     pty_tx: &Sender<Vec<u8>>,
 ) -> io::Result<()> {
+    let (frame, trigger) = match (kind, request) {
+        (ShellKind::Zsh, _) => (encode_request(request), zdeck_shell::RPC_TRIGGER),
+        (ShellKind::Bash, ShellRequest::Abort) => return Ok(()),
+        (ShellKind::Bash, ShellRequest::Submit { .. }) => (
+            encode_bash_request(0, request),
+            zdeck_shell::BASH_SUBMIT_TRIGGER,
+        ),
+        (ShellKind::Bash, _) => (
+            encode_bash_request(0, request),
+            zdeck_shell::BASH_RPC_TRIGGER,
+        ),
+    };
     req_tx
-        .send(encode_request(request))
+        .send(frame)
         .map_err(|_| io::Error::other("request FIFO writer stopped"))?;
     // A failed send means the shell is gone; the PTY reader then reports EOF.
-    let _ = pty_tx.send(zdeck_shell::RPC_TRIGGER.to_vec());
+    let _ = pty_tx.send(trigger.to_vec());
     Ok(())
 }
 
@@ -584,6 +633,7 @@ struct Reactor {
     deck: Deck,
     presenter: Presenter,
     session: Session,
+    shell_kind: ShellKind,
     req_tx: SyncSender<Vec<u8>>,
     pool: ProviderPool,
     timers: Timers,
@@ -692,7 +742,12 @@ impl Reactor {
             Effect::WriteTerminal(bytes) => write_terminal(&bytes)?,
             Effect::WritePty(bytes) => self.session.write_pty(bytes),
             Effect::SendShell(request) => {
-                send_shell(&request, &self.req_tx, &self.session.pty_tx)?;
+                send_shell(
+                    &request,
+                    self.shell_kind,
+                    &self.req_tx,
+                    &self.session.pty_tx,
+                )?;
             }
             Effect::ResizePty(size) => {
                 self.presenter.set_size(size);
@@ -861,10 +916,10 @@ impl LoopHandler for Native {
     }
 }
 
-/// Runs a transparent raw passthrough to plain Zsh: no shim, no hooks, no deck.
-fn run_native(options: &Options) -> io::Result<i32> {
+/// Runs a transparent raw passthrough to the plain shell: no shim, no hooks, no deck.
+fn run_native(options: &Options, shell: &ResolvedShell) -> io::Result<i32> {
     let (tx, rx) = mpsc::sync_channel::<ReactorMsg>(REACTOR_QUEUE);
-    let session = Session::start(options, None, &tx)?;
+    let session = Session::start(options, shell, None, &tx)?;
     drop(tx);
     let mut native = Native {
         session,
@@ -1097,7 +1152,7 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         let sent = request.clone();
         thread::spawn(move || {
-            let result = send_shell(&sent, &req_tx, &pty_tx);
+            let result = send_shell(&sent, ShellKind::Zsh, &req_tx, &pty_tx);
             let _ = done_tx.send(result.is_ok());
         });
         assert_eq!(done_rx.recv_timeout(TEST_TIMEOUT), Ok(true));
@@ -1134,7 +1189,7 @@ mod tests {
             })
             .collect();
         for request in &requests {
-            send_shell(request, &req_tx, &pty_tx).expect("queue request");
+            send_shell(request, ShellKind::Zsh, &req_tx, &pty_tx).expect("queue request");
         }
         assert_eq!(pty_rx.try_iter().count(), requests.len());
 
@@ -1151,8 +1206,60 @@ mod tests {
         let (req_tx, req_rx) = mpsc::sync_channel::<Vec<u8>>(1);
         drop(req_rx);
         let (pty_tx, pty_rx) = mpsc::channel::<Vec<u8>>();
-        assert!(send_shell(&ShellRequest::Sync, &req_tx, &pty_tx).is_err());
+        assert!(send_shell(&ShellRequest::Sync, ShellKind::Zsh, &req_tx, &pty_tx).is_err());
         assert!(pty_rx.try_recv().is_err(), "no trigger without a frame");
+    }
+
+    #[test]
+    fn bash_requests_use_bash_frames_and_triggers() {
+        let (req_tx, req_rx) = mpsc::sync_channel::<Vec<u8>>(REQUEST_QUEUE);
+        let (pty_tx, pty_rx) = mpsc::channel::<Vec<u8>>();
+        let submit = ShellRequest::Submit {
+            text: "ls".to_owned(),
+        };
+        for request in [&submit, &ShellRequest::Sync, &ShellRequest::Abort] {
+            send_shell(request, ShellKind::Bash, &req_tx, &pty_tx).expect("queue request");
+        }
+        assert_eq!(
+            req_rx.try_iter().collect::<Vec<_>>(),
+            vec![
+                encode_bash_request(0, &submit),
+                encode_bash_request(0, &ShellRequest::Sync),
+            ]
+        );
+        assert_eq!(
+            pty_rx.try_iter().collect::<Vec<_>>(),
+            vec![
+                zdeck_shell::BASH_SUBMIT_TRIGGER.to_vec(),
+                zdeck_shell::BASH_RPC_TRIGGER.to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn spawn_config_follows_the_shell_kind() {
+        let options = Options {
+            login: true,
+            ..Options::default()
+        };
+        let zsh = spawn_config(
+            &options,
+            &ResolvedShell::default_zsh(),
+            None,
+            Size::default(),
+        );
+        assert_eq!(zsh.zsh_path, PathBuf::from("zsh"));
+        assert_eq!(zsh.program_args, None);
+        assert!(zsh.login);
+
+        let bash = ResolvedShell {
+            kind: ShellKind::Bash,
+            path: PathBuf::from("/bin/bash"),
+            source: zdeck_shell::ShellSource::Flag,
+        };
+        let native = spawn_config(&options, &bash, None, Size::default());
+        assert_eq!(native.zsh_path, PathBuf::from("/bin/bash"));
+        assert_eq!(native.args(), ["-i", "-l"]);
     }
 
     #[test]
