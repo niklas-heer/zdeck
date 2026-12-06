@@ -205,7 +205,8 @@ fn bash_boots_runs_commands_tracks_exit_and_cwd() {
     run(&s, "cd /tmp");
     let status = status_row(&s);
     assert!(
-        status.starts_with("/tmp") && !status.starts_with("/tmp/"),
+        (status.starts_with("/tmp") && !status.starts_with("/tmp/"))
+            || (status.starts_with("/private/tmp") && !status.starts_with("/private/tmp/")),
         "status after cd: {status:?}"
     );
     let raw = String::from_utf8_lossy(&s.raw_since(mark)).into_owned();
@@ -439,9 +440,20 @@ fn bash_completion_menu_and_live_names() {
     run(&s, "alias zqlive='echo zqlive_ran'");
     s.send_bytes(b"zqli").unwrap();
     wait_buffer(&s, "zqli");
-    s.send_bytes(TAB).unwrap();
-    s.wait_for_screen_contains("zqlive", T).unwrap();
-    s.send_bytes(TAB).unwrap();
+    s.wait_until("zqlive completion menu row", T, |s| {
+        s.screen_rows().iter().any(|row| {
+            row.contains("zqlive") && row.contains("alias") && !row.contains("alias zqlive=")
+        })
+    })
+    .unwrap();
+    s.send_bytes(DOWN).unwrap();
+    s.wait_until("zqlive row highlighted", T, |s| {
+        s.screen_rows()
+            .iter()
+            .any(|row| row.contains('\u{258e}') && row.contains("zqlive"))
+    })
+    .unwrap();
+    s.send_bytes(ENTER).unwrap();
     wait_buffer(&s, "zqlive ");
     enter(&s);
     assert!(has_line(&s, "zqlive_ran"), "{}", s.history_text());

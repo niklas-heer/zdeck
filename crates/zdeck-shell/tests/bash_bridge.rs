@@ -943,7 +943,13 @@ fn ctrl_c_interrupts_and_ctrl_z_suspends() {
         let end = shell.marker("end");
         let state = shell.state();
         shell.marker("ready");
-        assert_eq!(end.args[1], "148");
+        // SIGTSTP is 18 on macOS (128+18=146) and 20 on Linux (128+20=148).
+        let expected_sigtstp = if cfg!(target_os = "macos") {
+            "146"
+        } else {
+            "148"
+        };
+        assert_eq!(end.args[1], expected_sigtstp);
         assert_eq!(state.jobs, 1);
         // A suspended job's notice is not swallowed, and `fg` resumes it.
         assert_eq!(shell.sync(), b"");

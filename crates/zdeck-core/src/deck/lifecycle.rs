@@ -7,8 +7,9 @@ use super::{
 };
 use crate::input::DecodeOutput;
 use crate::proto::{
-    CursorPos, Effect, InputEvent, Marker, Micros, Mode, PresentOp, PtyItem, QueryKind,
-    QueryRequest, Seq, ShellFrame, ShellRequest, SignalKind, Size, SourceId, StyledLine, TimerId,
+    CursorPos, CursorPositionKind, Effect, InputEvent, Marker, Micros, Mode, PresentOp, PtyItem,
+    QueryKind, QueryRequest, Seq, ShellFrame, ShellRequest, SignalKind, Size, SourceId, StyledLine,
+    TimerId,
 };
 use crate::term;
 use crate::view;
@@ -459,6 +460,18 @@ impl Deck {
             }
             ShellFrame::Names(names) => {
                 self.names = names;
+                if self.session.mode() == Mode::Prompt
+                    && self.overlay.is_none()
+                    && self
+                        .completion_ctx
+                        .as_ref()
+                        .is_some_and(|ctx| ctx.position_kind == CursorPositionKind::CommandPosition)
+                {
+                    self.raw_candidates
+                        .retain(|candidate| candidate.source != SourceId::Builtin);
+                    let items = self.name_candidates();
+                    self.merge_candidates(items, effects);
+                }
                 self.redraw_if_prompt(effects);
             }
             ShellFrame::History(entries) => {
