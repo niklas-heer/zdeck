@@ -18,13 +18,17 @@ pub const MENU_ROWS_MIN: u16 = 4;
 pub const MENU_ROWS_MAX: u16 = 16;
 /// `duration_threshold_ms` choices, in milliseconds.
 pub const DURATION_CHOICES: [u64; 4] = [500, 1_000, 2_000, 5_000];
+/// `shell` choices offered by the selector, before any custom path.
+pub const SHELL_CHOICES: [&str; 3] = ["zsh", "bash", "auto"];
+/// Shell used when `config.toml` does not set `shell`.
+pub const DEFAULT_SHELL: &str = "zsh";
 
 /// A tab of the settings screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     /// Theme, icons, info panel, and menu size.
     Appearance,
-    /// Keys, completion probes, and the duration badge.
+    /// Keys, completion probes, the duration badge, and the hosted shell.
     Behavior,
     /// The `[abbr]` table.
     Abbreviations,
@@ -74,7 +78,7 @@ impl Section {
                 Field::InfoPanel,
                 Field::MenuRows,
             ],
-            Self::Behavior => &[Field::UpKey, Field::Cobra, Field::Duration],
+            Self::Behavior => &[Field::UpKey, Field::Cobra, Field::Duration, Field::Shell],
             Self::Abbreviations => &[],
         }
     }
@@ -97,6 +101,8 @@ pub enum Field {
     Cobra,
     /// `duration_threshold_ms`.
     Duration,
+    /// `shell`.
+    Shell,
 }
 
 impl Field {
@@ -111,6 +117,7 @@ impl Field {
             Self::UpKey => "Up key",
             Self::Cobra => "Cobra completion",
             Self::Duration => "Duration badge",
+            Self::Shell => "Shell",
         }
     }
 
@@ -200,6 +207,8 @@ pub struct Values {
     pub cobra: CobraSetting,
     /// `duration_threshold_ms`.
     pub duration_ms: u64,
+    /// `shell`: `zsh`, `bash`, `auto`, or an executable path.
+    pub shell: String,
     /// `[abbr]`.
     pub abbrs: BTreeMap<String, String>,
 }
@@ -218,6 +227,10 @@ impl Values {
             up_key: config.up_key_setting(),
             cobra: config.cobra_setting(),
             duration_ms: deck.duration_threshold_ms,
+            shell: config
+                .shell
+                .clone()
+                .unwrap_or_else(|| DEFAULT_SHELL.to_owned()),
             abbrs: config.abbr.clone(),
         }
     }
@@ -271,6 +284,9 @@ pub enum Command {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Model {
     themes: Vec<ThemeChoice>,
+    /// Shell values the selector cycles through: [`SHELL_CHOICES`] plus a custom
+    /// path loaded from `config.toml`, so stepping away from it can step back.
+    shells: Vec<String>,
     /// Whether `cobra_allowlist` lists any command, which makes `allowlist` selectable.
     allowlist_available: bool,
     /// Values as last saved (or loaded).
@@ -294,8 +310,13 @@ impl Model {
     #[must_use]
     pub fn new(config: &FileConfig, themes: Vec<ThemeChoice>) -> Self {
         let values = Values::from_config(config);
+        let mut shells: Vec<String> = SHELL_CHOICES.iter().map(|&name| name.to_owned()).collect();
+        if !shells.contains(&values.shell) {
+            shells.push(values.shell.clone());
+        }
         Self {
             themes,
+            shells,
             allowlist_available: !config.allowlist().is_empty(),
             saved: values.clone(),
             values,
@@ -397,6 +418,7 @@ impl Model {
             }
             .to_owned(),
             Field::Duration => duration_label(self.values.duration_ms),
+            Field::Shell => self.values.shell.clone(),
         }
     }
 
@@ -428,6 +450,11 @@ impl Model {
             }
             .to_owned(),
             Field::Duration => "Show how long commands took past this time".to_owned(),
+            Field::Shell if SHELL_CHOICES.contains(&self.values.shell.as_str()) => {
+                "Shell wrapped by zdeck (zsh, bash 3.2+, or auto from $SHELL); applies on next launch"
+                    .to_owned()
+            }
+            Field::Shell => "Custom shell executable; applies on next launch".to_owned(),
         }
     }
 
@@ -507,6 +534,7 @@ impl Model {
         let (old, new) = (&self.saved, &self.values);
         ConfigPatch {
             theme: (old.theme != new.theme).then(|| new.theme.clone()),
+            shell: (old.shell != new.shell).then(|| new.shell.clone()),
             up_key_mode: (old.up_key != new.up_key).then_some(new.up_key),
             icons: (old.icons != new.icons).then_some(new.icons),
             cobra_complete: (old.cobra != new.cobra).then_some(new.cobra),
@@ -579,7 +607,10 @@ impl Model {
         };
         let values = &mut self.values;
         match field {
-            Field::Theme => values.theme = step_theme(&self.themes, &values.theme, forward),
+            Field::Theme => {
+                let names: Vec<String> = self.themes.iter().map(|t| t.name.clone()).collect();
+                values.theme = step_name(&names, &values.theme, forward);
+            }
             Field::Icons => values.icons = !values.icons,
             Field::InfoPanel => values.show_info_panel = !values.show_info_panel,
             Field::MenuRows => values.max_menu_rows = step_rows(values.max_menu_rows, forward),
@@ -595,6 +626,7 @@ impl Model {
                 values.cobra = step_cobra(values.cobra, allowlist, forward);
             }
             Field::Duration => values.duration_ms = step_duration(values.duration_ms, forward),
+            Field::Shell => values.shell = step_name(&self.shells, &values.shell, forward),
         }
         self.notice = None;
         Command::None
@@ -726,20 +758,20 @@ pub fn duration_label(ms: u64) -> String {
     }
 }
 
-/// Returns the theme after (or before) `current`, wrapping around. A custom
-/// theme file steps onto the list's first (or last) entry.
-fn step_theme(themes: &[ThemeChoice], current: &str, forward: bool) -> String {
-    let len = themes.len();
-    let index = themes.iter().position(|choice| choice.name == current);
+/// Returns the name after (or before) `current` in `names`, wrapping around. A
+/// value not in the list (a custom theme file) steps onto the first (or last) entry.
+fn step_name(names: &[String], current: &str, forward: bool) -> String {
+    let len = names.len();
+    let index = names.iter().position(|name| name == current);
     let next = match (index, forward) {
         (Some(index), true) if index.saturating_add(1) < len => index.saturating_add(1),
         (_, true) => 0,
         (Some(0) | None, false) => len.saturating_sub(1),
         (Some(index), false) => index.saturating_sub(1),
     };
-    themes
+    names
         .get(next)
-        .map_or_else(|| current.to_owned(), |choice| choice.name.clone())
+        .map_or_else(|| current.to_owned(), Clone::clone)
 }
 
 /// Steps the menu row count within the offered range, wrapping at the ends.
@@ -817,6 +849,7 @@ mod tests {
         assert!(values.show_info_panel);
         assert_eq!(values.max_menu_rows, 8);
         assert_eq!(values.duration_ms, 2_000);
+        assert_eq!(values.shell, "zsh");
         assert!(!model.dirty());
     }
 
@@ -833,11 +866,7 @@ mod tests {
         assert_eq!(model.section(), Section::Behavior);
         assert_eq!(model.selected_field(), Some(Field::UpKey));
         press(&mut model, KeyCode::Char('k'));
-        assert_eq!(
-            model.selected_field(),
-            Some(Field::Duration),
-            "wraps to last"
-        );
+        assert_eq!(model.selected_field(), Some(Field::Shell), "wraps to last");
         press(&mut model, KeyCode::Tab);
         assert_eq!(model.section(), Section::Abbreviations);
         press(&mut model, KeyCode::BackTab);
@@ -915,6 +944,68 @@ mod tests {
         press(&mut model, KeyCode::Right);
         assert_eq!(model.values().duration_ms, 500);
         assert_eq!(model.value_label(Field::Duration), "500 ms");
+    }
+
+    fn shell_patch(value: &str) -> ConfigPatch {
+        ConfigPatch {
+            shell: Some(value.to_owned()),
+            ..ConfigPatch::default()
+        }
+    }
+
+    /// Moves to the Behavior tab's `Shell` row.
+    fn select_shell(model: &mut Model) {
+        press(model, KeyCode::Char('2'));
+        while model.selected_field() != Some(Field::Shell) {
+            press(model, KeyCode::Down);
+        }
+    }
+
+    #[test]
+    fn shell_cycles_through_zsh_bash_and_auto() {
+        let mut model = model("");
+        select_shell(&mut model);
+        assert_eq!(model.value_label(Field::Shell), "zsh");
+        assert!(model.description(Field::Shell).contains("bash 3.2+"));
+        assert!(
+            model
+                .description(Field::Shell)
+                .ends_with("applies on next launch")
+        );
+        press(&mut model, KeyCode::Right);
+        assert_eq!(model.values().shell, "bash");
+        press(&mut model, KeyCode::Right);
+        assert_eq!(model.values().shell, "auto");
+        press(&mut model, KeyCode::Enter);
+        assert_eq!(model.values().shell, "zsh", "wraps around");
+        assert!(!model.dirty(), "back to the default");
+        press(&mut model, KeyCode::Left);
+        assert_eq!(model.values().shell, "auto");
+        let Command::Save(patch) = press(&mut model, KeyCode::Char('s')) else {
+            panic!("expected a save");
+        };
+        assert_eq!(patch, shell_patch("auto"));
+    }
+
+    #[test]
+    fn custom_shell_paths_stay_in_the_cycle() {
+        let mut model = model("shell = \"/opt/homebrew/bin/bash\"");
+        select_shell(&mut model);
+        assert_eq!(model.value_label(Field::Shell), "/opt/homebrew/bin/bash");
+        assert_eq!(
+            model.description(Field::Shell),
+            "Custom shell executable; applies on next launch"
+        );
+        press(&mut model, KeyCode::Right);
+        assert_eq!(model.values().shell, "zsh");
+        assert_eq!(model.patch(), shell_patch("zsh"));
+        press(&mut model, KeyCode::Left);
+        assert_eq!(model.values().shell, "/opt/homebrew/bin/bash");
+        assert!(!model.dirty(), "the custom path can be restored");
+        for _ in 0..4 {
+            press(&mut model, KeyCode::Right);
+        }
+        assert_eq!(model.values().shell, "/opt/homebrew/bin/bash");
     }
 
     #[test]
