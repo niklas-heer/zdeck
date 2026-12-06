@@ -48,7 +48,15 @@ fn help_flags_print_usage() {
         assert!(output.status.success(), "{flag}: {output:?}");
         let text = stdout(&output);
         for needle in [
-            "Usage:", "doctor", "--login", "--native", "--zsh", "--config",
+            "Usage:",
+            "doctor",
+            "themes",
+            "--login",
+            "--native",
+            "--theme <name|path>",
+            "--zsh",
+            "--config",
+            "NO_COLOR",
         ] {
             assert!(
                 text.contains(needle),
@@ -109,6 +117,109 @@ fn interactive_session_without_a_terminal_fails_cleanly() {
         );
         assert!(stdout(&output).is_empty(), "{args:?} wrote to stdout");
     }
+}
+
+#[test]
+fn theme_flag_parses_in_both_spellings() {
+    // Without a terminal the session cannot start, but the arguments must parse and
+    // the theme must validate first, so the failure is the terminal check, not usage.
+    for args in [
+        &["--theme", "tokyo-night"][..],
+        &["--theme=catppuccin-mocha"][..],
+        &["--theme", "gruvbox-dark", "--login"][..],
+        &["--theme=default"][..],
+    ] {
+        let output = zdeck(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(
+            stderr(&output).contains("not a terminal"),
+            "{args:?} stderr: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn theme_flag_without_a_value_is_a_usage_error() {
+    for args in [
+        &["--theme"][..],
+        &["--theme="][..],
+        &["--login", "--theme"][..],
+    ] {
+        let output = zdeck(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        let err = stderr(&output);
+        assert!(err.contains("--theme requires"), "{args:?} stderr: {err}");
+        assert!(stdout(&output).is_empty(), "{args:?} wrote to stdout");
+    }
+}
+
+#[test]
+fn unknown_theme_is_rejected_before_the_session_starts() {
+    let output = zdeck(&["--theme", "no-such-theme-xyz"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let err = stderr(&output);
+    assert!(
+        err.contains("unknown theme 'no-such-theme-xyz'"),
+        "stderr: {err}"
+    );
+    assert!(err.contains("zdeck themes"), "stderr: {err}");
+    assert!(!err.contains("not a terminal"), "stderr: {err}");
+}
+
+#[test]
+fn theme_flag_accepts_a_theme_file() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let path = dir.path().join("custom.toml");
+    std::fs::write(
+        &path,
+        "preset = \"tokyo-night\"\nprompt_symbol = \"#ff0000\"\n",
+    )
+    .expect("write theme file");
+    let arg = format!("--theme={}", path.display());
+    let output = zdeck(&[arg.as_str()]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(stderr(&output).contains("not a terminal"), "{output:?}");
+}
+
+#[test]
+fn invalid_theme_file_is_rejected_with_the_parse_error() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let path = dir.path().join("broken.toml");
+    std::fs::write(&path, "prompt_symbol = \"not-a-color\"\n").expect("write theme file");
+    let path_arg = path.display().to_string();
+    let output = zdeck(&["--theme", path_arg.as_str()]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let err = stderr(&output);
+    assert!(err.contains(&path_arg), "stderr: {err}");
+    assert!(!err.contains("not a terminal"), "stderr: {err}");
+}
+
+#[test]
+fn themes_lists_every_builtin_preset() {
+    let output = zdeck(&["themes"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = stdout(&output);
+    for name in zdeck_tui::Theme::available_presets() {
+        assert!(
+            text.contains(name),
+            "themes output is missing {name}: {text}"
+        );
+    }
+    for needle in ["--theme", "config.toml", "theme = \"tokyo-night\""] {
+        assert!(
+            text.contains(needle),
+            "themes output is missing {needle}: {text}"
+        );
+    }
+    assert!(stderr(&output).is_empty(), "stderr: {}", stderr(&output));
+}
+
+#[test]
+fn themes_rejects_extra_arguments() {
+    let output = zdeck(&["themes", "extra"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(stderr(&output).contains("extra"));
 }
 
 #[test]

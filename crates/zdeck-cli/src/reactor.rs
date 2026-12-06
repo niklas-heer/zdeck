@@ -84,6 +84,8 @@ pub struct Options {
     pub zsh_path: Option<PathBuf>,
     /// Custom config file path.
     pub config_path: Option<PathBuf>,
+    /// Theme preset name or theme file path that overrides the config file's `theme`.
+    pub theme: Option<String>,
 }
 
 /// Message delivered to the main reactor thread.
@@ -159,10 +161,13 @@ fn run(options: &Options) -> io::Result<i32> {
     }
 
     let nonce = generate_nonce()?;
-    let (file_cfg, warning) = options
+    let (mut file_cfg, warning) = options
         .config_path
         .as_deref()
         .map_or_else(FileConfig::load_default, FileConfig::load_from);
+    if let Some(theme) = &options.theme {
+        file_cfg.theme = Some(theme.clone());
+    }
     if let Some(warning) = warning {
         eprintln!("zdeck: config: {warning}");
     }
