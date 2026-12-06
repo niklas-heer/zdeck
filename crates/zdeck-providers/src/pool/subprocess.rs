@@ -10,7 +10,7 @@
 use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,8 +23,15 @@ use crate::CancelToken;
 /// Interval at which cancellation, deadline, and child exit are polled.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-/// Size of each read from the child's stdout pipe.
+/// Size of each read from the child's stdout and stderr pipes.
 const READ_CHUNK: usize = 8 * 1024;
+
+/// Stderr bytes kept for classifying failures; the rest is drained and dropped.
+pub const STDERR_CAP_BYTES: usize = 4_096;
+
+/// How long to wait for stderr after the group is killed. The kill closes the
+/// pipe, so this only matters when a process outside the group holds it open.
+const STDERR_GRACE: Duration = Duration::from_millis(250);
 
 /// Captured result of a subprocess that ran to completion within its bounds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +40,8 @@ pub struct SubprocessOutput {
     pub status: ExitStatus,
     /// Everything the child wrote to stdout (at most `max_bytes`).
     pub stdout: Vec<u8>,
+    /// The first [`STDERR_CAP_BYTES`] of stderr, for classifying failures.
+    pub stderr: Vec<u8>,
 }
 
 /// Runs `program` and returns its stdout if it exits successfully.
@@ -69,9 +78,9 @@ pub fn run_subprocess_bounded(
 
 /// Runs `program` in its own process group with a deadline and an output cap.
 ///
-/// Stdin is connected to `/dev/null` and stderr is discarded. `env` entries
-/// are added to the inherited environment. Cancellation and the deadline are
-/// checked every few milliseconds.
+/// Stdin is connected to `/dev/null`; stderr is captured up to
+/// [`STDERR_CAP_BYTES`]. `env` entries are added to the inherited environment.
+/// Cancellation and the deadline are checked every few milliseconds.
 ///
 /// # Errors
 ///
@@ -98,7 +107,7 @@ pub fn run_subprocess_bounded_with_status(
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .process_group(0);
     if let Some(dir) = cwd {
         command.current_dir(dir);
@@ -111,11 +120,18 @@ pub fn run_subprocess_bounded_with_status(
     let mut child = command.spawn().map_err(|err| spawn_error(program, &err))?;
     let group = Pid::from_child(&child);
 
-    let Some(stdout) = child.stdout.take() else {
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let _ = reap_group(&mut child, group);
-        return Err(QueryError::Io(format!("{program}: stdout pipe missing")));
+        return Err(QueryError::Io(format!("{program}: output pipes missing")));
     };
     let reader = match spawn_reader(stdout, max_bytes) {
+        Ok(reader) => reader,
+        Err(err) => {
+            let _ = reap_group(&mut child, group);
+            return Err(QueryError::Io(format!("{program}: {err}")));
+        }
+    };
+    let stderr_reader = match spawn_stderr_reader(stderr) {
         Ok(reader) => reader,
         Err(err) => {
             let _ = reap_group(&mut child, group);
@@ -125,9 +141,14 @@ pub fn run_subprocess_bounded_with_status(
 
     let outcome = supervise(&reader, group, started, timeout, cancel);
     let status = reap_group(&mut child, group);
+    let stderr = stderr_reader.recv_timeout(STDERR_GRACE).unwrap_or_default();
     let stdout = outcome?;
     let status = status.map_err(|err| QueryError::Io(format!("{program}: {err}")))?;
-    Ok(SubprocessOutput { status, stdout })
+    Ok(SubprocessOutput {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Message sent by the stdout reader thread when it stops.
@@ -220,6 +241,38 @@ fn spawn_reader(mut stdout: ChildStdout, max_bytes: usize) -> io::Result<Receive
     Ok(rx)
 }
 
+/// Starts a thread that drains `stderr` to EOF, keeping only its first bytes.
+///
+/// Reading to EOF even past the cap keeps the child from blocking on a full pipe.
+fn spawn_stderr_reader(mut stderr: ChildStderr) -> io::Result<Receiver<Vec<u8>>> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("zdeck-subprocess-stderr".into())
+        .spawn(move || {
+            let _ = tx.send(drain_head(&mut stderr, STDERR_CAP_BYTES));
+        })?;
+    Ok(rx)
+}
+
+/// Reads `source` to EOF and returns at most its first `cap` bytes.
+fn drain_head(source: &mut impl Read, cap: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut chunk = vec![0_u8; READ_CHUNK];
+    loop {
+        match source.read(&mut chunk) {
+            Ok(0) => return kept,
+            Ok(read) => {
+                let room = cap.saturating_sub(kept.len());
+                if let Some(bytes) = chunk.get(..read.min(room)) {
+                    kept.extend_from_slice(bytes);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return kept,
+        }
+    }
+}
+
 /// Reads `source` to EOF, stopping early once more than `max_bytes` arrive.
 fn drain(source: &mut impl Read, max_bytes: usize) -> ReaderEvent {
     let mut captured = Vec::new();
@@ -268,5 +321,18 @@ mod tests {
             ReaderEvent::Eof(bytes) => assert_eq!(bytes.len(), 100),
             _ => panic!("expected EOF"),
         }
+    }
+
+    #[test]
+    fn drain_head_keeps_prefix_and_reads_past_cap_to_eof() {
+        let mut source: &[u8] = b"0123456789";
+        assert_eq!(drain_head(&mut source, 4), b"0123".to_vec());
+        assert!(source.is_empty(), "stream must be read to EOF");
+    }
+
+    #[test]
+    fn drain_head_returns_short_streams_whole() {
+        let mut source: &[u8] = b"ok";
+        assert_eq!(drain_head(&mut source, 4096), b"ok".to_vec());
     }
 }

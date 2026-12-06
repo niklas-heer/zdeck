@@ -164,3 +164,37 @@ fn zero_timeout_reports_timeout() {
     let reply = provider.run(&status_request(dir.path()), &CancelToken::new());
     assert_eq!(reply.outcome, Err(QueryError::Timeout));
 }
+
+#[test]
+fn default_timeout_is_1500_ms() {
+    assert_eq!(
+        zdeck_providers::git::DEFAULT_TIMEOUT,
+        Duration::from_millis(1500)
+    );
+}
+
+#[test]
+fn repository_config_cannot_run_fsmonitor_program() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path();
+    let marker = path.join("fsmonitor-ran");
+    run_git(path, &["init", "-q", "-b", "main"]);
+    fs::write(path.join("a.txt"), "a\n").unwrap();
+    run_git(path, &["add", "a.txt"]);
+    run_git(path, &["commit", "-q", "-m", "initial"]);
+    // Stands in for a hostile checkout's `.git/config`.
+    let hook = format!("touch '{}'", marker.display());
+    run_git(path, &["config", "core.fsmonitor", hook.as_str()]);
+
+    let reply = GitProvider::new().run(&status_request(path), &CancelToken::new());
+
+    assert!(
+        matches!(reply.outcome, Ok(QueryData::GitStatus(Some(_)))),
+        "got {:?}",
+        reply.outcome
+    );
+    assert!(
+        !marker.exists(),
+        "repository fsmonitor program was executed"
+    );
+}

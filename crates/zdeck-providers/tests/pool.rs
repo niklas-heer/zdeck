@@ -326,14 +326,14 @@ fn queued_stale_queries_are_dropped() {
     let (tx, rx) = mpsc::channel();
     let mut pool = ProviderPool::new(1, tx);
     pool.register(Arc::new(Sleeper {
-        source: SourceId::Git,
+        source: SourceId::Atuin,
         delay: Duration::from_millis(100),
     }));
 
-    pool.submit(request(1, SourceId::Git));
-    pool.submit(request(2, SourceId::Git));
-    pool.submit(request(3, SourceId::Git));
-    pool.submit(request(5, SourceId::Git));
+    pool.submit(request(1, SourceId::Atuin));
+    pool.submit(request(2, SourceId::Atuin));
+    pool.submit(request(3, SourceId::Atuin));
+    pool.submit(request(5, SourceId::Atuin));
     thread::sleep(Duration::from_millis(10));
     pool.cancel_before(Generation(5));
     // The floor never moves backwards.
@@ -342,6 +342,84 @@ fn queued_stale_queries_are_dropped() {
     let replies = collect(&rx, 2, Duration::from_millis(600));
     assert_eq!(replies.len(), 1, "got {replies:?}");
     assert_eq!(replies[0].generation, Generation(5));
+}
+
+#[test]
+fn cancel_before_leaves_git_queries_running() {
+    let (tx, rx) = mpsc::channel();
+    let mut pool = ProviderPool::new(1, tx);
+    pool.register(Arc::new(Sleeper {
+        source: SourceId::Git,
+        delay: Duration::from_millis(100),
+    }));
+
+    pool.submit(request(1, SourceId::Git));
+    thread::sleep(Duration::from_millis(10));
+    // A keystroke bumps the generation while the status probe is in flight.
+    pool.cancel_before(Generation(2));
+
+    let replies = collect(&rx, 1, Duration::from_secs(1));
+    assert_eq!(replies.len(), 1, "got {replies:?}");
+    assert_eq!(replies[0].generation, Generation(1));
+    assert_eq!(replies[0].outcome, Ok(ghost("gen-1")));
+}
+
+#[test]
+fn newer_git_query_supersedes_older_git_queries() {
+    let (tx, rx) = mpsc::channel();
+    let mut pool = ProviderPool::new(1, tx);
+    pool.register(Arc::new(Sleeper {
+        source: SourceId::Git,
+        delay: Duration::from_millis(100),
+    }));
+
+    pool.submit(request(1, SourceId::Git)); // starts running
+    pool.submit(request(2, SourceId::Git)); // waits in the queue
+    thread::sleep(Duration::from_millis(10));
+    pool.submit(request(3, SourceId::Git)); // cancels 1 and drops 2
+    // A late submission for an older Git generation is ignored.
+    pool.submit(request(2, SourceId::Git));
+
+    let replies = collect(&rx, 1, Duration::from_secs(1));
+    assert_eq!(replies.len(), 1, "got {replies:?}");
+    assert_eq!(replies[0].generation, Generation(3));
+    assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+}
+
+#[test]
+fn subprocess_captures_stderr_prefix_without_blocking() {
+    // 100 KB of stderr would fill an undrained pipe and hang the child.
+    let out = run_subprocess_bounded_with_status(
+        "sh",
+        &["-c", "head -c 100000 /dev/zero >&2; echo ok"],
+        None,
+        &[],
+        Duration::from_secs(5),
+        1024,
+        &CancelToken::new(),
+    )
+    .unwrap();
+
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"ok\n");
+    assert_eq!(out.stderr.len(), 4096);
+}
+
+#[test]
+fn subprocess_reports_stderr_of_failing_child() {
+    let out = run_subprocess_bounded_with_status(
+        "sh",
+        &["-c", "echo 'fatal: nope' >&2; exit 3"],
+        None,
+        &[],
+        Duration::from_secs(5),
+        1024,
+        &CancelToken::new(),
+    )
+    .unwrap();
+
+    assert!(!out.status.success());
+    assert_eq!(out.stderr, b"fatal: nope\n");
 }
 
 #[test]

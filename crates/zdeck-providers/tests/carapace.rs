@@ -119,6 +119,36 @@ fn nospace_with_star_suppresses_trailing_space() {
 }
 
 #[test]
+fn every_nospace_character_suppresses_space_after_matching_values() {
+    let json = r#"{"nospace":"/=,","values":[
+        {"value":"name="},
+        {"value":"arg,"},
+        {"value":"plain"},
+        {"value":"nested/"}
+    ]}"#;
+    let parsed = parse_carapace_export(json, 1).unwrap();
+    assert_eq!(parsed.candidates[0].suffix, Suffix::None);
+    assert_eq!(parsed.candidates[1].suffix, Suffix::None);
+    assert_eq!(parsed.candidates[2].suffix, Suffix::Space);
+    assert_eq!(parsed.candidates[3].suffix, Suffix::None);
+}
+
+#[test]
+fn nospace_character_only_suppresses_values_ending_with_it() {
+    let json = r#"{"nospace":"=","values":[{"value":"a=b"},{"value":"c="}]}"#;
+    let parsed = parse_carapace_export(json, 1).unwrap();
+    assert_eq!(parsed.candidates[0].suffix, Suffix::Space);
+    assert_eq!(parsed.candidates[1].suffix, Suffix::None);
+}
+
+#[test]
+fn empty_nospace_keeps_space_after_plain_values() {
+    let json = r#"{"nospace":"","values":[{"value":"plain"}]}"#;
+    let parsed = parse_carapace_export(json, 1).unwrap();
+    assert_eq!(parsed.candidates[0].suffix, Suffix::Space);
+}
+
+#[test]
 fn missing_display_falls_back_to_value_and_empty_fields_are_none() {
     let json = r#"{"values":[{"value":"plain"}]}"#;
     let parsed = parse_carapace_export(json, 1).unwrap();
@@ -295,6 +325,37 @@ mod fake_binary {
             started.elapsed() < Duration::from_secs(4),
             "timeout must be prompt"
         );
+    }
+
+    #[test]
+    fn timeout_kills_the_whole_carapace_process_group() {
+        let _gate = spawn_exclusive();
+        let dir = TempDir::new().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let body = format!(
+            "sleep 30 >/dev/null 2>&1 &\necho $! > '{}'\nwait",
+            pid_file.display()
+        );
+        let binary = fake_carapace(dir.path(), &body, None).unwrap();
+        let provider = CarapaceProvider::with_binary_and_timeout(binary, Duration::from_secs(2));
+
+        let request = complete_request(&["git", "chec"], "chec", "git");
+        assert_eq!(run(&provider, &request), Err(QueryError::Timeout));
+
+        let raw: i32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let grandchild = rustix::process::Pid::from_raw(raw).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rustix::process::test_kill_process(grandchild).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "carapace's background child survived the timeout"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     #[test]

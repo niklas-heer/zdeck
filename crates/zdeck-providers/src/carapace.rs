@@ -6,13 +6,9 @@
 //! commands never spawn Carapace on every keystroke.
 
 use std::collections::BTreeSet;
-use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Mutex, PoisonError};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Deserialize;
 use zdeck_core::{
@@ -20,6 +16,7 @@ use zdeck_core::{
     QueryReply, QueryRequest, SourceId, Suffix,
 };
 
+use crate::pool::run_subprocess_bounded;
 use crate::{CancelToken, Provider};
 
 /// Binary looked up on `PATH` when no explicit path is configured.
@@ -30,8 +27,6 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_millis(300);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Largest subprocess stdout accepted before the child is killed.
 const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
-/// Interval between child-exit and cancellation checks.
-const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// Provider invoking the local `carapace` binary.
 #[derive(Debug)]
@@ -140,9 +135,7 @@ impl CarapaceProvider {
     }
 
     fn discover(&self, cancel: &CancelToken) -> Result<BTreeSet<String>, QueryError> {
-        let mut process = Command::new(&self.binary);
-        process.arg("--list");
-        let json = capture(process, DISCOVERY_TIMEOUT, cancel)?;
+        let json = self.run_binary(&["--list"], None, DISCOVERY_TIMEOUT, cancel)?;
         parse_carapace_list(&json)
     }
 
@@ -154,12 +147,28 @@ impl CarapaceProvider {
         cwd: Option<&str>,
         cancel: &CancelToken,
     ) -> Result<String, QueryError> {
-        let mut process = Command::new(&self.binary);
-        process.arg(command).arg("export").arg(command).args(args);
-        if let Some(dir) = cwd.filter(|dir| Path::new(dir).is_dir()) {
-            process.current_dir(dir);
-        }
-        capture(process, self.timeout, cancel)
+        let mut invocation = vec![command, "export", command];
+        invocation.extend(args.iter().map(String::as_str));
+        let dir = cwd.map(Path::new).filter(|dir| dir.is_dir());
+        self.run_binary(&invocation, dir, self.timeout, cancel)
+    }
+
+    /// Runs the Carapace binary through the bounded runner, so a cancelled or
+    /// timed-out query also kills and reaps any children Carapace spawned.
+    fn run_binary(
+        &self,
+        args: &[&str],
+        cwd: Option<&Path>,
+        timeout: Duration,
+        cancel: &CancelToken,
+    ) -> Result<String, QueryError> {
+        let program = self
+            .binary
+            .to_str()
+            .ok_or_else(|| QueryError::Io("carapace binary path is not valid UTF-8".to_owned()))?;
+        let bytes =
+            run_subprocess_bounded(program, args, cwd, &[], timeout, MAX_OUTPUT_BYTES, cancel)?;
+        String::from_utf8(bytes).map_err(|error| QueryError::InvalidOutput(error.to_string()))
     }
 
     fn complete(
@@ -343,114 +352,20 @@ fn candidate_kind(value: &str, word_index: usize) -> CandidateKind {
     }
 }
 
+/// Chooses the suffix inserted after a candidate.
+///
+/// Carapace's `nospace` lists the characters after which no space should follow.
+/// `*` suppresses the space for every value. Any other listed character
+/// suppresses it only when the value ends with that character.
 fn candidate_suffix(value: &str, nospace: &str) -> Suffix {
-    if nospace.contains('*') || value.ends_with('/') || value.ends_with('=') {
+    let suppressed = nospace.contains('*')
+        || nospace.chars().any(|ch| value.ends_with(ch))
+        || value.ends_with('/')
+        || value.ends_with('=');
+    if suppressed {
         Suffix::None
     } else {
         Suffix::Space
-    }
-}
-
-/// Runs `process` with a deadline and cancellation, returning its stdout as UTF-8.
-///
-/// The child is killed and reaped on timeout, cancellation, output overflow,
-/// or a read error, so no process outlives the query.
-fn capture(
-    mut process: Command,
-    timeout: Duration,
-    cancel: &CancelToken,
-) -> Result<String, QueryError> {
-    if cancel.is_cancelled() {
-        return Err(QueryError::Cancelled);
-    }
-    process
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = process.spawn().map_err(|error| spawn_error(&error))?;
-    let result = child
-        .stdout
-        .take()
-        .ok_or_else(|| QueryError::Io("carapace stdout was not captured".to_owned()))
-        .and_then(|stdout| {
-            let (sender, receiver) = mpsc::channel();
-            thread::spawn(move || {
-                let _ = sender.send(read_bounded(stdout));
-            });
-            wait_for_exit(&mut child, &receiver, timeout, cancel)
-        });
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
-    let bytes = result?;
-    String::from_utf8(bytes).map_err(|error| QueryError::InvalidOutput(error.to_string()))
-}
-
-fn spawn_error(error: &io::Error) -> QueryError {
-    if error.kind() == io::ErrorKind::NotFound {
-        QueryError::Unavailable
-    } else {
-        QueryError::Io(error.to_string())
-    }
-}
-
-/// Reads stdout until EOF, failing once it exceeds [`MAX_OUTPUT_BYTES`].
-fn read_bounded(stdout: ChildStdout) -> Result<Vec<u8>, QueryError> {
-    let limit = u64::try_from(MAX_OUTPUT_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
-    let mut bytes = Vec::new();
-    stdout
-        .take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|error| QueryError::Io(error.to_string()))?;
-    if bytes.len() > MAX_OUTPUT_BYTES {
-        Err(QueryError::OutputLimit)
-    } else {
-        Ok(bytes)
-    }
-}
-
-/// Polls for exit and output until both arrive, the deadline passes, or cancellation.
-fn wait_for_exit(
-    child: &mut Child,
-    receiver: &Receiver<Result<Vec<u8>, QueryError>>,
-    timeout: Duration,
-    cancel: &CancelToken,
-) -> Result<Vec<u8>, QueryError> {
-    let deadline = Instant::now().checked_add(timeout);
-    let mut output = None;
-    let mut status = None;
-    loop {
-        if cancel.is_cancelled() {
-            return Err(QueryError::Cancelled);
-        }
-        if deadline.is_some_and(|at| Instant::now() >= at) {
-            return Err(QueryError::Timeout);
-        }
-        if output.is_none() {
-            match receiver.try_recv() {
-                Ok(read) => output = Some(read?),
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    return Err(QueryError::Io("carapace output reader stopped".to_owned()));
-                }
-            }
-        }
-        if status.is_none() {
-            status = child
-                .try_wait()
-                .map_err(|error| QueryError::Io(error.to_string()))?;
-        }
-        if let Some(exit) = status
-            && let Some(bytes) = output.take()
-        {
-            return if exit.success() {
-                Ok(bytes)
-            } else {
-                Err(QueryError::Io(format!("carapace exited with {exit}")))
-            };
-        }
-        thread::sleep(POLL_INTERVAL);
     }
 }
 

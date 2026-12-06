@@ -424,3 +424,54 @@ fn path_commands_prefix_filters_names() {
     let none = path_complete(&provider, "zzz", CursorPositionKind::CommandPosition);
     assert_eq!(values(&none), Vec::<String>::new());
 }
+
+#[test]
+fn quoted_candidates_are_raw_while_unquoted_ones_are_escaped() {
+    let dir = TempDir::new().unwrap();
+    touch(&dir.path().join("cost$5 & more.txt"));
+    fs::create_dir(dir.path().join("my dir")).unwrap();
+    touch(&dir.path().join("my dir").join("a (b).txt"));
+    let provider = FilesystemProvider::new();
+
+    // Inside quotes the value is the literal text, so accepting it can re-wrap
+    // the quotes without escaping anything twice.
+    for quotes in [QuoteState::Single, QuoteState::Double] {
+        let file = fs_complete(
+            &provider,
+            dir.path(),
+            "cost$5 ",
+            CursorPositionKind::SubcommandOrArg,
+            quotes,
+        );
+        assert_eq!(values(&file), ["cost$5 & more.txt"]);
+
+        let nested = fs_complete(
+            &provider,
+            dir.path(),
+            "my dir/a (",
+            CursorPositionKind::SubcommandOrArg,
+            quotes,
+        );
+        assert_eq!(values(&nested), ["my dir/a (b).txt"]);
+    }
+
+    // Outside quotes the same names are backslash-escaped exactly once,
+    // including the typed directory prefix.
+    let file = fs_complete(
+        &provider,
+        dir.path(),
+        "cost\\$5",
+        CursorPositionKind::SubcommandOrArg,
+        QuoteState::None,
+    );
+    assert_eq!(values(&file), ["cost\\$5\\ \\&\\ more.txt"]);
+
+    let nested = fs_complete(
+        &provider,
+        dir.path(),
+        "my\\ dir/a\\ (",
+        CursorPositionKind::SubcommandOrArg,
+        QuoteState::None,
+    );
+    assert_eq!(values(&nested), ["my\\ dir/a\\ \\(b\\).txt"]);
+}

@@ -8,6 +8,10 @@
 //! final staleness check, so once `cancel_before(g)` returns, no reply with a
 //! generation older than `g` will ever reach the reply channel.
 //!
+//! Git status queries are exempt from `cancel_before`: a keystroke must not
+//! kill the status bar's Git probe. They have their own floor, which only a
+//! newer Git submission raises, so the newest Git query always wins.
+//!
 //! Subprocess-backed providers should use [`run_subprocess_bounded`] so a
 //! cancelled query also kills and reaps its child process group.
 
@@ -49,14 +53,45 @@ struct State {
     providers: HashMap<SourceId, Arc<dyn Provider>>,
     queue: VecDeque<QueryRequest>,
     active: Vec<ActiveQuery>,
+    /// Cancellation floor for every source except [`SourceId::Git`].
     min_generation: Generation,
+    /// Cancellation floor for [`SourceId::Git`], raised only by newer Git queries.
+    git_min_generation: Generation,
     next_id: u64,
     shutdown: bool,
+}
+
+impl State {
+    /// Oldest generation of `source` that may still produce a reply.
+    fn floor_for(&self, source: SourceId) -> Generation {
+        if source == SourceId::Git {
+            self.git_min_generation
+        } else {
+            self.min_generation
+        }
+    }
+
+    /// Records a new Git query at `generation`, dropping older queued Git
+    /// work and cancelling older Git work in flight.
+    fn supersede_git(&mut self, generation: Generation) {
+        self.git_min_generation = self.git_min_generation.max(generation);
+        let floor = self.git_min_generation;
+        self.queue
+            .retain(|queued| queued.source != SourceId::Git || queued.generation >= floor);
+        for query in self
+            .active
+            .iter()
+            .filter(|query| query.source == SourceId::Git && query.generation < floor)
+        {
+            query.token.cancel();
+        }
+    }
 }
 
 /// Bookkeeping for a query currently executing on a worker.
 struct ActiveQuery {
     id: u64,
+    source: SourceId,
     generation: Generation,
     token: CancelToken,
 }
@@ -89,6 +124,7 @@ impl ProviderPool {
                 queue: VecDeque::new(),
                 active: Vec::new(),
                 min_generation: Generation::default(),
+                git_min_generation: Generation::default(),
                 next_id: 0,
                 shutdown: false,
             }),
@@ -123,13 +159,17 @@ impl ProviderPool {
 
     /// Enqueues a provider query for execution.
     ///
-    /// Queries older than the current cancellation floor are dropped silently.
-    /// Queries for a source without a registered provider are answered with
-    /// [`QueryError::Unavailable`].
+    /// Queries older than their source's cancellation floor are dropped
+    /// silently. A Git query also supersedes older Git queries, which are
+    /// dropped if queued or cancelled if running. Queries for a source without
+    /// a registered provider are answered with [`QueryError::Unavailable`].
     pub fn submit(&self, request: QueryRequest) {
         let mut state = self.shared.lock();
-        if state.shutdown || request.generation < state.min_generation {
+        if state.shutdown || request.generation < state.floor_for(request.source) {
             return;
+        }
+        if request.source == SourceId::Git {
+            state.supersede_git(request.generation);
         }
         if self.workers.is_empty() {
             let reply = QueryReply {
@@ -145,16 +185,23 @@ impl ProviderPool {
         self.shared.wake.notify_one();
     }
 
-    /// Cancels all queued or active queries with `generation < before`.
+    /// Cancels all queued or active non-Git queries with `generation < before`.
     ///
     /// The cancellation floor only moves forward. After this returns, no reply
-    /// for a generation older than the floor is delivered.
+    /// for a non-Git generation older than the floor is delivered. Git queries
+    /// are left alone; see the module docs.
     pub fn cancel_before(&self, before: Generation) {
         let mut state = self.shared.lock();
         state.min_generation = state.min_generation.max(before);
         let floor = state.min_generation;
-        state.queue.retain(|request| request.generation >= floor);
-        for query in state.active.iter().filter(|query| query.generation < floor) {
+        state
+            .queue
+            .retain(|request| request.source == SourceId::Git || request.generation >= floor);
+        for query in state
+            .active
+            .iter()
+            .filter(|query| query.source != SourceId::Git && query.generation < floor)
+        {
             query.token.cancel();
         }
     }
@@ -220,6 +267,7 @@ fn next_job(shared: &Shared) -> Option<Job> {
     let token = CancelToken::new();
     state.active.push(ActiveQuery {
         id,
+        source: request.source,
         generation: request.generation,
         token: token.clone(),
     });
@@ -242,7 +290,7 @@ fn finish(shared: &Shared, job: &Job, reply: QueryReply) {
     let mut state = shared.lock();
     state.active.retain(|query| query.id != job.id);
     let current = !state.shutdown
-        && job.request.generation >= state.min_generation
+        && job.request.generation >= state.floor_for(job.request.source)
         && !job.token.is_cancelled();
     if current {
         deliver(shared, &state, reply);

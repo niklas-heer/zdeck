@@ -1,31 +1,42 @@
 //! Async Git repository status provider for the `zdeck` status bar.
 //!
 //! The porcelain v2 parser is pure. Subprocess execution, timeouts, output
-//! caps, and cancellation live in the provider's I/O path.
+//! caps, and process-group reaping are delegated to the pool's bounded runner.
 
-use std::io::{self, Read};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use zdeck_core::{
     GitStatusInfo, QueryData, QueryError, QueryKind, QueryReply, QueryRequest, SourceId,
 };
 
+use crate::pool::run_subprocess_bounded_with_status;
 use crate::{CancelToken, Provider};
 
 /// Default wall-clock budget for one `git status` invocation.
-const DEFAULT_TIMEOUT: Duration = Duration::from_millis(300);
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Maximum stdout bytes accepted from `git status` before failing.
 const STDOUT_CAP_BYTES: usize = 1_048_576;
-/// Stderr bytes kept for classifying failures; the rest is drained and dropped.
-const STDERR_CAP_BYTES: usize = 4_096;
-/// Polling interval while waiting on the child process.
-const POLL_INTERVAL: Duration = Duration::from_millis(2);
 /// Git's stderr fragment when the working directory is outside a work tree.
 const NOT_A_REPOSITORY: &str = "not a git repository";
+
+/// Config overrides placed before the subcommand.
+///
+/// `.git/config` belongs to whoever wrote the repository, so an untrusted
+/// checkout could name a program in `core.fsmonitor` or a hook path. These
+/// command-line overrides outrank repository config and keep `git status`
+/// from executing either.
+const SAFE_CONFIG: &[&str] = &[
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.untrackedCache=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "diff.external=",
+    "-c",
+    "safe.bareRepository=explicit",
+];
 
 /// Provider inspecting Git branch, dirty counts, and upstream ahead/behind counts.
 #[derive(Debug, Clone, Copy)]
@@ -40,7 +51,7 @@ impl Default for GitProvider {
 }
 
 impl GitProvider {
-    /// Creates a new Git status provider with the default 300 ms timeout.
+    /// Creates a new Git status provider with the default 1500 ms timeout.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -57,98 +68,39 @@ impl GitProvider {
 
     /// Runs `git status` for `cwd` and parses its porcelain v2 output.
     fn status(&self, cwd: &str, cancel: &CancelToken) -> Result<Option<GitStatusInfo>, QueryError> {
-        if cancel.is_cancelled() {
-            return Err(QueryError::Cancelled);
-        }
+        let mut args = vec!["-C", cwd];
+        args.extend_from_slice(SAFE_CONFIG);
+        args.extend_from_slice(&[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+        ]);
 
-        let mut child = Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args([
-                "--no-optional-locks",
-                "status",
-                "--porcelain=v2",
-                "--branch",
-            ])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| {
-                if err.kind() == io::ErrorKind::NotFound {
-                    QueryError::Unavailable
-                } else {
-                    QueryError::Io(err.to_string())
-                }
-            })?;
-
-        let overflow = Arc::new(AtomicBool::new(false));
-        let stdout_handle = child
-            .stdout
-            .take()
-            .map(|pipe| spawn_reader(pipe, STDOUT_CAP_BYTES, Arc::clone(&overflow)));
-        let stderr_handle = child
-            .stderr
-            .take()
-            .map(|pipe| spawn_reader(pipe, STDERR_CAP_BYTES, Arc::new(AtomicBool::new(false))));
-
-        let status = match self.wait_child(&mut child, cancel, &overflow) {
-            Ok(status) => status,
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                join_reader(stdout_handle);
-                join_reader(stderr_handle);
-                return Err(err);
-            }
-        };
-
-        let stdout = join_reader(stdout_handle);
-        let stderr = join_reader(stderr_handle);
-
-        if overflow.load(Ordering::SeqCst) {
-            return Err(QueryError::OutputLimit);
-        }
-        if status.success() {
-            let text = String::from_utf8_lossy(&stdout);
+        let output = run_subprocess_bounded_with_status(
+            "git",
+            &args,
+            None,
+            &[("LC_ALL", "C")],
+            self.timeout,
+            STDOUT_CAP_BYTES,
+            cancel,
+        )?;
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
             return Ok(Some(parse_porcelain_v2(&text)));
         }
 
-        let message = String::from_utf8_lossy(&stderr).trim().to_owned();
+        let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         if message.to_ascii_lowercase().contains(NOT_A_REPOSITORY) {
             Ok(None)
         } else if message.is_empty() {
-            Err(QueryError::Io(format!("git status exited with {status}")))
+            Err(QueryError::Io(format!(
+                "git status exited with {}",
+                output.status
+            )))
         } else {
             Err(QueryError::Io(message))
-        }
-    }
-
-    /// Polls `child` until it exits, the timeout elapses, output overflows, or
-    /// cancellation is requested. On error, the caller kills and reaps the child.
-    fn wait_child(
-        &self,
-        child: &mut Child,
-        cancel: &CancelToken,
-        overflow: &AtomicBool,
-    ) -> Result<ExitStatus, QueryError> {
-        let started = Instant::now();
-        loop {
-            if cancel.is_cancelled() {
-                return Err(QueryError::Cancelled);
-            }
-            if overflow.load(Ordering::SeqCst) {
-                return Err(QueryError::OutputLimit);
-            }
-            if started.elapsed() >= self.timeout {
-                return Err(QueryError::Timeout);
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => return Ok(status),
-                Ok(None) => thread::sleep(POLL_INTERVAL),
-                Err(err) => return Err(QueryError::Io(err.to_string())),
-            }
         }
     }
 }
@@ -231,45 +183,4 @@ fn count_xy(info: &mut GitStatusInfo, entry: &str) {
     if worktree_change != '.' {
         info.unstaged = info.unstaged.saturating_add(1);
     }
-}
-
-/// Drains `reader` on a helper thread, keeping at most `cap` bytes.
-///
-/// Reading continues to end-of-stream even past the cap so the child never
-/// blocks on a full pipe. Exceeding `cap` sets `overflow`.
-fn spawn_reader<R: Read + Send + 'static>(
-    reader: R,
-    cap: usize,
-    overflow: Arc<AtomicBool>,
-) -> JoinHandle<Vec<u8>> {
-    thread::spawn(move || read_capped(reader, cap, &overflow))
-}
-
-fn read_capped<R: Read>(mut reader: R, cap: usize, overflow: &AtomicBool) -> Vec<u8> {
-    let mut kept = Vec::new();
-    let mut chunk = [0_u8; 8192];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(read) => {
-                let room = cap.saturating_sub(kept.len());
-                let take = read.min(room);
-                if let Some(bytes) = chunk.get(..take) {
-                    kept.extend_from_slice(bytes);
-                }
-                if take < read {
-                    overflow.store(true, Ordering::SeqCst);
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => break,
-        }
-    }
-    kept
-}
-
-fn join_reader(handle: Option<JoinHandle<Vec<u8>>>) -> Vec<u8> {
-    handle
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default()
 }
