@@ -1,0 +1,388 @@
+//! Acceptance tests for the bounded provider pool and subprocess runner.
+
+// `clippy.toml` relaxes these lints inside `#[test]` functions only; the
+// helpers and fake providers below are test code too.
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration-test helpers may fail loudly"
+)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustix::process::Pid;
+use zdeck_core::{
+    Generation, QueryData, QueryError, QueryKind, QueryReply, QueryRequest, SourceId,
+};
+use zdeck_providers::pool::{
+    ProviderPool, run_subprocess_bounded, run_subprocess_bounded_with_status,
+};
+use zdeck_providers::{CancelToken, Provider};
+
+const LONG: Duration = Duration::from_secs(30);
+
+fn request(generation: u64, source: SourceId) -> QueryRequest {
+    QueryRequest {
+        generation: Generation(generation),
+        source,
+        kind: QueryKind::GitStatus { cwd: "/".into() },
+    }
+}
+
+fn ghost(text: &str) -> QueryData {
+    QueryData::Ghost(Some(text.into()))
+}
+
+/// Provider that waits for `delay` (cancel-aware) and then echoes the generation.
+struct Sleeper {
+    source: SourceId,
+    delay: Duration,
+}
+
+impl Provider for Sleeper {
+    fn source_id(&self) -> SourceId {
+        self.source
+    }
+
+    fn run(&self, request: &QueryRequest, cancel: &CancelToken) -> QueryReply {
+        let deadline = Instant::now() + self.delay;
+        let mut outcome = Ok(ghost(&format!("gen-{}", request.generation.0)));
+        while Instant::now() < deadline {
+            if cancel.is_cancelled() {
+                outcome = Err(QueryError::Cancelled);
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        QueryReply {
+            generation: request.generation,
+            source: self.source,
+            outcome,
+        }
+    }
+}
+
+/// Provider whose child writes its PID to `pid_file` and then sleeps for 30 s.
+struct SleepChild {
+    pid_file: PathBuf,
+}
+
+impl Provider for SleepChild {
+    fn source_id(&self) -> SourceId {
+        SourceId::Carapace
+    }
+
+    fn run(&self, request: &QueryRequest, cancel: &CancelToken) -> QueryReply {
+        let script = format!("echo $$ > '{}'; exec sleep 30", self.pid_file.display());
+        let outcome = run_subprocess_bounded("sh", &["-c", &script], None, &[], LONG, 1024, cancel)
+            .map(|_| QueryData::Ghost(None));
+        QueryReply {
+            generation: request.generation,
+            source: SourceId::Carapace,
+            outcome,
+        }
+    }
+}
+
+struct Panicker;
+
+impl Provider for Panicker {
+    fn source_id(&self) -> SourceId {
+        SourceId::Builtin
+    }
+
+    fn run(&self, _request: &QueryRequest, _cancel: &CancelToken) -> QueryReply {
+        panic!("provider bug");
+    }
+}
+
+fn wait_for_pid(path: &Path) -> Pid {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(text) = fs::read_to_string(path)
+            && let Ok(raw) = text.trim().parse::<i32>()
+        {
+            return Pid::from_raw(raw).expect("positive pid");
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    panic!("child never wrote its pid");
+}
+
+/// `true` once `pid` no longer exists at all, i.e. it is dead *and* reaped.
+/// A zombie still answers signal 0, so this cannot pass for an unreaped child.
+fn gone(pid: Pid) -> bool {
+    rustix::process::test_kill_process(pid).is_err()
+}
+
+fn collect(rx: &Receiver<QueryReply>, count: usize, within: Duration) -> Vec<QueryReply> {
+    let deadline = Instant::now() + within;
+    let mut replies = Vec::new();
+    while replies.len() < count {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(reply) => replies.push(reply),
+            Err(_) => break,
+        }
+    }
+    replies
+}
+
+#[test]
+fn cancel_before_kills_and_reaps_child_without_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("child.pid");
+    let (tx, rx) = mpsc::channel();
+    let mut pool = ProviderPool::new(2, tx);
+    pool.register(Arc::new(SleepChild {
+        pid_file: pid_file.clone(),
+    }));
+
+    pool.submit(request(1, SourceId::Carapace));
+    let pid = wait_for_pid(&pid_file);
+    assert!(!gone(pid), "child should be running before cancellation");
+
+    let cancelled_at = Instant::now();
+    pool.cancel_before(Generation(2));
+    while !gone(pid) {
+        assert!(
+            cancelled_at.elapsed() < Duration::from_millis(100),
+            "child {pid:?} still exists 100ms after cancel_before"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    assert!(
+        rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "cancelled query must not deliver a reply"
+    );
+}
+
+#[test]
+fn subprocess_times_out_promptly() {
+    let started = Instant::now();
+    let result = run_subprocess_bounded(
+        "sleep",
+        &["30"],
+        None,
+        &[],
+        Duration::from_millis(50),
+        1024,
+        &CancelToken::new(),
+    );
+    assert_eq!(result, Err(QueryError::Timeout));
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "timeout took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn subprocess_output_over_cap_is_rejected() {
+    let result = run_subprocess_bounded(
+        "sh",
+        &["-c", "yes zdeck"],
+        None,
+        &[],
+        Duration::from_secs(5),
+        4096,
+        &CancelToken::new(),
+    );
+    assert_eq!(result, Err(QueryError::OutputLimit));
+}
+
+#[test]
+fn subprocess_returns_stdout_with_cwd_and_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run_subprocess_bounded(
+        "sh",
+        &[
+            "-c",
+            "printf '%s:%s' \"$ZDECK_TEST\" \"$(basename \"$PWD\")\"",
+        ],
+        Some(dir.path()),
+        &[("ZDECK_TEST", "hello")],
+        Duration::from_secs(5),
+        1024,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    let name = dir.path().file_name().unwrap().to_string_lossy();
+    assert_eq!(String::from_utf8(out).unwrap(), format!("hello:{name}"));
+}
+
+#[test]
+fn subprocess_exit_status_is_reported() {
+    let cancel = CancelToken::new();
+    let timeout = Duration::from_secs(5);
+    let output = run_subprocess_bounded_with_status(
+        "sh",
+        &["-c", "echo partial; exit 3"],
+        None,
+        &[],
+        timeout,
+        1024,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(output.stdout, b"partial\n");
+    assert!(matches!(
+        run_subprocess_bounded("sh", &["-c", "exit 3"], None, &[], timeout, 1024, &cancel),
+        Err(QueryError::Io(_))
+    ));
+}
+
+#[test]
+fn subprocess_missing_program_is_unavailable() {
+    let result = run_subprocess_bounded(
+        "zdeck-definitely-not-installed",
+        &[],
+        None,
+        &[],
+        Duration::from_secs(1),
+        1024,
+        &CancelToken::new(),
+    );
+    assert_eq!(result, Err(QueryError::Unavailable));
+}
+
+#[test]
+fn subprocess_kills_background_grandchildren() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("grandchild.pid");
+    let script = format!(
+        "sleep 30 >/dev/null 2>&1 & echo $! > '{}'; echo done",
+        pid_file.display()
+    );
+    let out = run_subprocess_bounded(
+        "sh",
+        &["-c", &script],
+        None,
+        &[],
+        Duration::from_secs(5),
+        1024,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(out, b"done\n");
+    let grandchild = wait_for_pid(&pid_file);
+    // The grandchild was re-parented away from us, so its zombie is reaped by
+    // init; give that a moment before asserting it no longer exists.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !gone(grandchild) {
+        assert!(Instant::now() < deadline, "background grandchild survived");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn parallel_providers_deliver_current_generation_only() {
+    let (tx, rx) = mpsc::channel();
+    let mut pool = ProviderPool::new(4, tx);
+    let delay = Duration::from_millis(150);
+    for source in [SourceId::Git, SourceId::Atuin, SourceId::Zoxide] {
+        pool.register(Arc::new(Sleeper { source, delay }));
+    }
+
+    // Generation 1 starts on every provider, then is superseded by generation 2.
+    for source in [SourceId::Git, SourceId::Atuin, SourceId::Zoxide] {
+        pool.submit(request(1, source));
+    }
+    thread::sleep(Duration::from_millis(20));
+    for source in [SourceId::Git, SourceId::Atuin, SourceId::Zoxide] {
+        pool.submit(request(2, source));
+    }
+    pool.cancel_before(Generation(2));
+    // Late submissions for a cancelled generation are ignored.
+    pool.submit(request(1, SourceId::Git));
+
+    let started = Instant::now();
+    let mut replies = collect(&rx, 3, Duration::from_secs(5));
+    let elapsed = started.elapsed();
+    replies.sort_by_key(|reply| reply.source);
+
+    assert_eq!(replies.len(), 3, "got {replies:?}");
+    for reply in &replies {
+        assert_eq!(reply.generation, Generation(2));
+        assert_eq!(reply.outcome, Ok(ghost("gen-2")));
+    }
+    let sources: Vec<_> = replies.iter().map(|reply| reply.source).collect();
+    assert_eq!(sources, [SourceId::Atuin, SourceId::Zoxide, SourceId::Git]);
+    // Three 150ms queries on parallel workers finish well under 3 x 150ms.
+    assert!(elapsed < Duration::from_millis(400), "took {elapsed:?}");
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+}
+
+#[test]
+fn queued_stale_queries_are_dropped() {
+    let (tx, rx) = mpsc::channel();
+    let mut pool = ProviderPool::new(1, tx);
+    pool.register(Arc::new(Sleeper {
+        source: SourceId::Git,
+        delay: Duration::from_millis(100),
+    }));
+
+    pool.submit(request(1, SourceId::Git));
+    pool.submit(request(2, SourceId::Git));
+    pool.submit(request(3, SourceId::Git));
+    pool.submit(request(5, SourceId::Git));
+    thread::sleep(Duration::from_millis(10));
+    pool.cancel_before(Generation(5));
+    // The floor never moves backwards.
+    pool.cancel_before(Generation(1));
+
+    let replies = collect(&rx, 2, Duration::from_millis(600));
+    assert_eq!(replies.len(), 1, "got {replies:?}");
+    assert_eq!(replies[0].generation, Generation(5));
+}
+
+#[test]
+fn unregistered_source_and_panics_get_error_replies() {
+    let (tx, rx) = mpsc::channel();
+    let mut pool = ProviderPool::new(0, tx);
+    pool.register(Arc::new(Panicker));
+
+    pool.submit(request(1, SourceId::Zsh));
+    let reply = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(reply.source, SourceId::Zsh);
+    assert_eq!(reply.outcome, Err(QueryError::Unavailable));
+
+    pool.submit(request(1, SourceId::Builtin));
+    let reply = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(matches!(reply.outcome, Err(QueryError::Io(_))));
+
+    // The single worker survived the panic and keeps serving.
+    pool.submit(request(2, SourceId::Zsh));
+    assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+}
+
+#[test]
+fn drop_cancels_in_flight_work_and_joins() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("child.pid");
+    let (tx, rx) = mpsc::channel();
+    let mut pool = ProviderPool::new(2, tx);
+    pool.register(Arc::new(SleepChild {
+        pid_file: pid_file.clone(),
+    }));
+    pool.submit(request(1, SourceId::Carapace));
+    let pid = wait_for_pid(&pid_file);
+
+    let started = Instant::now();
+    drop(pool);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "drop took {:?}",
+        started.elapsed()
+    );
+    assert!(gone(pid), "child survived pool drop");
+    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+}
