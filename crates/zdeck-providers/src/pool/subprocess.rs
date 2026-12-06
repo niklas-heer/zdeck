@@ -3,9 +3,16 @@
 //! Every child runs in its own process group. Whatever way the run ends
 //! (success, cancellation, timeout, output overflow, or I/O failure), the
 //! whole group receives `SIGKILL` while the group leader is still unreaped,
-//! and the leader is then reaped with [`Child::wait`]. The group ID therefore
-//! cannot be recycled before the kill lands, and no zombie or orphaned
-//! grandchild outlives the call.
+//! and the leader is then reaped. The group ID therefore cannot be recycled
+//! before the kill lands, and no orphaned grandchild outlives the call.
+//!
+//! The caller's `timeout` bounds the whole call, cleanup included. A small
+//! slice at the end of the budget is reserved for stopping the group: on
+//! timeout or cancellation the group first gets `SIGTERM`, then `SIGKILL`
+//! once a short grace has passed. Failed runs never wait for the output
+//! reader threads, and a leader that does not die within the reserve is
+//! reaped by a detached thread, so a stuck pipe or an unkillable process
+//! cannot hold the caller past its deadline.
 
 use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
@@ -23,15 +30,32 @@ use crate::CancelToken;
 /// Interval at which cancellation, deadline, and child exit are polled.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
+/// Interval at which the leader is polled while the group shuts down.
+const CLEANUP_POLL: Duration = Duration::from_millis(1);
+
 /// Size of each read from the child's stdout and stderr pipes.
 const READ_CHUNK: usize = 8 * 1024;
 
 /// Stderr bytes kept for classifying failures; the rest is drained and dropped.
 pub const STDERR_CAP_BYTES: usize = 4_096;
 
-/// How long to wait for stderr after the group is killed. The kill closes the
-/// pipe, so this only matters when a process outside the group holds it open.
+/// Longest wait for stderr after a successful run. The group is killed by
+/// then, so the pipe is closed unless a process outside the group holds it.
 const STDERR_GRACE: Duration = Duration::from_millis(250);
+
+/// Shortest wait for stderr after a successful run, even at the deadline,
+/// so a reader thread that has not been scheduled yet still delivers.
+const STDERR_FLOOR: Duration = Duration::from_millis(5);
+
+/// Longest time between `SIGTERM` and `SIGKILL` for a stopped group.
+const TERM_GRACE: Duration = Duration::from_millis(20);
+
+/// Longest wait for the leader to die after `SIGKILL` before a detached
+/// thread takes over reaping it.
+const KILL_GRACE: Duration = Duration::from_millis(20);
+
+/// Share of the caller's timeout at most spent on cleanup (one quarter).
+const CLEANUP_SHARE_DIVISOR: u32 = 4;
 
 /// Captured result of a subprocess that ran to completion within its bounds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +106,11 @@ pub fn run_subprocess_bounded(
 /// [`STDERR_CAP_BYTES`]. `env` entries are added to the inherited environment.
 /// Cancellation and the deadline are checked every few milliseconds.
 ///
+/// `timeout` bounds the whole call. The child may run until a cleanup
+/// reserve (at most 40 ms, at most a quarter of `timeout`) before the
+/// deadline; the reserve pays for `SIGTERM`, a short grace, `SIGKILL`, and
+/// reaping. A cancelled call spends at most that same reserve on cleanup.
+///
 /// # Errors
 ///
 /// - [`QueryError::Unavailable`] if `program` cannot be found.
@@ -116,39 +145,82 @@ pub fn run_subprocess_bounded_with_status(
         command.env(key, value);
     }
 
-    let started = Instant::now();
+    let budget = Budget::start(timeout);
     let mut child = command.spawn().map_err(|err| spawn_error(program, &err))?;
     let group = Pid::from_child(&child);
 
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        let _ = reap_group(&mut child, group);
+        stop_group(child, group, budget.cleanup_window());
         return Err(QueryError::Io(format!("{program}: output pipes missing")));
     };
     let reader = match spawn_reader(stdout, max_bytes) {
         Ok(reader) => reader,
         Err(err) => {
-            let _ = reap_group(&mut child, group);
+            stop_group(child, group, budget.cleanup_window());
             return Err(QueryError::Io(format!("{program}: {err}")));
         }
     };
     let stderr_reader = match spawn_stderr_reader(stderr) {
         Ok(reader) => reader,
         Err(err) => {
-            let _ = reap_group(&mut child, group);
+            stop_group(child, group, budget.cleanup_window());
             return Err(QueryError::Io(format!("{program}: {err}")));
         }
     };
 
-    let outcome = supervise(&reader, group, started, timeout, cancel);
+    let stdout = match supervise(&reader, group, &budget, cancel) {
+        Ok(stdout) => stdout,
+        Err(err) => {
+            // The readers are detached; a failed run never waits for them.
+            stop_group(child, group, budget.cleanup_window());
+            return Err(err);
+        }
+    };
     let status = reap_group(&mut child, group);
-    let stderr = stderr_reader.recv_timeout(STDERR_GRACE).unwrap_or_default();
-    let stdout = outcome?;
+    let stderr_wait = budget.remaining().min(STDERR_GRACE).max(STDERR_FLOOR);
+    let stderr = stderr_reader.recv_timeout(stderr_wait).unwrap_or_default();
     let status = status.map_err(|err| QueryError::Io(format!("{program}: {err}")))?;
     Ok(SubprocessOutput {
         status,
         stdout,
         stderr,
     })
+}
+
+/// Time accounting for one bounded run.
+struct Budget {
+    started: Instant,
+    timeout: Duration,
+    /// Tail of `timeout` kept free for stopping the group.
+    reserve: Duration,
+}
+
+impl Budget {
+    fn start(timeout: Duration) -> Self {
+        let share = timeout
+            .checked_div(CLEANUP_SHARE_DIVISOR)
+            .unwrap_or_default();
+        Self {
+            started: Instant::now(),
+            timeout,
+            reserve: TERM_GRACE.saturating_add(KILL_GRACE).min(share),
+        }
+    }
+
+    /// Whether the child used up its share of the budget.
+    fn run_expired(&self) -> bool {
+        self.started.elapsed() >= self.timeout.saturating_sub(self.reserve)
+    }
+
+    /// Time left until the caller's deadline.
+    fn remaining(&self) -> Duration {
+        self.timeout.saturating_sub(self.started.elapsed())
+    }
+
+    /// Time cleanup may take now: the reserve, or less near the deadline.
+    fn cleanup_window(&self) -> Duration {
+        self.remaining().min(self.reserve)
+    }
 }
 
 /// Message sent by the stdout reader thread when it stops.
@@ -165,12 +237,11 @@ enum ReaderEvent {
 ///
 /// Returns the captured stdout once the reader saw EOF *and* the group leader
 /// exited. The leader is observed with `WNOWAIT`, so it stays a zombie and its
-/// process group ID stays reserved until [`reap_group`] runs.
+/// process group ID stays reserved until it is reaped.
 fn supervise(
     reader: &Receiver<ReaderEvent>,
     group: Pid,
-    started: Instant,
-    timeout: Duration,
+    budget: &Budget,
     cancel: &CancelToken,
 ) -> Result<Vec<u8>, QueryError> {
     let mut captured: Option<Vec<u8>> = None;
@@ -178,7 +249,7 @@ fn supervise(
         if cancel.is_cancelled() {
             return Err(QueryError::Cancelled);
         }
-        if started.elapsed() >= timeout {
+        if budget.run_expired() {
             return Err(QueryError::Timeout);
         }
 
@@ -204,6 +275,63 @@ fn supervise(
     }
 }
 
+/// Stops the child's whole group within about `window`, then reaps the leader.
+///
+/// The group gets `SIGTERM` and up to half of `window` to exit, then `SIGKILL`.
+/// The leader stays unreaped until after the `SIGKILL`, so the group ID cannot
+/// be reused by an unrelated process in between. If the leader is still alive
+/// when `window` ends (for example, stuck in uninterruptible I/O), a detached
+/// thread reaps it so the caller returns on time.
+fn stop_group(mut child: Child, group: Pid, window: Duration) {
+    let started = Instant::now();
+    let term_window = window.checked_div(2).unwrap_or_default();
+    signal_group(&mut child, group, Signal::TERM);
+    wait_for_leader(group, started, term_window);
+    signal_group(&mut child, group, Signal::KILL);
+    if wait_for_leader(group, started, window) {
+        let _ = child.wait();
+        return;
+    }
+    let spawned = thread::Builder::new()
+        .name("zdeck-subprocess-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    if spawned.is_err() {
+        // Without a thread, reap inline: no zombie beats the deadline here.
+        let _ = rustix::process::waitpid(Some(group), rustix::process::WaitOptions::empty());
+    }
+}
+
+/// Sends `signal` to every process in the group, or to the leader alone if
+/// the group is already gone. Errors mean nothing is left to signal.
+fn signal_group(child: &mut Child, group: Pid, signal: Signal) {
+    if rustix::process::kill_process_group(group, signal).is_err() {
+        if signal == Signal::KILL {
+            let _ = child.kill();
+        } else {
+            let _ = rustix::process::kill_process(group, signal);
+        }
+    }
+}
+
+/// Polls until the leader exited or `limit` passed since `started`.
+///
+/// Returns whether the leader exited. A `waitid` failure counts as exited, so
+/// the caller falls through to a blocking reap that reports the real state.
+fn wait_for_leader(group: Pid, started: Instant, limit: Duration) -> bool {
+    loop {
+        match leader_exited(group) {
+            Ok(false) => {}
+            Ok(true) | Err(_) => return true,
+        }
+        if started.elapsed() >= limit {
+            return false;
+        }
+        thread::sleep(CLEANUP_POLL);
+    }
+}
+
 /// Reports whether the group leader has exited, without reaping it.
 fn leader_exited(group: Pid) -> Result<bool, QueryError> {
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
@@ -217,11 +345,10 @@ fn leader_exited(group: Pid) -> Result<bool, QueryError> {
 /// `ESRCH` from the kill is expected when the group already emptied out and is
 /// ignored. The leader is unreaped up to this point, so its process group ID
 /// cannot have been reused by an unrelated process.
+///
+/// Used once the leader has exited, so the wait returns immediately.
 fn reap_group(child: &mut Child, group: Pid) -> io::Result<ExitStatus> {
-    if rustix::process::kill_process_group(group, Signal::KILL).is_err() {
-        // Fall back to the leader alone; failure means it already exited.
-        let _ = child.kill();
-    }
+    signal_group(child, group, Signal::KILL);
     child.wait()
 }
 
@@ -307,6 +434,113 @@ fn spawn_error(program: &str, err: &io::Error) -> QueryError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether the `setsid` utility exists (util-linux; absent on macOS).
+    fn have_setsid() -> bool {
+        Command::new("setsid")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok()
+    }
+
+    #[test]
+    fn timeout_stays_in_budget_when_outsider_holds_stderr() {
+        if !have_setsid() {
+            return;
+        }
+        // `setsid` moves the sleeper out of the killed group, so both pipes
+        // stay open after the kill. Cleanup must not wait for them.
+        let timeout = Duration::from_millis(200);
+        let started = Instant::now();
+        let result = run_subprocess_bounded_with_status(
+            "sh",
+            &["-c", "setsid sleep 2 & sleep 30"],
+            None,
+            &[],
+            timeout,
+            1024,
+            &CancelToken::new(),
+        );
+        assert_eq!(result, Err(QueryError::Timeout));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < timeout + Duration::from_millis(40),
+            "took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn success_stays_in_budget_when_outsider_holds_stderr() {
+        if !have_setsid() {
+            return;
+        }
+        let timeout = Duration::from_millis(200);
+        let started = Instant::now();
+        let output = run_subprocess_bounded_with_status(
+            "sh",
+            &["-c", "setsid sleep 2 >/dev/null & echo ok"],
+            None,
+            &[],
+            timeout,
+            1024,
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(output.stdout, b"ok\n");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < timeout + Duration::from_millis(40),
+            "took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn term_ignoring_child_is_killed_within_reserve_after_cancel() {
+        let cancel = CancelToken::new();
+        let trigger = cancel.clone();
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            trigger.cancel();
+            Instant::now()
+        });
+        let result = run_subprocess_bounded_with_status(
+            "sh",
+            &["-c", "trap '' TERM; sleep 30"],
+            None,
+            &[],
+            Duration::from_secs(10),
+            1024,
+            &cancel,
+        );
+        let returned = Instant::now();
+        let cancelled_at = canceller.join().unwrap();
+        assert_eq!(result, Err(QueryError::Cancelled));
+        let lag = returned.saturating_duration_since(cancelled_at);
+        assert!(lag < Duration::from_millis(100), "cleanup took {lag:?}");
+    }
+
+    #[test]
+    fn term_ignoring_child_times_out_within_budget() {
+        let timeout = Duration::from_millis(150);
+        let started = Instant::now();
+        let result = run_subprocess_bounded_with_status(
+            "sh",
+            &["-c", "trap '' TERM; sleep 30"],
+            None,
+            &[],
+            timeout,
+            1024,
+            &CancelToken::new(),
+        );
+        assert_eq!(result, Err(QueryError::Timeout));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < timeout + Duration::from_millis(40),
+            "took {elapsed:?}"
+        );
+    }
 
     #[test]
     fn drain_stops_at_cap() {
