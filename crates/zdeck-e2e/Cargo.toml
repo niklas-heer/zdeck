@@ -1,0 +1,18 @@
+[package]
+name = "zdeck-e2e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Real-Zsh outer PTY end-to-end test suite for zdeck"
+
+[dependencies]
+portable-pty.workspace = true
+tempfile.workspace = true
+vt100.workspace = true
+zdeck-core.workspace = true
+
+[lints]
+workspace = true

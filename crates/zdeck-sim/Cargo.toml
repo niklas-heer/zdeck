@@ -1,0 +1,18 @@
+[package]
+name = "zdeck-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Deterministic simulation testing harness for zdeck"
+
+[dependencies]
+vt100.workspace = true
+vte.workspace = true
+zdeck-core.workspace = true
+zdeck-tui.workspace = true
+
+[lints]
+workspace = true

@@ -1,5 +1,9 @@
 //! Command-line entrypoint for `zdeck`.
 
+mod config;
+mod doctor;
+mod reactor;
+
 use std::process::ExitCode;
 
 use zdeck_core::DeckState;
@@ -11,10 +15,12 @@ fn main() -> ExitCode {
             println!("zdeck {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Some("doctor") => doctor::run_doctor(),
+        Some("--native") => reactor::run_interactive(true),
         Some("--help" | "-h" | "help") | None => {
             let state = DeckState::new();
             println!(
-                "zdeck {} ({:?} bootstrap)\nUsage: zdeck [--version | --help]",
+                "zdeck {} ({:?} bootstrap)\nUsage: zdeck [--native | doctor | --version | --help]",
                 env!("CARGO_PKG_VERSION"),
                 state.mode(),
             );

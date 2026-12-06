@@ -1,11 +1,29 @@
-//! Pure sans-I/O state machine for `zdeck`.
+//! Pure sans-I/O state machine, parsers, editor, syntax analyzer, and completion
+//! engine for `zdeck`.
 //!
-//! All input events, PTY lifecycle transitions, and completion menu actions
-//! flow through deterministic state transitions so they can be verified with
-//! seeded simulation testing.
+//! All input bytes, PTY chunks, shell RPC frames, timers, and provider replies
+//! flow through deterministic state transitions with zero wall-clock or OS I/O.
 
-/// Session mode describing whether `zdeck` owns the inline prompt UI or
-/// passes terminal I/O directly through to a running command in Zsh.
+#![forbid(unsafe_code)]
+
+pub mod complete;
+pub mod deck;
+pub mod editor;
+pub mod info;
+pub mod input;
+pub mod keymap;
+pub mod menu;
+pub mod overlay;
+pub mod proto;
+pub mod session;
+pub mod syntax;
+pub mod term;
+pub mod view;
+
+pub use deck::Deck;
+pub use proto::*;
+
+/// Legacy bootstrap session mode retained for compatibility with initial tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SessionMode {
     /// Interactive prompt owned by `zdeck`'s inline editor.
@@ -15,7 +33,7 @@ pub enum SessionMode {
     Running,
 }
 
-/// Core input key events normalized from terminal input.
+/// Legacy bootstrap key event retained for compatibility with initial tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyEvent {
     /// Printable character inserted at the end of the buffer.
@@ -28,14 +46,14 @@ pub enum KeyEvent {
     Escape,
 }
 
-/// Side effect emitted by the state machine for the host runtime to execute.
+/// Legacy bootstrap effect retained for compatibility with initial tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Effect {
+pub enum BootstrapEffect {
     /// Submit the finalized command line to the persistent Zsh PTY.
     SubmitToZsh(String),
 }
 
-/// Pure interactive session state.
+/// Legacy bootstrap state machine preserved alongside the full `Deck` state machine.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DeckState {
     mode: SessionMode,
@@ -86,7 +104,7 @@ impl DeckState {
     }
 
     /// Handles a normalized key event and returns any resulting side effects.
-    pub fn handle_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+    pub fn handle_key(&mut self, key: KeyEvent) -> Vec<BootstrapEffect> {
         if self.mode != SessionMode::Prompt {
             return Vec::new();
         }
@@ -123,7 +141,7 @@ impl DeckState {
                 self.mode = SessionMode::Running;
                 self.menu_open = false;
                 self.selected_suggestion = None;
-                vec![Effect::SubmitToZsh(command)]
+                vec![BootstrapEffect::SubmitToZsh(command)]
             }
         }
     }
@@ -131,7 +149,7 @@ impl DeckState {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeckState, Effect, KeyEvent, SessionMode};
+    use super::{BootstrapEffect, DeckState, KeyEvent, SessionMode};
 
     #[test]
     fn enter_inserts_suggestion_when_menu_is_open_then_submits_when_closed() {
@@ -146,7 +164,10 @@ mod tests {
         assert_eq!(state.buffer(), "git status");
 
         let second_enter = state.handle_key(KeyEvent::Enter);
-        assert_eq!(second_enter, vec![Effect::SubmitToZsh("git status".into())]);
+        assert_eq!(
+            second_enter,
+            vec![BootstrapEffect::SubmitToZsh("git status".into())]
+        );
         assert_eq!(state.mode(), SessionMode::Running);
 
         state.command_finished();
@@ -162,7 +183,7 @@ mod tests {
         }
 
         let effects = state.handle_key(KeyEvent::Enter);
-        assert_eq!(effects, vec![Effect::SubmitToZsh("ls".into())]);
+        assert_eq!(effects, vec![BootstrapEffect::SubmitToZsh("ls".into())]);
         assert_eq!(state.mode(), SessionMode::Running);
     }
 }

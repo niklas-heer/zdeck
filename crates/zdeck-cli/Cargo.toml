@@ -12,7 +12,16 @@ name = "zdeck"
 path = "src/main.rs"
 
 [dependencies]
-zdeck-core = { path = "../zdeck-core" }
+serde.workspace = true
+toml.workspace = true
+zdeck-core.workspace = true
+zdeck-providers.workspace = true
+zdeck-pty.workspace = true
+zdeck-shell.workspace = true
+zdeck-tui.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

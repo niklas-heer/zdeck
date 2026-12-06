@@ -1,0 +1,20 @@
+[package]
+name = "zdeck-pty"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Unix PTY host, raw-mode terminal guard, FIFOs, and signal handling for zdeck"
+
+[dependencies]
+portable-pty.workspace = true
+rustix.workspace = true
+signal-hook.workspace = true
+zdeck-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

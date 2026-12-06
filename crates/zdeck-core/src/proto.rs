@@ -1,0 +1,1340 @@
+//! Frozen cross-crate protocol, event, effect, view, and configuration contracts.
+//!
+//! Every workspace crate depends on these types. Keep them pure, deterministic,
+//! and free of OS handles or wall-clock types.
+
+/// Monotonic generation tag used to reject stale async provider replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Generation(pub u64);
+
+impl Generation {
+    /// Returns the next monotonic generation value.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
+
+/// Prompt lifecycle sequence number emitted by the Zsh integration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Seq(pub u64);
+
+impl Seq {
+    /// Returns the next sequence number.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
+
+/// Duration or monotonic timestamp expressed in microseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Micros(pub u64);
+
+impl Micros {
+    /// Constructs a duration from milliseconds.
+    #[must_use]
+    pub const fn from_millis(ms: u64) -> Self {
+        Self(ms.saturating_mul(1_000))
+    }
+
+    /// Constructs a duration from seconds.
+    #[must_use]
+    pub const fn from_secs(secs: u64) -> Self {
+        Self(secs.saturating_mul(1_000_000))
+    }
+
+    /// Returns elapsed microseconds from `earlier` to `self`, saturating at zero.
+    #[must_use]
+    pub const fn saturating_since(self, earlier: Self) -> Self {
+        Self(self.0.saturating_sub(earlier.0))
+    }
+
+    /// Converts microseconds to whole milliseconds.
+    #[must_use]
+    pub const fn as_millis(self) -> u64 {
+        self.0 / 1_000
+    }
+}
+
+/// Logical timer identifier managed by the host runtime or simulator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TimerId(pub u32);
+
+impl TimerId {
+    /// Disambiguates a standalone Escape byte from an escape sequence prefix.
+    pub const ESC_DISAMBIGUATE: Self = Self(1);
+    /// Falls back to degraded passthrough if the Zsh handshake never finishes.
+    pub const BOOT_TIMEOUT: Self = Self(2);
+    /// Bounds waiting for a terminal cursor-position reply (`CSI 6n`).
+    pub const CURSOR_QUERY_TIMEOUT: Self = Self(3);
+    /// Debounces speculative completion queries while typing.
+    pub const COMPLETION_DEBOUNCE: Self = Self(4);
+    /// Watchdog for a live Zsh completion RPC request.
+    pub const ZSH_COMPLETE_WATCHDOG: Self = Self(5);
+}
+
+/// Terminal viewport dimensions in columns and rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Size {
+    /// Terminal width in character cells.
+    pub cols: u16,
+    /// Terminal height in character cells.
+    pub rows: u16,
+}
+
+impl Size {
+    /// Constructs a terminal size, clamping zero dimensions to 1.
+    #[must_use]
+    pub const fn new(cols: u16, rows: u16) -> Self {
+        let safe_cols = if cols == 0 { 1 } else { cols };
+        let safe_rows = if rows == 0 { 1 } else { rows };
+        Self {
+            cols: safe_cols,
+            rows: safe_rows,
+        }
+    }
+}
+
+impl Default for Size {
+    fn default() -> Self {
+        Self { cols: 80, rows: 24 }
+    }
+}
+
+/// Zero-based cursor coordinates within the outer terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct CursorPos {
+    /// Zero-based row from the top of the terminal.
+    pub row: u16,
+    /// Zero-based column from the left edge of the terminal.
+    pub col: u16,
+}
+
+/// Checked half-open UTF-8 byte range `[start, end)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct ByteSpan {
+    /// Inclusive start byte offset.
+    pub start: usize,
+    /// Exclusive end byte offset.
+    pub end: usize,
+}
+
+impl ByteSpan {
+    /// Creates a checked span where `start <= end`.
+    #[must_use]
+    pub const fn new(start: usize, end: usize) -> Option<Self> {
+        if start <= end {
+            Some(Self { start, end })
+        } else {
+            None
+        }
+    }
+
+    /// Returns the length in bytes.
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.end.saturating_sub(self.start)
+    }
+
+    /// Returns `true` if the span covers zero bytes.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.start == self.end
+    }
+
+    /// Safely slices `source` if both endpoints lie on valid UTF-8 boundaries.
+    #[must_use]
+    pub fn slice(self, source: &str) -> Option<&str> {
+        source.get(self.start..self.end)
+    }
+}
+
+/// Top-level session lifecycle mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Mode {
+    /// Waiting for initial Zsh startup and first `end` marker.
+    #[default]
+    Booting,
+    /// Synchronizing ZLE buffer/typeahead and metadata before opening the editor.
+    Syncing,
+    /// Interactive inline editor owned by `zdeck`.
+    Prompt,
+    /// Command sent to ZLE; waiting for `start` or `cont` marker.
+    Submitting,
+    /// Raw passthrough while Zsh executes a foreground command or TUI.
+    Running,
+    /// Transparent passthrough fallback when Zsh integration is unavailable.
+    Degraded,
+    /// Persistent Zsh process exited and session is terminating.
+    Exited,
+}
+
+/// Authenticated in-band OSC 7734 lifecycle markers from Zsh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Marker {
+    /// First `precmd` hook fired; previous command finished (or initial boot ready).
+    End {
+        /// Prompt sequence number.
+        seq: Seq,
+        /// Last command exit code (`$?`).
+        exit_code: i32,
+        /// Shell `EPOCHREALTIME` converted to microseconds.
+        at_micros: Micros,
+    },
+    /// Zsh `PROMPT` finished rendering; ZLE is idle and ready for RPC triggers.
+    Ready {
+        /// Prompt sequence number.
+        seq: Seq,
+    },
+    /// RPC widget accepted a command and is about to invoke `zle .accept-line`.
+    Accept,
+    /// Last `preexec` hook fired; foreground command execution began.
+    Start {
+        /// Prompt sequence number.
+        seq: Seq,
+        /// Shell `EPOCHREALTIME` converted to microseconds.
+        at_micros: Micros,
+    },
+    /// Zsh entered secondary prompt (`PS2`) for an incomplete multi-line command.
+    Continuation,
+}
+
+/// OS signals forwarded from the host reactor into the state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SignalKind {
+    /// Terminal window resized.
+    SigWinch,
+    /// Process resumed after suspension.
+    SigCont,
+    /// Graceful termination request.
+    SigTerm,
+    /// Terminal hangup.
+    SigHup,
+    /// Interrupt signal.
+    SigInt,
+}
+
+/// Keyboard modifier flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct Modifiers {
+    /// Control modifier.
+    pub ctrl: bool,
+    /// Alt/Meta modifier.
+    pub alt: bool,
+    /// Shift modifier.
+    pub shift: bool,
+}
+
+impl Modifiers {
+    /// No modifiers pressed.
+    pub const NONE: Self = Self {
+        ctrl: false,
+        alt: false,
+        shift: false,
+    };
+    /// Control modifier only.
+    pub const CTRL: Self = Self {
+        ctrl: true,
+        alt: false,
+        shift: false,
+    };
+    /// Alt/Meta modifier only.
+    pub const ALT: Self = Self {
+        ctrl: false,
+        alt: true,
+        shift: false,
+    };
+    /// Shift modifier only.
+    pub const SHIFT: Self = Self {
+        ctrl: false,
+        alt: false,
+        shift: true,
+    };
+}
+
+/// Normalized keyboard key code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyCode {
+    /// Unicode character.
+    Char(char),
+    /// Return / Enter.
+    Enter,
+    /// Forward Tab.
+    Tab,
+    /// Shift+Tab (`CSI Z`).
+    BackTab,
+    /// Backspace.
+    Backspace,
+    /// Forward Delete.
+    Delete,
+    /// Escape.
+    Escape,
+    /// Left arrow.
+    Left,
+    /// Right arrow.
+    Right,
+    /// Up arrow.
+    Up,
+    /// Down arrow.
+    Down,
+    /// Home.
+    Home,
+    /// End.
+    End,
+    /// Page Up.
+    PageUp,
+    /// Page Down.
+    PageDown,
+    /// Function key `F1..=F12`.
+    F(u8),
+}
+
+/// A normalized key press with modifier flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Key {
+    /// Primary key code.
+    pub code: KeyCode,
+    /// Active modifiers.
+    pub modifiers: Modifiers,
+}
+
+impl Key {
+    /// Creates a plain key without modifiers.
+    #[must_use]
+    pub const fn plain(code: KeyCode) -> Self {
+        Self {
+            code,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// Creates a character key without modifiers.
+    #[must_use]
+    pub const fn char(ch: char) -> Self {
+        Self::plain(KeyCode::Char(ch))
+    }
+
+    /// Creates a Ctrl+<char> key combination.
+    #[must_use]
+    pub const fn ctrl(ch: char) -> Self {
+        Self {
+            code: KeyCode::Char(ch),
+            modifiers: Modifiers::CTRL,
+        }
+    }
+
+    /// Creates an Alt+<char> key combination.
+    #[must_use]
+    pub const fn alt(ch: char) -> Self {
+        Self {
+            code: KeyCode::Char(ch),
+            modifiers: Modifiers::ALT,
+        }
+    }
+}
+
+/// Decoded terminal input events emitted by the streaming input decoder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputEvent {
+    /// Normalized key press.
+    Key(Key),
+    /// Bracketed paste payload (never executes automatically).
+    Paste(String),
+    /// Zero-based cursor position reply from `CSI 6n`.
+    CursorPosition(CursorPos),
+    /// Outer terminal window gained focus.
+    FocusGained,
+    /// Outer terminal window lost focus.
+    FocusLost,
+    /// Unrecognized raw escape sequence bytes.
+    Raw(Vec<u8>),
+}
+
+/// Semantic editor, menu, overlay, and session action resolved by the keymap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Insert a printable character at the cursor.
+    InsertChar(char),
+    /// Insert a literal newline without submitting.
+    InsertNewline,
+    /// Insert pasted text literally without submitting.
+    Paste(String),
+    /// Delete one grapheme before the cursor.
+    DeleteBackward,
+    /// Delete one grapheme at the cursor.
+    DeleteForward,
+    /// Delete backward to whitespace (shell word, Ctrl+W).
+    DeleteWordBackward,
+    /// Delete backward one path/word segment (Alt+Backspace).
+    DeletePathSegmentBackward,
+    /// Kill from cursor to end of line (Ctrl+K).
+    KillToEnd,
+    /// Kill from start of line to cursor (Ctrl+U).
+    KillToStart,
+    /// Yank top kill-ring entry (Ctrl+Y).
+    Yank,
+    /// Cycle kill-ring entry after yank (Alt+Y).
+    YankPop,
+    /// Undo last edit group.
+    Undo,
+    /// Redo last undone edit group.
+    Redo,
+    /// Move cursor left one grapheme.
+    MoveLeft,
+    /// Move cursor right one grapheme.
+    MoveRight,
+    /// Move cursor left one word.
+    MoveWordLeft,
+    /// Move cursor right one word.
+    MoveWordRight,
+    /// Move cursor to start of current line.
+    MoveLineStart,
+    /// Move cursor to end of current line.
+    MoveLineEnd,
+    /// Move cursor up one line in multiline buffer or navigate history.
+    MoveUp,
+    /// Move cursor down one line in multiline buffer or navigate history.
+    MoveDown,
+    /// Accept the full inline ghost suggestion.
+    AcceptGhost,
+    /// Accept the next word of the inline ghost suggestion.
+    AcceptGhostWord,
+    /// Open completion menu, insert LCP, or advance selection.
+    TabComplete,
+    /// Move completion selection backward (Shift+Tab).
+    TabCompletePrev,
+    /// Select next completion item.
+    MenuNext,
+    /// Select previous completion item.
+    MenuPrev,
+    /// Page down in completion menu or overlay.
+    MenuPageDown,
+    /// Page up in completion menu or overlay.
+    MenuPageUp,
+    /// Accept the currently highlighted completion item without submitting.
+    MenuAccept,
+    /// Submit the visible buffer to Zsh (or insert newline if incomplete).
+    Submit,
+    /// Dismiss the topmost overlay or completion menu without editing the buffer.
+    Dismiss,
+    /// Cancel the current prompt line (Ctrl+C in Prompt mode).
+    CancelLine,
+    /// Run `fg` when prompt is empty (Ctrl+Z in Prompt mode).
+    SuspendOrFg,
+    /// Clear screen and redraw prompt (Ctrl+L).
+    ClearScreen,
+    /// Open the Atuin history overlay (Ctrl+R).
+    OpenHistoryOverlay,
+    /// Open the Zoxide directory jump overlay (Alt+C).
+    OpenDirectoryOverlay,
+    /// Toggle the contextual info panel.
+    ToggleInfoPanel,
+    /// Navigate to previous history entry.
+    HistoryPrev,
+    /// Navigate to next history entry.
+    HistoryNext,
+    /// Explicit no-op.
+    Noop,
+}
+
+/// Request sent from `zdeck` to the headless Zsh RPC widget over the request FIFO.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellRequest {
+    /// Drain and return any typeahead captured in ZLE `$BUFFER`.
+    Sync,
+    /// Assign `text` to `$BUFFER` and execute `zle .accept-line`.
+    Submit {
+        /// Literal UTF-8 command text to submit.
+        text: String,
+    },
+    /// Capture live Zsh `compadd` completions for `buffer` at byte offset `cursor`.
+    Complete {
+        /// Request generation tag.
+        generation: Generation,
+        /// Full command line buffer.
+        buffer: String,
+        /// Byte offset of cursor within `buffer`.
+        cursor: usize,
+    },
+    /// Fetch live aliases, functions, builtins, and named directories.
+    Names,
+    /// Abort a secondary `PS2` continuation prompt cleanly.
+    Abort,
+}
+
+/// Shell state snapshot sent over the response FIFO before each `end` marker.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShellMeta {
+    /// Prompt sequence number.
+    pub seq: Seq,
+    /// Current working directory path.
+    pub cwd: String,
+    /// Exit status of the previous command.
+    pub exit_code: i32,
+    /// Pipeline exit statuses from `$pipestatus`.
+    pub pipestatus: Vec<i32>,
+    /// Number of background/suspended jobs.
+    pub jobs: u32,
+    /// Active virtual environment name, if any.
+    pub venv: Option<String>,
+    /// Monotonic stamp indicating whether aliases/functions changed.
+    pub names_stamp: u64,
+}
+
+/// Live shell symbol tables used for syntax highlighting and completions.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShellNames {
+    /// Defined Zsh aliases.
+    pub aliases: Vec<String>,
+    /// Defined Zsh functions.
+    pub functions: Vec<String>,
+    /// Enabled Zsh builtins.
+    pub builtins: Vec<String>,
+    /// Named directories (`~name`).
+    pub named_dirs: Vec<String>,
+}
+
+/// Response frame received from Zsh over the response FIFO.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellFrame {
+    /// Prompt state metadata sent before `end`.
+    State(ShellMeta),
+    /// Typeahead bytes recovered from ZLE `$BUFFER`.
+    Sync {
+        /// Raw bytes typed during command execution.
+        typeahead: Vec<u8>,
+    },
+    /// Live Zsh completion candidates.
+    Candidates {
+        /// Generation echoed from the request.
+        generation: Generation,
+        /// Captured candidates.
+        items: Vec<Candidate>,
+    },
+    /// Live shell aliases, functions, builtins, and named dirs.
+    Names(ShellNames),
+}
+
+/// Lexical classification of a shell token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TokenKind {
+    /// Command word at start of a simple command.
+    Command,
+    /// Subcommand word following a command.
+    Subcommand,
+    /// Short or long flag (`-v`, `--all`).
+    Flag,
+    /// General positional argument.
+    Argument,
+    /// Single-quoted literal string.
+    StringSingle,
+    /// Double-quoted expandable string.
+    StringDouble,
+    /// ANSI-C `$'...'` string.
+    StringAnsi,
+    /// Parameter expansion (`$VAR`, `${VAR}`).
+    Variable,
+    /// Control operator (`&&`, `||`, `;`, `&`).
+    Operator,
+    /// Pipeline operator (`|`, `|&`).
+    Pipe,
+    /// I/O redirection (`>`, `>>`, `<`, `2>&1`).
+    Redirect,
+    /// Shell comment (`# ...`).
+    Comment,
+    /// Environment variable assignment (`KEY=VALUE`).
+    Assignment,
+    /// File or directory path token.
+    Path,
+    /// Unclassified token.
+    Unknown,
+}
+
+/// A lexed shell token with its checked byte span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Token {
+    /// Checked byte span within the input buffer.
+    pub span: ByteSpan,
+    /// Token category.
+    pub kind: TokenKind,
+}
+
+/// A non-overlapping syntax highlight span mapping bytes to a semantic role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HighlightSpan {
+    /// Checked byte span within the input buffer.
+    pub span: ByteSpan,
+    /// Semantic display role.
+    pub role: Role,
+}
+
+/// Quoting context active at the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum QuoteState {
+    /// Unquoted shell text.
+    #[default]
+    None,
+    /// Inside single quotes `'...'`.
+    Single,
+    /// Inside double quotes `"..."`.
+    Double,
+    /// Inside ANSI-C quotes `$'...'`.
+    AnsiC,
+}
+
+/// Grammatical position at the cursor for context-aware completion.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CursorPositionKind {
+    /// Cursor is on the command word of the active simple command.
+    #[default]
+    CommandPosition,
+    /// Cursor is on a subcommand or positional argument.
+    SubcommandOrArg,
+    /// Cursor is typing a flag (`-` or `--`).
+    FlagName,
+    /// Cursor is supplying a value for the preceding flag.
+    FlagValue {
+        /// Preceding flag token.
+        flag: String,
+    },
+    /// Cursor follows a redirection operator.
+    RedirectTarget,
+    /// Cursor is in a directory-taking command (`cd`, `pushd`, `z`, `rmdir`).
+    DirectoryArg,
+    /// Cursor is inside a variable name (`$FOO`).
+    VariableName,
+    /// Buffer is empty or whitespace before any token.
+    Empty,
+}
+
+/// Derived completion and info context at the current cursor position.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CursorContext {
+    /// Active simple command name, if any.
+    pub command: Option<String>,
+    /// Words of the active simple command up to and including the current word.
+    pub words: Vec<String>,
+    /// Zero-based index of the current word within `words`.
+    pub word_index: usize,
+    /// Unquoted/raw prefix of the word being completed.
+    pub current_word: String,
+    /// Checked byte span in the buffer to replace upon completion acceptance.
+    pub replace_span: ByteSpan,
+    /// Grammatical role of the cursor position.
+    pub position_kind: CursorPositionKind,
+    /// Active quote state at the cursor.
+    pub in_quotes: QuoteState,
+}
+
+/// Reason a shell command line is syntactically incomplete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IncompleteReason {
+    /// Unterminated `'...'`.
+    UnclosedSingleQuote,
+    /// Unterminated `"..."`.
+    UnclosedDoubleQuote,
+    /// Unterminated `$(...)` or `(...)`.
+    UnclosedSubshell,
+    /// Unterminated `{ ... }` or `${...}`.
+    UnclosedBrace,
+    /// Line ends with an unescaped trailing backslash.
+    TrailingBackslash,
+    /// Line ends with `|`, `&&`, or `||`.
+    TrailingOperator,
+    /// Unclosed compound keyword (`if`/`for`/`while`/`case`/`function`).
+    UnclosedKeyword,
+    /// Pending heredoc delimiter (`<<EOF`).
+    PendingHeredoc,
+}
+
+/// Result of checking whether a shell buffer is ready to submit or continues on the next line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Completeness {
+    /// Buffer appears syntactically complete.
+    Complete,
+    /// Buffer requires continuation lines.
+    Incomplete(IncompleteReason),
+}
+
+/// Origin of a completion, history, or context result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SourceId {
+    /// In-process filesystem path completion.
+    Filesystem,
+    /// In-process `PATH` executable lookup.
+    PathCommands,
+    /// External Carapace spec engine.
+    Carapace,
+    /// Live Zsh `compadd` capture over headless ZLE.
+    Zsh,
+    /// Atuin shell history database.
+    Atuin,
+    /// Zoxide directory frecency database.
+    Zoxide,
+    /// Async Git repository status probe.
+    Git,
+    /// Shell builtins, aliases, functions, or static metadata.
+    Builtin,
+}
+
+/// Semantic kind of a completion candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CandidateKind {
+    /// Executable command.
+    Command,
+    /// Command subcommand.
+    Subcommand,
+    /// CLI option or flag.
+    Flag,
+    /// Regular file path.
+    File,
+    /// Directory path.
+    Directory,
+    /// Git branch, tag, or ref.
+    Branch,
+    /// History command entry.
+    History,
+    /// Shell alias.
+    Alias,
+    /// Shell function.
+    Function,
+    /// Environment or shell variable.
+    Variable,
+    /// General argument value.
+    Value,
+}
+
+/// Trailing character appended when accepting a completion candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum Suffix {
+    /// Append nothing.
+    #[default]
+    None,
+    /// Append a trailing space.
+    Space,
+    /// Append a trailing `/` for directories.
+    Slash,
+    /// Append `=` for key-value flags.
+    Equals,
+}
+
+/// A single completion candidate produced by any provider.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Candidate {
+    /// Exact text inserted into the buffer (before suffix).
+    pub value: String,
+    /// Human-friendly label displayed in the menu.
+    pub display: String,
+    /// Optional short description shown beside the candidate.
+    pub description: Option<String>,
+    /// Optional group heading (for example, `"branches"`, `"flags"`).
+    pub tag: Option<String>,
+    /// Candidate kind used for styling and ranking.
+    pub kind: CandidateKind,
+    /// Provider that produced this candidate.
+    pub source: SourceId,
+    /// Optional frecency or provider weight (higher ranks earlier).
+    pub weight: Option<u32>,
+    /// Suffix inserted after `value`.
+    pub suffix: Suffix,
+}
+
+/// A single shell history record returned by Atuin or local history.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HistoryEntry {
+    /// Recorded command string.
+    pub command: String,
+    /// Working directory where the command ran.
+    pub cwd: Option<String>,
+    /// Recorded exit status.
+    pub exit_code: Option<i32>,
+    /// Recorded duration in milliseconds.
+    pub duration_ms: Option<u64>,
+}
+
+/// A directory candidate with deterministic integer frecency score (`score * 1000`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DirectoryEntry {
+    /// Absolute or home-relative directory path.
+    pub path: String,
+    /// Frecency score scaled by 1,000 for deterministic integer ordering.
+    pub score_millis: u64,
+}
+
+/// Asynchronous Git working tree status for the status bar.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct GitStatusInfo {
+    /// Current branch name or short commit SHA when detached.
+    pub branch: String,
+    /// Whether `HEAD` is detached.
+    pub detached: bool,
+    /// Count of staged changes.
+    pub staged: u32,
+    /// Count of unstaged modifications.
+    pub unstaged: u32,
+    /// Count of untracked files.
+    pub untracked: u32,
+    /// Commits ahead of upstream.
+    pub ahead: u32,
+    /// Commits behind upstream.
+    pub behind: u32,
+}
+
+impl GitStatusInfo {
+    /// Returns `true` if there are no staged, unstaged, or untracked changes.
+    #[must_use]
+    pub const fn is_clean(&self) -> bool {
+        self.staged == 0 && self.unstaged == 0 && self.untracked == 0
+    }
+}
+
+/// Contextual command documentation displayed in the right-hand info panel.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct CommandInfoData {
+    /// Command or subcommand synopsis line.
+    pub synopsis: String,
+    /// Concise summary of the active command or subcommand.
+    pub summary: String,
+    /// Description of the flag currently under the cursor, if any.
+    pub active_flag: Option<String>,
+    /// Description of the expected positional argument, if any.
+    pub expected_arg: Option<String>,
+    /// Short usage examples.
+    pub examples: Vec<String>,
+}
+
+/// Provider query payload issued by the core state machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryKind {
+    /// Request completion candidates for the current cursor context.
+    Complete {
+        /// Derived lexical and cursor context.
+        context: CursorContext,
+        /// Current working directory.
+        cwd: String,
+    },
+    /// Request inline ghost-text prefix matches from history.
+    HistoryPrefix {
+        /// Current command line prefix.
+        prefix: String,
+        /// Current working directory for cwd-first ranking.
+        cwd: String,
+        /// Maximum number of entries to return.
+        limit: usize,
+    },
+    /// Request interactive history search results for the `Ctrl-R` overlay.
+    HistorySearch {
+        /// User search filter string.
+        query: String,
+        /// Current working directory.
+        cwd: String,
+        /// Maximum number of entries to return.
+        limit: usize,
+    },
+    /// Request frecency-ranked directories for `cd` completion or `Alt-C` overlay.
+    Directories {
+        /// Optional filter query.
+        query: String,
+        /// Maximum number of entries to return.
+        limit: usize,
+    },
+    /// Probe Git status for `cwd`.
+    GitStatus {
+        /// Directory to inspect.
+        cwd: String,
+    },
+    /// Fetch contextual command/flag help and examples.
+    CommandInfo {
+        /// Primary command name.
+        command: String,
+        /// Active subcommand chain.
+        subcommands: Vec<String>,
+        /// Active flag under cursor, if any.
+        flag: Option<String>,
+    },
+}
+
+/// Generation-tagged asynchronous provider request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryRequest {
+    /// Generation under which the query was issued.
+    pub generation: Generation,
+    /// Target provider source.
+    pub source: SourceId,
+    /// Query payload.
+    pub kind: QueryKind,
+}
+
+/// Typed payload returned on successful provider execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryData {
+    /// Completion candidates.
+    Candidates(Vec<Candidate>),
+    /// Inline ghost text suggestion (full line starting with buffer prefix).
+    Ghost(Option<String>),
+    /// History entries for the history overlay.
+    History(Vec<HistoryEntry>),
+    /// Directory entries for the directory jump overlay.
+    Directories(Vec<DirectoryEntry>),
+    /// Git status snapshot (`None` when outside a repository).
+    GitStatus(Option<GitStatusInfo>),
+    /// Contextual info panel content.
+    CommandInfo(Option<CommandInfoData>),
+}
+
+/// Structured provider failure classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryError {
+    /// External binary is not installed or disabled.
+    Unavailable,
+    /// Subprocess exceeded its configured deadline.
+    Timeout,
+    /// Query was superseded and cancelled.
+    Cancelled,
+    /// Subprocess output exceeded the byte safety cap.
+    OutputLimit,
+    /// Provider emitted malformed output.
+    InvalidOutput(String),
+    /// Underlying OS I/O failure.
+    Io(String),
+}
+
+/// Generation-tagged reply delivered back to the core state machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryReply {
+    /// Generation echoed from the request.
+    pub generation: Generation,
+    /// Provider source that produced the reply.
+    pub source: SourceId,
+    /// Result payload or structured error.
+    pub outcome: Result<QueryData, QueryError>,
+}
+
+/// Tracked outer terminal modes modified by foreground child applications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct TerminalModes {
+    /// Alternate screen buffer (`47`, `1047`, `1049`).
+    pub alt_screen: bool,
+    /// Mouse tracking (`1000`, `1002`, `1003`, `1006`).
+    pub mouse_tracking: bool,
+    /// Bracketed paste mode (`2004`).
+    pub bracketed_paste: bool,
+    /// Application cursor keys (`DECCKM`, mode `1`).
+    pub app_cursor_keys: bool,
+    /// Focus reporting (`1004`).
+    pub focus_events: bool,
+    /// Kitty keyboard enhancement protocol.
+    pub kitty_keyboard: bool,
+    /// Custom DECSTBM scrolling region (`CSI r`).
+    pub scroll_region_set: bool,
+    /// Cursor visibility (`DECTCEM`, mode `25` reset).
+    pub cursor_hidden: bool,
+}
+
+/// Ordered items emitted by the streaming PTY byte scanner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PtyItem {
+    /// Raw terminal bytes with valid private markers stripped.
+    Bytes(Vec<u8>),
+    /// Validated private OSC 7734 lifecycle marker.
+    Marker(Marker),
+    /// Alternate screen transition observed in child output.
+    AltScreenChanged(bool),
+}
+
+/// External event fed into `Deck::handle`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// Raw bytes read from outer stdin.
+    Stdin(Vec<u8>),
+    /// Raw bytes read from the persistent Zsh PTY master.
+    Pty(Vec<u8>),
+    /// Decoded control frame read from Zsh's response FIFO.
+    Shell(ShellFrame),
+    /// Outer terminal resized.
+    Resize(Size),
+    /// Asynchronous provider reply.
+    Query(QueryReply),
+    /// Logical timer fired.
+    Timer(TimerId),
+    /// OS signal delivered via self-pipe.
+    Signal(SignalKind),
+    /// Persistent Zsh PTY closed / child exited.
+    PtyClosed {
+        /// Exit code if known.
+        exit_code: Option<i32>,
+    },
+}
+
+/// Presenter operation targeting the inline Ratatui viewport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PresentOp {
+    /// Open a fresh inline viewport of `height` rows at the current cursor anchor.
+    Open {
+        /// Initial viewport height in rows.
+        height: u16,
+    },
+    /// Redraw the active inline viewport from the latest `ViewModel`.
+    Draw,
+    /// Grow the active inline viewport to `height` rows without corrupting scrollback.
+    Grow {
+        /// New viewport height in rows.
+        height: u16,
+    },
+    /// Insert background/job lines cleanly above the inline viewport.
+    InsertAbove(Vec<StyledLine>),
+    /// Collapse the viewport and commit the final prompt lines to scrollback.
+    Commit(Vec<StyledLine>),
+    /// Erase and close the active inline viewport.
+    Close,
+}
+
+/// Side effect emitted by `Deck::handle` for the host runtime or simulator to execute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    /// Write raw bytes directly to the outer terminal.
+    WriteTerminal(Vec<u8>),
+    /// Write raw bytes to the Zsh PTY master.
+    WritePty(Vec<u8>),
+    /// Send a framed RPC request to Zsh over the request FIFO and trigger key.
+    SendShell(ShellRequest),
+    /// Resize the Zsh PTY slave via `TIOCSWINSZ`.
+    ResizePty(Size),
+    /// Perform an inline presenter operation.
+    Present(PresentOp),
+    /// Dispatch an asynchronous provider query.
+    StartQuery(QueryRequest),
+    /// Cancel all in-flight provider queries older than `before`.
+    CancelQueries {
+        /// Queries with `generation < before` should be cancelled.
+        before: Generation,
+    },
+    /// Arm or reset a logical timer.
+    SetTimer {
+        /// Timer identifier.
+        id: TimerId,
+        /// Delay in microseconds.
+        after: Micros,
+    },
+    /// Cancel an armed logical timer.
+    CancelTimer(TimerId),
+    /// Exit the `zdeck` process with `code`.
+    Exit {
+        /// Process exit code.
+        code: i32,
+    },
+}
+
+/// Semantic UI styling roles mapped to concrete terminal styles by `zdeck-tui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Role {
+    /// Default terminal foreground.
+    #[default]
+    Default,
+    /// Prompt glyph (`❯`) after a successful command.
+    PromptSymbol,
+    /// Prompt glyph (`❯`) after a failed command.
+    PromptSymbolError,
+    /// Working directory path in status bar.
+    StatusCwd,
+    /// Clean Git branch indicator.
+    StatusGitClean,
+    /// Dirty Git status indicator.
+    StatusGitDirty,
+    /// Ahead/behind upstream indicator.
+    StatusGitAheadBehind,
+    /// Zero exit status indicator.
+    StatusExitOk,
+    /// Non-zero exit status and signal name.
+    StatusExitError,
+    /// Command duration badge.
+    StatusDuration,
+    /// Background/suspended job badge.
+    StatusJobs,
+    /// Environment badges (venv, SSH).
+    StatusBadge,
+    /// Valid command token.
+    SyntaxCommand,
+    /// Unrecognized command token.
+    SyntaxCommandInvalid,
+    /// Subcommand token.
+    SyntaxSubcommand,
+    /// Flag or option token.
+    SyntaxFlag,
+    /// Quoted string literal.
+    SyntaxString,
+    /// Shell variable expansion.
+    SyntaxVariable,
+    /// Pipe, redirect, or control operator.
+    SyntaxOperator,
+    /// File or directory path.
+    SyntaxPath,
+    /// Shell comment.
+    SyntaxComment,
+    /// Dimmed inline ghost autosuggestion.
+    GhostText,
+    /// Drawer/panel borders.
+    MenuBorder,
+    /// Group header inside completion menu.
+    MenuHeader,
+    /// Unselected completion item.
+    MenuItem,
+    /// Highlighted completion item.
+    MenuItemSelected,
+    /// Candidate description column.
+    MenuDescription,
+    /// Fuzzy-matched characters inside a candidate.
+    MenuMatchHighlight,
+    /// Info panel title / synopsis.
+    InfoTitle,
+    /// Info panel body description.
+    InfoBody,
+    /// Info panel example snippet.
+    InfoExample,
+    /// Search input prompt inside an overlay.
+    OverlayPrompt,
+    /// Dimmed/cancelled text.
+    Dimmed,
+}
+
+/// A contiguous text segment paired with a semantic `Role`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StyledSpan {
+    /// Display text.
+    pub text: String,
+    /// Semantic style role.
+    pub role: Role,
+}
+
+impl StyledSpan {
+    /// Creates a styled span.
+    #[must_use]
+    pub fn new(text: impl Into<String>, role: Role) -> Self {
+        Self {
+            text: text.into(),
+            role,
+        }
+    }
+}
+
+/// A single rendered line made of styled spans.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct StyledLine {
+    /// Ordered spans comprising this line.
+    pub spans: Vec<StyledSpan>,
+}
+
+impl StyledLine {
+    /// Creates a line from a vector of styled spans.
+    #[must_use]
+    pub const fn new(spans: Vec<StyledSpan>) -> Self {
+        Self { spans }
+    }
+
+    /// Creates a plain single-span line with `Role::Default`.
+    #[must_use]
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            spans: vec![StyledSpan::new(text, Role::Default)],
+        }
+    }
+}
+
+/// Render-ready status line data.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StatusView {
+    /// Display working directory (shortened with `~` when applicable).
+    pub cwd: String,
+    /// Optional Git working tree status.
+    pub git: Option<GitStatusInfo>,
+    /// Last command exit code.
+    pub last_exit: i32,
+    /// Optional signal name when exit code represents a signal (for example, `"INT"`).
+    pub last_signal: Option<String>,
+    /// Formatted duration label when threshold is met (for example, `"12.4s"`).
+    pub duration_label: Option<String>,
+    /// Number of active background/suspended jobs.
+    pub jobs: u32,
+    /// Active virtual environment badge.
+    pub venv: Option<String>,
+    /// Whether the session is running over SSH.
+    pub is_ssh: bool,
+}
+
+/// Render-ready editor state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EditorView {
+    /// Syntax-highlighted visual lines of the editor buffer.
+    pub lines: Vec<StyledLine>,
+    /// Cursor row within `lines` (0-based).
+    pub cursor_row: u16,
+    /// Cursor display column within the cursor row (0-based, excluding prompt prefix).
+    pub cursor_col: u16,
+    /// Optional inline ghost suffix appended at end of line.
+    pub ghost_suffix: Option<String>,
+    /// Whether the prompt glyph should render in error color.
+    pub prompt_error: bool,
+    /// Continuation prompt label for secondary lines (for example, `"· "`).
+    pub continuation_prefix: String,
+}
+
+/// A single row displayed inside the completion menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuRowView {
+    /// Candidate display text.
+    pub display: String,
+    /// Optional description text.
+    pub description: Option<String>,
+    /// Optional group header rendered above this row when starting a new group.
+    pub group: Option<String>,
+    /// Candidate kind.
+    pub kind: CandidateKind,
+    /// Character indices inside `display` matched by the query.
+    pub match_indices: Vec<usize>,
+    /// Whether this row is currently selected.
+    pub selected: bool,
+}
+
+/// Render-ready completion menu view.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MenuView {
+    /// Visible rows within the current scroll window.
+    pub rows: Vec<MenuRowView>,
+    /// Selected index across the full candidate list, if any.
+    pub selected: Option<usize>,
+    /// Total candidate count.
+    pub total_count: usize,
+    /// Scroll offset into the full candidate list.
+    pub scroll_offset: usize,
+}
+
+/// Render-ready contextual info panel view.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InfoView {
+    /// Panel heading (for example, `"git checkout"`).
+    pub title: String,
+    /// Primary summary line.
+    pub summary: String,
+    /// Active flag detail line, if any.
+    pub active_flag: Option<String>,
+    /// Expected argument hint, if any.
+    pub expected_arg: Option<String>,
+    /// Usage examples.
+    pub examples: Vec<String>,
+}
+
+/// Kind of interactive search overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OverlayKind {
+    /// `Ctrl-R` Atuin history search.
+    History,
+    /// `Alt-C` Zoxide directory jump.
+    Directory,
+}
+
+/// A single item inside an overlay list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayRowView {
+    /// Primary text.
+    pub primary: String,
+    /// Optional right-aligned or secondary metadata (exit code, score, cwd).
+    pub secondary: Option<String>,
+    /// Whether this row is selected.
+    pub selected: bool,
+}
+
+/// Render-ready interactive overlay view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayView {
+    /// Overlay kind.
+    pub kind: OverlayKind,
+    /// Current filter text typed in the overlay.
+    pub query: String,
+    /// Visible matching rows.
+    pub rows: Vec<OverlayRowView>,
+    /// Selected index.
+    pub selected: usize,
+    /// Total number of matching rows.
+    pub total_count: usize,
+}
+
+/// Drawer content rendered below the editor when active.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum DrawerView {
+    /// No drawer open.
+    #[default]
+    None,
+    /// Completion menu, optionally paired with the contextual info panel.
+    Completion {
+        /// Completion menu model.
+        menu: MenuView,
+        /// Optional right-hand contextual info panel.
+        info: Option<InfoView>,
+    },
+    /// Info panel shown on its own when requested.
+    InfoOnly(InfoView),
+    /// Interactive history or directory search overlay.
+    Overlay(OverlayView),
+}
+
+/// Complete render-ready snapshot exposed by `Deck::view`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ViewModel {
+    /// Active session mode.
+    pub mode: Mode,
+    /// Outer terminal dimensions.
+    pub size: Size,
+    /// Status line view.
+    pub status: StatusView,
+    /// Editor view.
+    pub editor: EditorView,
+    /// Drawer view below the editor.
+    pub drawer: DrawerView,
+    /// Desired inline viewport height in rows (always `<= size.rows.saturating_sub(1).max(1)`).
+    pub desired_height: u16,
+}
+
+/// Deterministic configuration parameters for `Deck`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeckConfig {
+    /// Handshake timeout before falling back to `Mode::Degraded`.
+    pub boot_timeout: Micros,
+    /// Lone Escape disambiguation timeout.
+    pub esc_timeout: Micros,
+    /// Timeout waiting for `CSI 6n` cursor position reply.
+    pub cursor_query_timeout: Micros,
+    /// Debounce delay before issuing speculative completions.
+    pub completion_debounce: Micros,
+    /// Maximum visible completion menu rows.
+    pub max_menu_rows: u16,
+    /// Maximum visible editor lines before vertical scrolling.
+    pub max_editor_lines: u16,
+    /// Whether to display the contextual info panel alongside completions.
+    pub show_info_panel: bool,
+    /// Minimum command duration in milliseconds before showing the duration badge.
+    pub duration_threshold_ms: u64,
+    /// Per-session 128-bit hex nonce authenticating OSC 7734 markers.
+    pub session_nonce: String,
+    /// Whether the session is running inside an SSH connection.
+    pub is_ssh: bool,
+}
+
+impl Default for DeckConfig {
+    fn default() -> Self {
+        Self {
+            boot_timeout: Micros::from_secs(5),
+            esc_timeout: Micros::from_millis(25),
+            cursor_query_timeout: Micros::from_millis(100),
+            completion_debounce: Micros::from_millis(40),
+            max_menu_rows: 8,
+            max_editor_lines: 8,
+            show_info_panel: true,
+            duration_threshold_ms: 2_000,
+            session_nonce: String::from("00000000000000000000000000000000"),
+            is_ssh: false,
+        }
+    }
+}
