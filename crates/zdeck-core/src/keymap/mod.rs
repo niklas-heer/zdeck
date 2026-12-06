@@ -1,6 +1,30 @@
 //! Keybinding resolution mapping `(InputEvent, KeymapContext)` to semantic [`Action`]s.
+//!
+//! [`resolve`] is a pure function. Rules are applied in a fixed precedence
+//! order so the core invariants hold for every context:
+//!
+//! 1. Bracketed paste always yields [`Action::Paste`] and never submits.
+//! 2. An open overlay (history or directory jump) captures the keyboard.
+//! 3. `Enter` accepts the highlighted completion only when the menu is open
+//!    *and* a row is selected; otherwise it always submits. It is never dropped.
+//! 4. `Tab` / `Shift-Tab` drive completion.
+//! 5. An open completion menu captures vertical navigation.
+//! 6. Visible ghost text at the end of the line captures the accept keys.
+//! 7. Everything else is the regular line-editor contract.
+//!
+//! ```
+//! use zdeck_core::keymap::{KeymapContext, resolve};
+//! use zdeck_core::{Action, InputEvent, Key, KeyCode};
+//!
+//! let enter = InputEvent::Key(Key::plain(KeyCode::Enter));
+//! let speculative = KeymapContext { menu_open: true, ..KeymapContext::default() };
+//! assert_eq!(resolve(&enter, speculative), Action::Submit);
+//!
+//! let highlighted = KeymapContext { menu_has_selection: true, ..speculative };
+//! assert_eq!(resolve(&enter, highlighted), Action::MenuAccept);
+//! ```
 
-use crate::proto::{Action, InputEvent, KeyCode, Modifiers};
+use crate::proto::{Action, InputEvent, Key, KeyCode, Modifiers};
 
 /// Context flags consulted when resolving a key event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -20,25 +44,188 @@ pub struct KeymapContext {
     pub multiline: bool,
 }
 
+/// Modifier combination of a key, reduced to the cases the keymap distinguishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mods {
+    /// No modifier (Shift is folded in for printable characters).
+    Plain,
+    /// Control only.
+    Ctrl,
+    /// Alt/Meta only.
+    Alt,
+    /// Shift only (non-character keys).
+    Shift,
+    /// Any other combination.
+    Other,
+}
+
+impl Mods {
+    const fn of(key: &Key) -> Self {
+        let Modifiers { ctrl, alt, shift } = key.modifiers;
+        match (ctrl, alt, shift) {
+            (false, false, false) => Self::Plain,
+            // Shifted printable characters are ordinary text input.
+            (false, false, true) if matches!(key.code, KeyCode::Char(_)) => Self::Plain,
+            (false, false, true) => Self::Shift,
+            (true, false, false) => Self::Ctrl,
+            (false, true, false) => Self::Alt,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Key classes shared between several rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nav {
+    Enter,
+    NewlineEnter,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Escape,
+    Interrupt,
+    Backspace,
+    KillToStart,
+    Printable(char),
+    Other,
+}
+
+impl Nav {
+    const fn of(key: &Key) -> Self {
+        match (key.code, Mods::of(key)) {
+            // Ctrl-M / Ctrl-J are the C0 spellings of Return and line feed.
+            (KeyCode::Enter, Mods::Plain | Mods::Ctrl) | (KeyCode::Char('m' | 'j'), Mods::Ctrl) => {
+                Self::Enter
+            }
+            (KeyCode::Enter, Mods::Alt | Mods::Shift) => Self::NewlineEnter,
+            (KeyCode::Up, Mods::Plain) | (KeyCode::Char('p'), Mods::Ctrl) => Self::Up,
+            (KeyCode::Down, Mods::Plain) | (KeyCode::Char('n'), Mods::Ctrl) => Self::Down,
+            (KeyCode::PageUp, Mods::Plain) => Self::PageUp,
+            (KeyCode::PageDown, Mods::Plain) => Self::PageDown,
+            (KeyCode::Escape, Mods::Plain) => Self::Escape,
+            (KeyCode::Char('c'), Mods::Ctrl) => Self::Interrupt,
+            (KeyCode::Backspace, Mods::Plain) | (KeyCode::Char('h'), Mods::Ctrl) => Self::Backspace,
+            (KeyCode::Char('u'), Mods::Ctrl) => Self::KillToStart,
+            (KeyCode::Char(ch), Mods::Plain) if !ch.is_control() => Self::Printable(ch),
+            _ => Self::Other,
+        }
+    }
+}
+
 /// Resolves an input event into a semantic action.
 #[must_use]
 pub fn resolve(event: &InputEvent, ctx: KeymapContext) -> Action {
     match event {
-        InputEvent::Key(key) if key.modifiers == Modifiers::NONE => match key.code {
-            KeyCode::Char(ch) => Action::InsertChar(ch),
-            KeyCode::Enter => {
-                if ctx.menu_open && ctx.menu_has_selection {
-                    Action::MenuAccept
-                } else {
-                    Action::Submit
-                }
-            }
-            KeyCode::Tab => Action::TabComplete,
-            KeyCode::Escape => Action::Dismiss,
-            KeyCode::Backspace => Action::DeleteBackward,
-            _ => Action::Noop,
-        },
         InputEvent::Paste(text) => Action::Paste(text.clone()),
+        InputEvent::Key(key) if ctx.overlay_open => resolve_overlay(key),
+        InputEvent::Key(key) => resolve_prompt(key, ctx),
+        InputEvent::CursorPosition(_)
+        | InputEvent::FocusGained
+        | InputEvent::FocusLost
+        | InputEvent::Raw(_) => Action::Noop,
+    }
+}
+
+/// Keys while an overlay owns the keyboard. Unlisted keys are swallowed.
+const fn resolve_overlay(key: &Key) -> Action {
+    match Nav::of(key) {
+        Nav::Escape | Nav::Interrupt => Action::Dismiss,
+        Nav::Enter => Action::MenuAccept,
+        Nav::Up => Action::MenuPrev,
+        Nav::Down => Action::MenuNext,
+        Nav::PageUp => Action::MenuPageUp,
+        Nav::PageDown => Action::MenuPageDown,
+        Nav::Backspace => Action::DeleteBackward,
+        Nav::KillToStart => Action::KillToStart,
+        Nav::Printable(ch) => Action::InsertChar(ch),
+        Nav::NewlineEnter | Nav::Other => Action::Noop,
+    }
+}
+
+/// Keys while the inline prompt editor owns the keyboard.
+const fn resolve_prompt(key: &Key, ctx: KeymapContext) -> Action {
+    match Nav::of(key) {
+        Nav::Enter if ctx.menu_open && ctx.menu_has_selection => return Action::MenuAccept,
+        Nav::Enter => return Action::Submit,
+        Nav::NewlineEnter => return Action::InsertNewline,
+        Nav::Up if ctx.menu_open => return Action::MenuPrev,
+        Nav::Down if ctx.menu_open => return Action::MenuNext,
+        Nav::PageUp if ctx.menu_open => return Action::MenuPageUp,
+        Nav::PageDown if ctx.menu_open => return Action::MenuPageDown,
+        Nav::Up if ctx.multiline => return Action::MoveUp,
+        Nav::Up => return Action::HistoryPrev,
+        Nav::Down if ctx.multiline => return Action::MoveDown,
+        Nav::Down => return Action::HistoryNext,
+        Nav::Escape => return Action::Dismiss,
+        Nav::Printable(ch) => return Action::InsertChar(ch),
+        _ => {}
+    }
+
+    match (key.code, Mods::of(key)) {
+        (KeyCode::Tab, Mods::Plain) => Action::TabComplete,
+        (KeyCode::BackTab, _) | (KeyCode::Tab, Mods::Shift) => Action::TabCompletePrev,
+        (KeyCode::Right | KeyCode::End, Mods::Plain) | (KeyCode::Char('e'), Mods::Ctrl)
+            if ctx.has_ghost_at_eol =>
+        {
+            Action::AcceptGhost
+        }
+        (KeyCode::Char('f'), Mods::Alt) if ctx.has_ghost_at_eol => Action::AcceptGhostWord,
+        (KeyCode::Char('z'), Mods::Ctrl) if ctx.buffer_empty => Action::SuspendOrFg,
+        (KeyCode::Char('z'), Mods::Ctrl) => Action::Noop,
+        (KeyCode::Char(ch), Mods::Ctrl) => resolve_ctrl_char(ch),
+        (KeyCode::Char(ch), Mods::Alt) => resolve_alt_char(ch),
+        (code, Mods::Plain) => resolve_plain_special(code),
+        (KeyCode::Left, Mods::Ctrl) => Action::MoveWordLeft,
+        (KeyCode::Right, Mods::Ctrl) => Action::MoveWordRight,
+        (KeyCode::Backspace, Mods::Alt) => Action::DeletePathSegmentBackward,
+        _ => Action::Noop,
+    }
+}
+
+/// `Ctrl-<char>` bindings of the prompt editor.
+const fn resolve_ctrl_char(ch: char) -> Action {
+    match ch {
+        'c' => Action::CancelLine,
+        'r' => Action::OpenHistoryOverlay,
+        'l' => Action::ClearScreen,
+        'a' => Action::MoveLineStart,
+        'e' => Action::MoveLineEnd,
+        'b' => Action::MoveLeft,
+        'f' => Action::MoveRight,
+        'd' => Action::DeleteForward,
+        'h' => Action::DeleteBackward,
+        'w' => Action::DeleteWordBackward,
+        'k' => Action::KillToEnd,
+        'u' => Action::KillToStart,
+        'y' => Action::Yank,
+        '_' | '/' | '7' => Action::Undo,
+        _ => Action::Noop,
+    }
+}
+
+/// `Alt-<char>` bindings of the prompt editor.
+const fn resolve_alt_char(ch: char) -> Action {
+    match ch {
+        'c' => Action::OpenDirectoryOverlay,
+        'b' => Action::MoveWordLeft,
+        'f' => Action::MoveWordRight,
+        'y' => Action::YankPop,
+        '_' => Action::Redo,
+        _ => Action::Noop,
+    }
+}
+
+/// Unmodified special keys of the prompt editor.
+const fn resolve_plain_special(code: KeyCode) -> Action {
+    match code {
+        KeyCode::Home => Action::MoveLineStart,
+        KeyCode::End => Action::MoveLineEnd,
+        KeyCode::Left => Action::MoveLeft,
+        KeyCode::Right => Action::MoveRight,
+        KeyCode::Delete => Action::DeleteForward,
+        KeyCode::Backspace => Action::DeleteBackward,
+        KeyCode::F(1) => Action::ToggleInfoPanel,
         _ => Action::Noop,
     }
 }

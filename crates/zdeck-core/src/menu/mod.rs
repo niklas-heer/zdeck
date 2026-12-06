@@ -1,6 +1,18 @@
 //! Completion menu selection, scrolling, identity preservation, and ghost state.
+//!
+//! [`MenuState`] owns the ranked candidate list shown in the completion popup.
+//! A speculative popup opens without a selection so `Enter` still submits;
+//! the selection only exists after the user navigates or `Tab` selects.
+//! Async provider replies and local refiltering replace the list while the
+//! highlighted row follows its candidate identity `(value, kind)`, so late or
+//! reordered results never move the highlight onto a different candidate.
+//!
+//! [`GhostState`] holds the inline autosuggestion and keeps it on screen while
+//! the user types characters that still match it, avoiding flicker between
+//! keystrokes and async history replies.
 
-use crate::complete::RankedCandidate;
+use crate::complete::{self, RankedCandidate};
+use crate::proto::{CandidateKind, CursorPositionKind, MenuRowView, MenuView};
 
 /// Pure completion menu state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -48,4 +60,293 @@ impl MenuState {
         self.selected = None;
         self.scroll_offset = 0;
     }
+
+    /// Opens the menu with `items`, scrolled to the top.
+    ///
+    /// A speculative popup passes `select_first: false` so nothing is
+    /// highlighted and `Enter` keeps submitting the line. An empty list
+    /// leaves the menu closed.
+    ///
+    /// ```
+    /// use zdeck_core::menu::MenuState;
+    ///
+    /// let mut menu = MenuState::new();
+    /// menu.open_with(Vec::new(), true);
+    /// assert!(!menu.is_open());
+    /// ```
+    pub fn open_with(&mut self, items: Vec<RankedCandidate>, select_first: bool) {
+        self.items = items;
+        self.scroll_offset = 0;
+        if self.items.is_empty() {
+            self.close();
+            return;
+        }
+        self.open = true;
+        self.selected = select_first.then_some(0);
+    }
+
+    /// Replaces the candidate list, keeping the highlighted candidate by identity.
+    ///
+    /// The selection follows the previously selected `(value, kind)` to its
+    /// new index. When that candidate is gone the selection is cleared rather
+    /// than moved onto a different candidate, so `Enter` never accepts
+    /// something the user did not highlight. The scroll window is adjusted to
+    /// keep the selection visible. An empty list closes the menu; otherwise
+    /// the open flag is unchanged.
+    pub fn update_candidates(&mut self, items: Vec<RankedCandidate>, max_visible: usize) {
+        let identity = self.selected_candidate().map(identity_of);
+        let identity = identity.map(|(value, kind)| (value.to_owned(), kind));
+        self.items = items;
+        if self.items.is_empty() {
+            self.close();
+            return;
+        }
+        self.selected = identity.and_then(|(value, kind)| {
+            self.items
+                .iter()
+                .position(|item| identity_of(item) == (value.as_str(), kind))
+        });
+        self.ensure_visible(max_visible);
+    }
+
+    /// Instantly refilters the current list for `new_query` without new provider data.
+    ///
+    /// Uses [`complete::refilter`] and then behaves like
+    /// [`update_candidates`](Self::update_candidates), so the selection
+    /// survives when its candidate still matches.
+    pub fn refilter(&mut self, new_query: &str, position: &CursorPositionKind, max_visible: usize) {
+        let items = complete::refilter(&self.items, new_query, position);
+        self.update_candidates(items, max_visible);
+    }
+
+    /// Moves the selection down one row, wrapping from the last row to the first.
+    ///
+    /// With no selection the first row is selected.
+    pub fn select_next(&mut self, max_visible: usize) {
+        let Some(last) = self.last_index() else {
+            return;
+        };
+        self.selected = Some(match self.selected {
+            Some(index) if index < last => index.saturating_add(1),
+            _ => 0,
+        });
+        self.ensure_visible(max_visible);
+    }
+
+    /// Moves the selection up one row, wrapping from the first row to the last.
+    ///
+    /// With no selection the last row is selected.
+    pub fn select_prev(&mut self, max_visible: usize) {
+        let Some(last) = self.last_index() else {
+            return;
+        };
+        self.selected = Some(match self.selected {
+            Some(index) if index > 0 && index <= last => index.saturating_sub(1),
+            _ => last,
+        });
+        self.ensure_visible(max_visible);
+    }
+
+    /// Moves the selection down one page, stopping at the last row.
+    ///
+    /// With no selection the last row of the first page is selected.
+    pub fn page_down(&mut self, max_visible: usize) {
+        let Some(last) = self.last_index() else {
+            return;
+        };
+        let page = max_visible.max(1);
+        let target = self.selected.map_or_else(
+            || page.saturating_sub(1),
+            |index| index.saturating_add(page),
+        );
+        self.selected = Some(target.min(last));
+        self.ensure_visible(max_visible);
+    }
+
+    /// Moves the selection up one page, stopping at the first row.
+    ///
+    /// With no selection the first row is selected.
+    pub fn page_up(&mut self, max_visible: usize) {
+        let Some(last) = self.last_index() else {
+            return;
+        };
+        let page = max_visible.max(1);
+        let target = self
+            .selected
+            .map_or(0, |index| index.min(last).saturating_sub(page));
+        self.selected = Some(target);
+        self.ensure_visible(max_visible);
+    }
+
+    /// Returns the highlighted candidate, if any.
+    #[must_use]
+    pub fn selected_candidate(&self) -> Option<&RankedCandidate> {
+        self.selected.and_then(|index| self.items.get(index))
+    }
+
+    /// Builds the render-ready window of at most `max_visible` rows.
+    ///
+    /// A row carries its group header when it starts a new group, and the
+    /// first visible row always repeats its group so a scrolled window keeps
+    /// its context.
+    #[must_use]
+    pub fn to_view(&self, max_visible: usize) -> MenuView {
+        let mut previous_tag = None;
+        let rows = self
+            .items
+            .iter()
+            .enumerate()
+            .skip(self.scroll_offset)
+            .take(max_visible)
+            .map(|(index, item)| {
+                let tag = item.candidate.tag.as_deref();
+                let group = if tag.is_some() && previous_tag != Some(tag) {
+                    tag.map(str::to_owned)
+                } else {
+                    None
+                };
+                previous_tag = Some(tag);
+                MenuRowView {
+                    display: item.candidate.display.clone(),
+                    description: item.candidate.description.clone(),
+                    group,
+                    kind: item.candidate.kind,
+                    match_indices: item.match_indices.clone(),
+                    selected: self.selected == Some(index),
+                }
+            })
+            .collect();
+        MenuView {
+            rows,
+            selected: self.selected,
+            total_count: self.items.len(),
+            scroll_offset: self.scroll_offset,
+        }
+    }
+
+    /// Index of the last item, or `None` when the list is empty.
+    const fn last_index(&self) -> Option<usize> {
+        self.items.len().checked_sub(1)
+    }
+
+    /// Scrolls so the selection is inside the window and the window stays in bounds.
+    fn ensure_visible(&mut self, max_visible: usize) {
+        if let Some(selected) = self.selected {
+            if selected < self.scroll_offset {
+                self.scroll_offset = selected;
+            } else if max_visible > 0 && selected >= self.scroll_offset.saturating_add(max_visible)
+            {
+                self.scroll_offset = selected.saturating_add(1).saturating_sub(max_visible);
+            }
+        }
+        let max_offset = self.items.len().saturating_sub(max_visible.max(1));
+        self.scroll_offset = self.scroll_offset.min(max_offset);
+    }
+}
+
+/// Candidate identity used to track the selection across list updates.
+const fn identity_of(item: &RankedCandidate) -> (&str, CandidateKind) {
+    (item.candidate.value.as_str(), item.candidate.kind)
+}
+
+/// Inline ghost-text (autosuggestion) state.
+///
+/// The stored suggestion is the full command line. It is shown only while it
+/// strictly extends the buffer, and it survives keystrokes that keep matching
+/// it so the ghost text does not flicker while a fresh suggestion is fetched.
+///
+/// ```
+/// use zdeck_core::menu::GhostState;
+///
+/// let mut ghost = GhostState::new();
+/// ghost.set_suggestion("git", Some("git status".into()));
+/// ghost.update_for_buffer("git s");
+/// assert_eq!(ghost.suffix_for("git s"), Some("tatus"));
+/// ghost.update_for_buffer("git x");
+/// assert_eq!(ghost.suffix_for("git x"), None);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GhostState {
+    suggestion: Option<String>,
+}
+
+impl GhostState {
+    /// Creates an empty ghost state.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the full stored suggestion, if any.
+    #[must_use]
+    pub fn suggestion(&self) -> Option<&str> {
+        self.suggestion.as_deref()
+    }
+
+    /// Clears the suggestion.
+    pub fn clear(&mut self) {
+        self.suggestion = None;
+    }
+
+    /// Keeps the current suggestion if it still strictly extends `buffer`, clears it otherwise.
+    ///
+    /// An empty buffer always clears the ghost.
+    pub fn update_for_buffer(&mut self, buffer: &str) {
+        if !extends(self.suggestion.as_deref(), buffer) {
+            self.suggestion = None;
+        }
+    }
+
+    /// Stores `suggestion` for `buffer`, or clears it when it does not strictly extend `buffer`.
+    ///
+    /// Passing `None` clears the ghost. A suggestion computed for an older
+    /// buffer that no longer matches is discarded.
+    pub fn set_suggestion(&mut self, buffer: &str, suggestion: Option<String>) {
+        self.suggestion = suggestion.filter(|text| extends(Some(text), buffer));
+    }
+
+    /// Returns the ghost text to render after `buffer`, if the suggestion extends it.
+    #[must_use]
+    pub fn suffix_for<'a>(&'a self, buffer: &str) -> Option<&'a str> {
+        if buffer.is_empty() {
+            return None;
+        }
+        self.suggestion
+            .as_deref()?
+            .strip_prefix(buffer)
+            .filter(|suffix| !suffix.is_empty())
+    }
+
+    /// Returns the next word of the ghost suffix after `buffer`.
+    ///
+    /// The word includes leading whitespace and runs to the next whitespace,
+    /// or through the next `/` so paths are accepted one segment at a time.
+    #[must_use]
+    pub fn next_word_for<'a>(&'a self, buffer: &str) -> Option<&'a str> {
+        let suffix = self.suffix_for(buffer)?;
+        let word_start = suffix
+            .char_indices()
+            .find(|(_, ch)| !ch.is_whitespace())
+            .map_or(suffix.len(), |(index, _)| index);
+        let rest = suffix.get(word_start..)?;
+        let word_len = rest
+            .char_indices()
+            .find_map(|(index, ch)| {
+                if ch.is_whitespace() {
+                    Some(index)
+                } else if ch == '/' {
+                    Some(index.saturating_add(ch.len_utf8()))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(rest.len());
+        suffix.get(..word_start.saturating_add(word_len))
+    }
+}
+
+/// Whether `suggestion` strictly extends a non-empty `buffer`.
+fn extends(suggestion: Option<&str>, buffer: &str) -> bool {
+    !buffer.is_empty()
+        && suggestion.is_some_and(|text| text.len() > buffer.len() && text.starts_with(buffer))
 }
