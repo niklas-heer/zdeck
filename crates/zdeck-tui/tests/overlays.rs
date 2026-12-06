@@ -143,8 +143,8 @@ fn history_overlay_snapshots_at_every_size() {
         &inner_lines(&buf),
         &[
             (0, "? git".to_owned()),
-            (1, justified("▸ git status", "exit 0", 78)),
-            (2, justified("  git log --oneline", "exit 0", 78)),
+            (1, justified("▎ git status", "exit 0", 77)),
+            (2, justified("  git log --oneline", "exit 0", 77)),
             (3, "  git commit -m wip".to_owned()),
         ],
     );
@@ -154,20 +154,17 @@ fn history_overlay_snapshots_at_every_size() {
         &inner_lines(&buf),
         &[
             (0, "? git".to_owned()),
-            (1, justified("▸ git status", "exit 0", 38)),
-            (2, justified("  git log --oneline", "exit 0", 38)),
+            (1, justified("▎ git status", "exit 0", 37)),
+            (2, justified("  git log --oneline", "exit 0", 37)),
             (3, "  git commit -m wip".to_owned()),
         ],
     );
 
-    // Only one result row fits; the primary text is cut with an ellipsis.
+    // Only one result row fits; the metadata drops so the primary text stays whole.
     let (buf, _) = draw(&overlay, 20, 4);
     assert_inner(
         &inner_lines(&buf),
-        &[
-            (0, "? git".to_owned()),
-            (1, justified("▸ git sta…", "exit 0", 18)),
-        ],
+        &[(0, "? git".to_owned()), (1, "▎ git status".to_owned())],
     );
 
     // Border only: no room for the search bar or rows.
@@ -185,8 +182,8 @@ fn directory_overlay_snapshots_at_every_size() {
         &inner_lines(&buf),
         &[
             (0, "> proj".to_owned()),
-            (1, justified("▸ ~/projects/zdeck", "12", 78)),
-            (2, justified("  ~/projects/dotfiles", "7", 78)),
+            (1, justified("▎ ~/projects/zdeck", "12", 77)),
+            (2, justified("  ~/projects/dotfiles", "7", 77)),
             (3, "  /var/log".to_owned()),
         ],
     );
@@ -196,8 +193,8 @@ fn directory_overlay_snapshots_at_every_size() {
         &inner_lines(&buf),
         &[
             (0, "> proj".to_owned()),
-            (1, justified("▸ ~/projects/zdeck", "12", 38)),
-            (2, justified("  ~/projects/dotfiles", "7", 38)),
+            (1, justified("▎ ~/projects/zdeck", "12", 37)),
+            (2, justified("  ~/projects/dotfiles", "7", 37)),
             (3, "  /var/log".to_owned()),
         ],
     );
@@ -207,7 +204,7 @@ fn directory_overlay_snapshots_at_every_size() {
         &inner_lines(&buf),
         &[
             (0, "> proj".to_owned()),
-            (1, justified("▸ ~/projects/…", "12", 18)),
+            (1, justified("▎ ~/projects…", "12", 17)),
         ],
     );
 
@@ -223,15 +220,12 @@ fn titles_show_kind_and_selection_position() {
         |title: &str| format!("{title}{}", "─".repeat(78 - title.chars().count()));
 
     let (buf, _) = draw(&history("", history_rows(), 1, 3), 80, 12);
-    assert_eq!(
-        cells(&buf, 0, 1, 79),
-        title_and_dashes(" History (Ctrl-R) — 2/3 ")
-    );
+    assert_eq!(cells(&buf, 0, 1, 79), title_and_dashes(" ↺ History 2/3 "));
 
     let (buf, _) = draw(&directory("", directory_rows(), 0, 3), 80, 12);
     assert_eq!(
         cells(&buf, 0, 1, 79),
-        title_and_dashes(" Directories (Alt-C) — 1/3 ")
+        title_and_dashes(" ▸ Directories 1/3 ")
     );
 }
 
@@ -295,16 +289,16 @@ fn empty_hint_replaces_no_matches_when_present() {
 
 #[test]
 fn wide_characters_truncate_without_overflowing() {
-    // Inner width 18: the marker takes 2 cells, the secondary "0" and its gap take 3,
-    // so the primary gets 11 cells. "ls " is 3 cells, each kanji is 2, and the cut
-    // at the 12th cell keeps "ls 日本語の" (11 cells) plus the ellipsis.
+    // Inner width 18: the gutter takes 2 cells and the right pad 1, the secondary "0"
+    // and its gap take 3, so the primary gets 12 cells. "ls " is 3 cells, each kanji
+    // is 2, and the cut keeps "ls 日本語の" (11 cells) plus the ellipsis.
     let rows = vec![row("ls 日本語のファイル一覧.txt", Some("0"), true)];
     let overlay = history("ls", rows, 0, 1);
 
     let (buf, _) = draw(&overlay, 20, 4);
     assert_inner(
         &inner_lines(&buf),
-        &[(0, "? ls".to_owned()), (1, "▸ ls 日本語の…   0".to_owned())],
+        &[(0, "? ls".to_owned()), (1, "▎ ls 日本語の…  0".to_owned())],
     );
 }
 
@@ -332,7 +326,7 @@ fn long_query_shows_its_end_with_cursor_last_in_bar() {
         &inner_lines(&buf),
         &[
             (0, "? klmnopqrstuvwxyz".to_owned()),
-            (1, justified("▸ git sta…", "exit 0", 18)),
+            (1, "▎ git status".to_owned()),
         ],
     );
     assert_eq!(cursor, Position::new(18, 1));

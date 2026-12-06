@@ -8,6 +8,7 @@ mod editor;
 mod info;
 mod menu;
 mod recall;
+pub(crate) mod row;
 mod status;
 mod text;
 

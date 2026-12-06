@@ -1,10 +1,11 @@
 //! Interactive search overlays for Atuin history (`Ctrl-R`), Zoxide directories
 //! (`Alt-C`), files (`Ctrl-T`), and themes (`F2`).
 //!
-//! An overlay is a rounded box. Its title shows the selection position, the first
-//! inner row holds the query with the cursor at its end, and the result rows follow.
-//! Every part clamps to the rectangle it receives, so the overlay stays readable in
-//! very small viewports.
+//! An overlay is a rounded box. Its top border carries the kind's icon, name, and
+//! live count plus status badges (`scanning…`, `capped`, `3 marked`); its bottom
+//! border carries the key hints. The first inner row holds the query with the
+//! cursor at its end, and the result rows follow. Every part clamps to the
+//! rectangle it receives, so the overlay stays readable in very small viewports.
 
 mod rows;
 mod text;
@@ -13,8 +14,9 @@ use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType};
-use zdeck_core::{OverlayKind, OverlayView, Role};
+use zdeck_core::{OverlayKind, OverlayView, Role, StyledSpan};
 
+use crate::icons::Glyph;
 use crate::theme::Theme;
 use text::{clean, tail_fit, text_width};
 
@@ -24,27 +26,21 @@ const HISTORY_PROMPT: &str = "? ";
 const DIRECTORY_PROMPT: &str = "> ";
 /// Message shown in place of the rows when nothing matches.
 const EMPTY_MESSAGE: &str = "No matches";
+/// Separator between title badges.
+const BADGE_SEPARATOR: &str = " · ";
 
-/// Minimum box width required to display the key-hint footer on the bottom border.
-const MIN_FOOTER_WIDTH: u16 = 38;
-/// Subtle key hint shown on the overlay's bottom border.
-const OVERLAY_FOOTER: &str = " ⏎ select · ↑↓ move · Esc cancel ";
-
-/// Renders an active history or directory search overlay into `area`.
+/// Renders an active search overlay into `area`.
 pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, overlay: &OverlayView, theme: &Theme) {
     if area.width == 0 || area.height == 0 {
         return;
     }
 
-    let title = Line::from(Span::styled(title(overlay), theme.style(Role::MenuBorder)));
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme.style(Role::MenuBorder))
-        .title(title);
-    if area.width >= MIN_FOOTER_WIDTH {
-        block = block.title_bottom(
-            Line::from(Span::styled(OVERLAY_FOOTER, theme.style(Role::MenuBorder))).right_aligned(),
-        );
+        .title(title_line(overlay, area.width, theme));
+    if let Some(footer) = footer_line(overlay, area.width, theme) {
+        block = block.title_bottom(footer.right_aligned());
     }
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -64,27 +60,111 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, overlay: &OverlayView, 
         return;
     }
     if overlay.rows.is_empty() {
-        let message = overlay.empty_hint.as_deref().unwrap_or(EMPTY_MESSAGE);
+        let message = if overlay.loading && overlay.empty_hint.is_none() {
+            "Scanning…"
+        } else {
+            overlay.empty_hint.as_deref().unwrap_or(EMPTY_MESSAGE)
+        };
         render_empty(frame, list_area, message, theme);
     } else {
         rows::render_rows(frame.buffer_mut(), list_area, overlay, theme);
     }
 }
 
-/// Builds the border title, such as ` History (Ctrl-R) — 2/9 `.
-fn title(overlay: &OverlayView) -> String {
-    let (name, shortcut) = match overlay.kind {
-        OverlayKind::History => ("History", "Ctrl-R"),
-        OverlayKind::Directory => ("Directories", "Alt-C"),
-        OverlayKind::Files => ("Files", "Ctrl-T"),
-        OverlayKind::Themes => ("Themes", "F2"),
-    };
+/// Display name and icon of each overlay kind.
+const fn kind_label(kind: OverlayKind) -> (&'static str, Glyph) {
+    match kind {
+        OverlayKind::History => ("History", Glyph::History),
+        OverlayKind::Directory => ("Directories", Glyph::Dir),
+        OverlayKind::Files => ("Files", Glyph::File),
+        OverlayKind::Themes => ("Themes", Glyph::Theme),
+    }
+}
+
+fn title_line(overlay: &OverlayView, width: u16, theme: &Theme) -> Line<'static> {
+    Line::from(
+        title_spans(overlay, width, theme)
+            .into_iter()
+            .map(|span| Span::styled(span.text, theme.style(span.role)))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Builds the border title, such as ` ↺ History 2/9 · scanning… `.
+///
+/// Badges that do not fit in a `width`-cell box are dropped, least important first.
+fn title_spans(overlay: &OverlayView, width: u16, theme: &Theme) -> Vec<StyledSpan> {
+    let (name, glyph) = kind_label(overlay.kind);
     let position = if overlay.total_count == 0 {
         0
     } else {
         overlay.selected.saturating_add(1)
     };
-    format!(" {name} ({shortcut}) — {position}/{} ", overlay.total_count)
+    let mut spans = vec![
+        StyledSpan::new(" ", Role::MenuBorder),
+        StyledSpan::new(theme.glyph(glyph), Role::SelectionAccent),
+        StyledSpan::new(format!(" {name} "), Role::MenuHeader),
+        StyledSpan::new(
+            format!("{position}/{}", overlay.total_count),
+            Role::MenuDescription,
+        ),
+    ];
+
+    // Most important first: marks are user state, `capped` explains a short list.
+    let mut badges = Vec::new();
+    if overlay.marked_count > 0 {
+        badges.push(StyledSpan::new(
+            format!("{} marked", overlay.marked_count),
+            Role::OverlayMark,
+        ));
+    }
+    if overlay.truncated {
+        badges.push(StyledSpan::new("capped", Role::StatusBadge));
+    }
+    if overlay.loading {
+        badges.push(StyledSpan::new("scanning…", Role::Dimmed));
+    }
+    let room = width.saturating_sub(4);
+    let mut used = spans
+        .iter()
+        .fold(0_u16, |acc, span| {
+            acc.saturating_add(text_width(&span.text))
+        })
+        .saturating_add(1);
+    for badge in badges {
+        let needed = text_width(BADGE_SEPARATOR).saturating_add(text_width(&badge.text));
+        if used.saturating_add(needed) > room {
+            break;
+        }
+        used = used.saturating_add(needed);
+        spans.push(StyledSpan::new(BADGE_SEPARATOR, Role::MenuBorder));
+        spans.push(badge);
+    }
+    spans.push(StyledSpan::new(" ", Role::MenuBorder));
+    spans
+}
+
+/// Default key hints per kind, used when the view supplies none.
+const fn default_hint(kind: OverlayKind) -> &'static str {
+    match kind {
+        OverlayKind::History => "Enter edit · Up/Down navigate · Esc cancel",
+        OverlayKind::Directory => "Enter cd · Up/Down navigate · Esc cancel",
+        OverlayKind::Files => "Enter insert · Tab mark · Esc cancel",
+        OverlayKind::Themes => "Enter apply · Up/Down preview · Esc revert",
+    }
+}
+
+/// The key-hint footer with a blank on each side, or `None` when it does not
+/// fit with at least two border cells left on each end.
+fn footer_line(overlay: &OverlayView, width: u16, theme: &Theme) -> Option<Line<'static>> {
+    let hint = overlay
+        .footer_hint
+        .as_deref()
+        .filter(|hint| !hint.is_empty())
+        .unwrap_or_else(|| default_hint(overlay.kind));
+    let text = format!(" {} ", clean(hint));
+    (text_width(&text).saturating_add(4) <= width)
+        .then(|| Line::from(Span::styled(text, theme.style(Role::MenuBorder))))
 }
 
 /// Draws the prompt and query on `area`'s single row and places the cursor after the query.

@@ -1,16 +1,15 @@
 //! Multiline syntax-highlighted editor with prompt glyphs, ghost text, and cursor placement.
+//!
+//! The prompt and continuation glyphs come from the theme's icon mode; both are
+//! always two cells wide, so the cursor column never shifts between modes.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use zdeck_core::{EditorView, Role};
 
 use super::text::{draw_spans, span, text_width};
+use crate::icons::Glyph;
 use crate::theme::Theme;
-
-/// Prompt glyph drawn on the first editor line.
-const PROMPT: &str = "❯ ";
-/// Continuation glyph used when the view supplies no continuation prefix.
-const DEFAULT_CONTINUATION: &str = "· ";
 
 /// Renders `editor` into `area`, scrolling so the cursor row stays visible.
 ///
@@ -34,7 +33,7 @@ pub fn render_editor(frame: &mut Frame<'_>, area: Rect, editor: &EditorView, the
         let y = area
             .y
             .saturating_add(u16::try_from(offset).unwrap_or(u16::MAX));
-        let (prefix, role) = prefix_for(editor, index);
+        let (prefix, role) = prefix_for(editor, index, theme);
         let mut spans = vec![span(prefix, role)];
         if let Some(line) = editor.lines.get(index) {
             spans.extend(line.spans.iter().cloned());
@@ -47,7 +46,7 @@ pub fn render_editor(frame: &mut Frame<'_>, area: Rect, editor: &EditorView, the
         draw_spans(frame.buffer_mut(), area.x, y, &spans, area.width, theme);
     }
 
-    let (cursor_prefix, _) = prefix_for(editor, cursor_row);
+    let (cursor_prefix, _) = prefix_for(editor, cursor_row, theme);
     let cursor_offset = u16::try_from(cursor_row.saturating_sub(top)).unwrap_or(u16::MAX);
     let cursor_x = area
         .x
@@ -62,17 +61,17 @@ pub fn render_editor(frame: &mut Frame<'_>, area: Rect, editor: &EditorView, the
 }
 
 /// The prompt or continuation prefix for a line, with its role.
-fn prefix_for(editor: &EditorView, index: usize) -> (String, Role) {
+fn prefix_for(editor: &EditorView, index: usize, theme: &Theme) -> (String, Role) {
     if index == 0 {
         let role = if editor.prompt_error {
             Role::PromptSymbolError
         } else {
             Role::PromptSymbol
         };
-        return (PROMPT.to_owned(), role);
+        return (theme.glyph(Glyph::Prompt).to_owned(), role);
     }
     let prefix = if editor.continuation_prefix.is_empty() {
-        DEFAULT_CONTINUATION
+        theme.glyph(Glyph::Continuation)
     } else {
         editor.continuation_prefix.as_str()
     };
