@@ -11,13 +11,14 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use zdeck_core::{Generation, Seq, ShellFrame, ShellMeta, ShellRequest};
+use zdeck_core::{Generation, Seq, ShellFrame, ShellMeta, ShellNames, ShellRequest};
 use zdeck_shell::RPC_TRIGGER;
 use zdeck_shell::codec::{CodecError, decode_frame, encode_request};
 use zdeck_shell::runtime::RuntimeDir;
@@ -493,6 +494,55 @@ fn names_stamp_changes_when_aliases_change() {
     assert_eq!(same.names_stamp, boot.names_stamp);
     let (_, _, changed) = shell.run("alias zz=ls");
     assert!(changed.names_stamp > boot.names_stamp);
+}
+
+fn names(shell: &mut Shell) -> ShellNames {
+    shell.request(&ShellRequest::Names);
+    match shell.frame() {
+        ShellFrame::Names(names) => names,
+        other => panic!("expected names frame, got {other:?}"),
+    }
+}
+
+#[test]
+fn names_lists_external_commands_from_path() {
+    let (mut shell, _) = Shell::boot(no_user_files);
+    let names = names(&mut shell);
+    assert!(
+        names.commands.iter().any(|c| c == "sh"),
+        "{:?}",
+        names.commands
+    );
+    assert!(names.commands.iter().any(|c| c == "ls"));
+    assert!(names.commands.len() <= zdeck_shell::script::MAX_COMMANDS);
+}
+
+#[test]
+fn names_stamp_and_commands_follow_path_changes() {
+    let (mut shell, boot) = Shell::boot(|home| {
+        let bin = home.join("zbin");
+        fs::create_dir(&bin).unwrap();
+        let tool = bin.join("zdeck-probe-tool");
+        fs::write(&tool, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        None
+    });
+    assert!(
+        !names(&mut shell)
+            .commands
+            .iter()
+            .any(|c| c == "zdeck-probe-tool")
+    );
+    let (_, _, changed) = shell.run("PATH=$HOME/zbin:$PATH");
+    assert!(changed.names_stamp > boot.names_stamp);
+    let (_, _, same) = shell.run("true");
+    assert_eq!(same.names_stamp, changed.names_stamp);
+    assert!(
+        names(&mut shell)
+            .commands
+            .iter()
+            .any(|c| c == "zdeck-probe-tool")
+    );
 }
 
 #[test]
