@@ -5,7 +5,8 @@ use std::io;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
 
-use rustix::fs::{CWD, FileType, Mode, mknodat};
+use nix::sys::stat::Mode;
+use nix::unistd::mkfifo;
 
 /// Permission bits applied to every FIFO: owner read/write only.
 const FIFO_MODE: u32 = 0o600;
@@ -34,7 +35,7 @@ const FIFO_MODE: u32 = 0o600;
 /// Returns an `io::Error` if the FIFO cannot be created (for example when `path` already
 /// exists) or its permissions cannot be set.
 pub fn create_fifo(path: &Path) -> io::Result<()> {
-    mknodat(CWD, path, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0)?;
+    mkfifo(path, Mode::S_IRUSR | Mode::S_IWUSR).map_err(io::Error::from)?;
     std::fs::set_permissions(path, Permissions::from_mode(FIFO_MODE))
 }
 

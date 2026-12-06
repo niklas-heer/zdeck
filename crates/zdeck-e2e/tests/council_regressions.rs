@@ -353,11 +353,21 @@ fn zsh_histfile_seeds_up_arrow_history() {
             )
             .file(".zsh_history", "echo from_histfile_seed\n"),
     );
-    s.send_bytes(UP).unwrap();
-    s.wait_until("history recall", T, |s| {
-        cursor_row(s) == "\u{276f} echo from_histfile_seed"
-    })
-    .unwrap();
+    // `ShellRequest::History` runs asynchronously right after the initial
+    // prompt opens, so retry `Up` until the seeded history reply lands.
+    let deadline = std::time::Instant::now() + T;
+    loop {
+        if cursor_row(&s) == "\u{276f} echo from_histfile_seed" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for history recall:\n{}",
+            s.screen_text()
+        );
+        s.send_bytes(UP).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+    }
     run(&s, "");
     assert!(has_line(&s, "from_histfile_seed"), "{}", s.history_text());
 }

@@ -106,6 +106,7 @@ else
 fi
 unset ZDECK_USER_ZDOTDIR
 typeset -g POWERLEVEL9K_INSTANT_PROMPT=off
+typeset -g skip_global_compinit=1
 ",
     );
     out.push_str(RESTORE_USER_ZDOTDIR);

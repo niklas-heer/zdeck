@@ -8,6 +8,7 @@ rust-version.workspace = true
 description = "Unix PTY host, raw-mode terminal guard, FIFOs, and signal handling for zdeck"
 
 [dependencies]
+nix.workspace = true
 portable-pty.workspace = true
 rustix.workspace = true
 signal-hook.workspace = true
