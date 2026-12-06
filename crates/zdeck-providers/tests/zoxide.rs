@@ -49,12 +49,16 @@ fn directory_arg_request(current_word: &str) -> QueryRequest {
 
 /// Writes an executable shell script that `exec`s `body`, so the script is
 /// replaced by the target process and killing it leaves no orphaned pipe holder.
+/// Writes to a sibling temporary path and atomically renames it so parallel
+/// test threads cannot race with `ETXTBSY`.
 fn write_fake_zoxide(dir: &Path, body: &str) -> io::Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 
+    let tmp = dir.join("fake-zoxide.tmp");
     let path = dir.join("fake-zoxide");
-    fs::write(&path, format!("#!/bin/sh\nexec {body}\n"))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+    fs::write(&tmp, format!("#!/bin/sh\nexec {body}\n"))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+    fs::rename(&tmp, &path)?;
     Ok(path)
 }
 

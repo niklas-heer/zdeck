@@ -60,18 +60,20 @@ What `Up` and `Down` do depends on the state of the prompt. `Ctrl-P` and `Ctrl-N
 
 | State | `Up` | `Down` |
 | --- | --- | --- |
-| Completion menu open | Select the previous row. With no row selected, select the last row. | Select the next row. With no row selected, select the first row. |
+| Completion menu open with a selected row | Select the previous row | Select the next row |
+| Completion menu open with no selected row | Previous history entry (or move up in a multiline buffer) | Enter the menu and select the first row |
 | Buffer has more than one line | Move the cursor up one line | Move the cursor down one line |
 | Otherwise | Previous history entry | Next history entry |
 
-The menu can be open without a selected row. This happens when suggestions appear while you type. In that state, `Up` selects a menu row and does not reach history. Press `Esc` to close the menu. After that, `Up` moves through history.
+When suggestions pop up automatically while you type, no row is selected yet. `Up` stays bound to history so you can recall commands immediately, while `Down` or `Tab` enters the menu.
 
 ### Editing text
 
 | Key | Action |
 | --- | --- |
 | `Backspace`, `Ctrl-H` | Delete the character before the cursor. |
-| `Delete`, `Ctrl-D` | Delete the character at the cursor. On an empty line, nothing happens. `Ctrl-D` does not exit `zdeck`. Type `exit` to end the session. |
+| `Delete` | Delete the character at the cursor. |
+| `Ctrl-D` | Delete the character at the cursor, or submit `exit` when the prompt is empty. |
 | `Ctrl-W` | Delete the word before the cursor. |
 | `Alt-Backspace` | Delete one path segment before the cursor. |
 | `Ctrl-K` | Cut from the cursor to the end of the line. |
@@ -98,7 +100,7 @@ The menu can be open without a selected row. This happens when suggestions appea
 | --- | --- |
 | `Tab` | Start completion when the menu is closed. When it is open, insert the shared prefix, accept the only match, or select the next row. |
 | `Shift-Tab` | Start completion when the menu is closed. When it is open, select the previous row. |
-| `Up`, `Ctrl-P` | Previous row. With no row selected, select the last row. |
+| `Up`, `Ctrl-P` | Select the previous row when a row is already selected; otherwise move through history (or up in a multiline buffer). |
 | `Down`, `Ctrl-N` | Next row. With no row selected, select the first row. |
 | `PageUp` | Move up one page of rows. |
 | `PageDown` | Move down one page of rows. |

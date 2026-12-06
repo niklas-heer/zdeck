@@ -34,7 +34,8 @@ To read a different file, start `zdeck` with `--config <path>`. That path replac
 | `max_menu_rows` | integer | `8` | `1` to `30` | Most completion rows visible at once. |
 | `max_editor_lines` | integer | `8` | `1` to `24` | Most editor lines visible before the editor scrolls. |
 | `duration_threshold_ms` | integer | `2000` | Any value from `0` up | Show the duration badge only for commands that take at least this long. |
-| `boot_timeout_ms` | integer | `5000` | `500` to `30000` | How long to wait for Zsh to finish starting. If Zsh is not ready in time, `zdeck` passes every key straight to Zsh for the rest of the session. |
+| `boot_timeout_ms` | integer | `5000` | `500` to `30000` | How long to wait for Zsh to finish starting. If Zsh is not ready in time, `zdeck` falls back to transparent passthrough until an authenticated bridge finishes starting. |
+| `cursor_query_timeout_ms` | integer | `800` | `100` to `5000` | How long to wait for the terminal's `CSI 6n` cursor position reply before falling back to the bottom row. |
 | `completion_debounce_ms` | integer | `40` | `0` to `1000` | Wait this long after a keystroke before asking for completions. |
 
 Numbers outside a range are moved to the nearest limit. For example, `max_menu_rows = 100` becomes `30`.
@@ -48,14 +49,9 @@ max_menu_rows = 10
 max_editor_lines = 6
 duration_threshold_ms = 1000
 boot_timeout_ms = 5000
+cursor_query_timeout_ms = 800
 completion_debounce_ms = 60
 ```
-
-### Cursor position timeout
-
-`zdeck` asks the terminal for the cursor position (a `CSI 6n` query) and waits for the reply. It waits 800 ms. If the reply does not arrive in time, `zdeck` stops waiting and continues with the prompt at the bottom row.
-
-This value is built into `zdeck`. It is not a `config.toml` key, so the file cannot change it.
 
 ## Themes
 

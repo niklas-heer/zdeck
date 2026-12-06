@@ -337,13 +337,24 @@ fn missing_and_late_dsr_replies_still_reach_prompt() {
 }
 
 #[test]
-fn boot_timeout_degrades_and_stays_transparent() {
+fn boot_timeout_degrades_and_recovers_on_authenticated_end() {
+    // When a slow `.zshrc` triggers the boot timeout, the deck degrades cleanly
+    // and then recovers into Prompt once the authenticated bridge finishes booting.
     let config = ScenarioConfig {
         late_boot: true,
         ..ScenarioConfig::default()
     };
     let out = run_targeted(&config, &[Action::Type("echo hi\r".into())]);
-    assert_eq!(out.world.deck.mode(), Mode::Degraded);
+    assert_eq!(out.world.deck.mode(), Mode::Prompt);
+
+    // When no authenticated bridge ever arrives, the deck stays Degraded and
+    // forwards input transparently.
+    let mut world = SimWorld::new(99, Size::default());
+    let mut checker = InvariantChecker::new(&world);
+    world.stdin(b"hello");
+    world.advance_time(Micros::from_secs(6));
+    checker.observe(&world).unwrap();
+    assert_eq!(world.deck.mode(), Mode::Degraded);
 }
 
 #[test]
