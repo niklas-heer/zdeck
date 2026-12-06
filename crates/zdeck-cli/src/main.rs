@@ -11,6 +11,7 @@ mod settings;
 mod theme_watch;
 
 use std::fmt::Write as _;
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -24,7 +25,8 @@ zdeck - a flight deck for Zsh
 Usage:
   zdeck [options]             Start an interactive session wrapping a persistent Zsh
   zdeck doctor [--json]       Check the environment and optional integrations
-  zdeck themes                List the built-in color themes
+  zdeck settings              Change theme, icons, keys, and abbreviations interactively
+  zdeck themes                List color themes with swatches (plain names when piped)
   zdeck version               Print the version
   zdeck help                  Print this help
 
@@ -38,16 +40,15 @@ Options:
   -h, --help                  Print this help
 
 Examples:
+  zdeck settings              Pick a theme with a live preview and save it
   zdeck --theme tokyo-night   Try a built-in theme without editing the config
   zdeck --theme ./mine.toml   Use a custom theme file
   zdeck doctor --json         Print a machine-readable environment report
 
 Config lives in $XDG_CONFIG_HOME/zdeck/config.toml (default ~/.config/zdeck/config.toml).
-Set NO_COLOR to turn colors off, whatever the theme.
+The default theme, auto, follows Omarchy's colors.toml when present, else your terminal.
+Press F2 in a session to switch themes live. Set NO_COLOR to turn colors off.
 ";
-
-/// Column width for theme names in `zdeck themes`.
-const THEME_NAME_WIDTH: usize = 18;
 
 /// Exit status for command-line usage errors.
 const USAGE_ERROR: u8 = 2;
@@ -64,6 +65,11 @@ enum Command {
     },
     /// List the built-in themes.
     Themes,
+    /// Interactive settings screen.
+    Settings {
+        /// Config file to edit instead of the default.
+        config_path: Option<PathBuf>,
+    },
     /// Print the version.
     Version,
     /// Print usage help.
@@ -83,12 +89,20 @@ fn main() -> ExitCode {
         Ok(Command::Doctor { json }) => doctor::run_doctor_with_args(json),
         Ok(Command::Themes) => {
             let config_path = config::FileConfig::default_path();
-            print!(
-                "{}",
-                themes_listing(config_path.as_deref(), config::no_color_requested())
-            );
+            let (file_config, _) = config::FileConfig::load_default();
+            let listing = ThemesListing {
+                config_path: config_path.as_deref(),
+                style: ListingStyle::detect(
+                    std::io::stdout().is_terminal(),
+                    config::no_color_requested(),
+                ),
+                omarchy_available: config::omarchy_available(),
+                active: file_config.theme_spec(),
+            };
+            print!("{}", listing.render());
             ExitCode::SUCCESS
         }
+        Ok(Command::Settings { config_path }) => settings::run(config_path),
         Ok(Command::Version) => {
             println!("zdeck {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -114,6 +128,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         match arg {
             "doctor" if at_start => return parse_doctor(iter),
             "themes" if at_start => return no_more(iter, Command::Themes),
+            "settings" if at_start => return parse_settings(iter),
             "version" if at_start => return no_more(iter, Command::Version),
             "help" if at_start => return no_more(iter, Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
@@ -151,6 +166,21 @@ fn parse_doctor<'a>(rest: impl Iterator<Item = &'a str>) -> Result<Command, Stri
         }
     }
     Ok(Command::Doctor { json })
+}
+
+/// Parses the arguments after `settings`.
+fn parse_settings<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
+    let mut config_path = None;
+    while let Some(arg) = rest.next() {
+        if arg == "--config" {
+            config_path = Some(path_value("--config", rest.next())?);
+        } else if let Some(value) = arg.strip_prefix("--config=") {
+            config_path = Some(path_value("--config", Some(value))?);
+        } else {
+            return Err(format!("unknown settings argument '{arg}'"));
+        }
+    }
+    Ok(Command::Settings { config_path })
 }
 
 /// Rejects trailing arguments after a command that takes none.
@@ -206,51 +236,75 @@ fn looks_like_path(spec: &str) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
 }
 
-/// One-line description of a built-in theme preset.
-fn theme_description(name: &str) -> &'static str {
-    match name {
-        "default" => "Your terminal's own ANSI colors (alias: ansi)",
-        "catppuccin-mocha" => "Soft pastels on a dark mocha base",
-        "tokyo-night" => "Cool blues and purples after dark",
-        "gruvbox-dark" => "Warm, retro earth tones on a dark background",
-        _ => "Built-in theme",
+/// How `zdeck themes` presents its list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListingStyle {
+    /// Stdout is not a terminal: plain names only, one per line.
+    Piped,
+    /// A terminal with `NO_COLOR` set: names and hints without colors.
+    Plain,
+    /// A color terminal: swatches, samples, and hints.
+    Color,
+}
+
+impl ListingStyle {
+    /// Chooses the style from whether stdout is a terminal and `NO_COLOR`.
+    const fn detect(tty: bool, no_color: bool) -> Self {
+        match (tty, no_color) {
+            (false, _) => Self::Piped,
+            (true, true) => Self::Plain,
+            (true, false) => Self::Color,
+        }
     }
 }
 
-/// Builds the text printed by `zdeck themes`.
-///
-/// `config_path` is the default config file location, if one can be derived, and
-/// `no_color` reports whether `NO_COLOR` is set.
-fn themes_listing(config_path: Option<&Path>, no_color: bool) -> String {
-    let mut out = String::from("Built-in themes:\n\n");
-    for name in zdeck_tui::Theme::available_presets() {
-        // `ansi` is an alias of `default`; its line already says so.
-        if *name == "ansi" {
-            continue;
-        }
-        // Writing into a `String` cannot fail.
-        let _ = writeln!(
-            out,
-            "  {name:<THEME_NAME_WIDTH$} {}",
-            theme_description(name)
+/// Inputs for the `zdeck themes` output.
+struct ThemesListing<'a> {
+    /// Default config file location, if one can be derived.
+    config_path: Option<&'a Path>,
+    /// Presentation.
+    style: ListingStyle,
+    /// Offer the `omarchy` entry.
+    omarchy_available: bool,
+    /// The configured theme, marked in the list.
+    active: &'a str,
+}
+
+impl ThemesListing<'_> {
+    /// Builds the text printed by `zdeck themes`.
+    ///
+    /// Piped output is one theme name per line, for scripts and fuzzy finders. A
+    /// terminal also gets swatches (unless `NO_COLOR`) and short usage hints.
+    fn render(&self) -> String {
+        let list = zdeck_tui::theme::format_theme_list(
+            self.style == ListingStyle::Color,
+            self.omarchy_available,
+            Some(self.active),
         );
-    }
-    let config = config_path.map_or_else(
-        || "~/.config/zdeck/config.toml".to_owned(),
-        |path| path.display().to_string(),
-    );
-    let _ = write!(
-        out,
-        "\n\
+        if self.style == ListingStyle::Piped {
+            return list;
+        }
+        let config = self.config_path.map_or_else(
+            || "~/.config/zdeck/config.toml".to_owned(),
+            |path| path.display().to_string(),
+        );
+        let mut out = String::from("zdeck themes\n\n");
+        out.push_str(&list);
+        // Writing into a `String` cannot fail.
+        let _ = write!(
+            out,
+            "\n\
+Pick one live:          zdeck settings (or F2 in a session)
 Try one for a session:  zdeck --theme tokyo-night
 Make it the default:    add `theme = \"tokyo-night\"` to {config}
 Use your own theme:     zdeck --theme /path/to/theme.toml
 "
-    );
-    if no_color {
-        out.push_str("\nNO_COLOR is set, so zdeck shows no colors whatever the theme.\n");
+        );
+        if self.style == ListingStyle::Plain {
+            out.push_str("\nNO_COLOR is set, so zdeck shows no colors whatever the theme.\n");
+        }
+        out
     }
-    out
 }
 
 #[cfg(test)]
@@ -306,6 +360,22 @@ mod tests {
             Ok(Command::Doctor { json: true })
         );
         assert_eq!(parse(&["themes"]), Ok(Command::Themes));
+        assert_eq!(
+            parse(&["settings"]),
+            Ok(Command::Settings { config_path: None })
+        );
+        assert_eq!(
+            parse(&["settings", "--config", "/tmp/z.toml"]),
+            Ok(Command::Settings {
+                config_path: Some(PathBuf::from("/tmp/z.toml"))
+            })
+        );
+        assert_eq!(
+            parse(&["settings", "--config=/tmp/z.toml"]),
+            Ok(Command::Settings {
+                config_path: Some(PathBuf::from("/tmp/z.toml"))
+            })
+        );
         assert_eq!(parse(&["version"]), Ok(Command::Version));
         assert_eq!(parse(&["-V"]), Ok(Command::Version));
         assert_eq!(parse(&["--login", "--version"]), Ok(Command::Version));
@@ -322,6 +392,9 @@ mod tests {
         assert!(parse(&["doctor", "--xml"]).is_err());
         assert!(parse(&["version", "extra"]).is_err());
         assert!(parse(&["themes", "--json"]).is_err());
+        assert!(parse(&["settings", "--json"]).is_err());
+        assert!(parse(&["settings", "--config"]).is_err());
+        assert!(parse(&["--login", "settings"]).is_err());
         assert!(parse(&["--theme"]).is_err());
         assert!(parse(&["--theme="]).is_err());
         // Subcommands are only recognized first.
@@ -367,15 +440,42 @@ mod tests {
         assert!(!err.contains("unknown theme"), "{err}");
     }
 
+    fn listing(tty: bool, no_color: bool) -> String {
+        ThemesListing {
+            config_path: Some(Path::new("/cfg/zdeck/config.toml")),
+            style: ListingStyle::detect(tty, no_color),
+            omarchy_available: false,
+            active: "nord",
+        }
+        .render()
+    }
+
     #[test]
-    fn themes_listing_describes_every_preset() {
-        let text = themes_listing(Some(Path::new("/cfg/zdeck/config.toml")), false);
+    fn piped_themes_listing_is_one_name_per_line() {
+        let text = listing(false, false);
+        let names: Vec<&str> = text.lines().collect();
+        assert_eq!(names.first(), Some(&"auto"));
+        for name in zdeck_tui::Theme::available_presets() {
+            assert!(names.contains(name), "missing {name}: {text}");
+        }
+        assert!(!text.contains('\x1b'), "{text}");
+        assert!(!text.contains("--theme"), "{text}");
+    }
+
+    #[test]
+    fn terminal_themes_listing_adds_swatches_and_hints() {
+        let text = listing(true, false);
         for name in zdeck_tui::Theme::available_presets() {
             assert!(text.contains(name), "missing {name}: {text}");
         }
-        assert!(text.contains("--theme"), "{text}");
+        assert!(text.contains("\x1b[38;2;"), "truecolor swatches: {text}");
+        assert!(text.contains("██"), "{text}");
+        assert!(text.contains("zdeck settings"), "{text}");
         assert!(text.contains("/cfg/zdeck/config.toml"), "{text}");
         assert!(!text.contains("NO_COLOR"), "{text}");
-        assert!(themes_listing(None, true).contains("NO_COLOR is set"));
+
+        let plain = listing(true, true);
+        assert!(!plain.contains('\x1b'), "{plain}");
+        assert!(plain.contains("NO_COLOR is set"), "{plain}");
     }
 }

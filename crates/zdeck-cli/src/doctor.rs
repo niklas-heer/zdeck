@@ -1,5 +1,5 @@
 //! `zdeck doctor` environment diagnostics for Zsh, optional helpers, terminal
-//! variables, and the user config file.
+//! variables, the user config file, and the theme and settings it selects.
 //!
 //! `zsh` is required. Its absence makes the report unhealthy and the exit code
 //! non-zero. Every other check is advisory: `ok`, `warn`, or `missing`.
@@ -9,8 +9,12 @@ use std::fmt::Write as _;
 use std::process::{Command, ExitCode, Stdio};
 
 use zdeck_core::DeckConfig;
+use zdeck_tui::icons::IconMode;
+use zdeck_tui::theme::default_omarchy_colors_path;
 
-use crate::config::{FileConfig, no_color_requested};
+use crate::config::{
+    AUTO_THEME, CobraSetting, FileConfig, OMARCHY_THEME, ThemeEnv, no_color_requested,
+};
 
 /// Outcome of one diagnostic check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,60 +277,36 @@ fn runtime_dir_check() -> Check {
     }
 }
 
-/// Reports the user config file, its theme, and the effective settings it produces.
-fn config_checks() -> [Check; 3] {
+/// Reports the user config file, its theme, the v0.2 settings, and the effective
+/// numeric settings it produces.
+fn config_checks() -> Vec<Check> {
     let path = FileConfig::default_path();
     let (config, warning) = FileConfig::load_default();
+    let env = ThemeEnv::detect(config.nerd_font_icons());
 
     let file = match (warning, path) {
-        (Some(warning), _) => Check {
-            name: "config",
-            status: Status::Warn,
-            required: false,
-            detail: warning,
-        },
-        (None, None) => Check {
-            name: "config",
-            status: Status::Missing,
-            required: false,
-            detail: "no $XDG_CONFIG_HOME or $HOME; using defaults".to_owned(),
-        },
-        (None, Some(path)) if path.exists() => Check {
-            name: "config",
-            status: Status::Ok,
-            required: false,
-            detail: path.display().to_string(),
-        },
-        (None, Some(path)) => Check {
-            name: "config",
-            status: Status::Missing,
-            required: false,
-            detail: format!("{} not found; using defaults", path.display()),
-        },
-    };
-
-    let theme = match config.try_resolve_theme() {
-        Ok(_) => Check {
-            name: "theme",
-            status: Status::Ok,
-            required: false,
-            detail: config.theme.clone().unwrap_or_else(|| "default".to_owned()),
-        },
-        Err(err) => Check {
-            name: "theme",
-            status: Status::Warn,
-            required: false,
-            detail: format!("{err}; using default theme"),
-        },
+        (Some(warning), _) => advisory("config", Status::Warn, warning),
+        (None, None) => advisory(
+            "config",
+            Status::Missing,
+            "no $XDG_CONFIG_HOME or $HOME; using defaults".to_owned(),
+        ),
+        (None, Some(path)) if path.exists() => {
+            advisory("config", Status::Ok, path.display().to_string())
+        }
+        (None, Some(path)) => advisory(
+            "config",
+            Status::Missing,
+            format!("{} not found; using defaults", path.display()),
+        ),
     };
 
     let mut deck = DeckConfig::default();
     config.apply_to(&mut deck);
-    let settings = Check {
-        name: "settings",
-        status: Status::Ok,
-        required: false,
-        detail: format!(
+    let settings = advisory(
+        "settings",
+        Status::Ok,
+        format!(
             "menu rows {}, editor lines {}, boot timeout {} ms, debounce {} ms, info panel {}",
             deck.max_menu_rows,
             deck.max_editor_lines,
@@ -334,9 +314,121 @@ fn config_checks() -> [Check; 3] {
             deck.completion_debounce.as_millis(),
             if deck.show_info_panel { "on" } else { "off" },
         ),
-    };
+    );
 
-    [file, theme, settings]
+    vec![
+        file,
+        theme_check(&config, env),
+        advisory(
+            "up_key_mode",
+            Status::Ok,
+            config.up_key_setting().as_str().to_owned(),
+        ),
+        advisory("icons", Status::Ok, icons_detail(&config, env)),
+        advisory("cobra_complete", Status::Ok, cobra_detail(&config)),
+        advisory("abbr", Status::Ok, abbr_detail(config.abbr.len())),
+        settings,
+    ]
+}
+
+/// Builds an advisory (not required) check.
+const fn advisory(name: &'static str, status: Status, detail: String) -> Check {
+    Check {
+        name,
+        status,
+        required: false,
+        detail,
+    }
+}
+
+/// Reports what the theme setting resolves to and whether Omarchy was detected.
+fn theme_check(config: &FileConfig, env: ThemeEnv) -> Check {
+    let spec = config.theme_spec();
+    let omarchy = default_omarchy_colors_path();
+    let downgrade = if env.truecolor || env.no_color {
+        ""
+    } else {
+        "; 256-color fallback (COLORTERM is not truecolor)"
+    };
+    if env.no_color {
+        return advisory(
+            "theme",
+            Status::Ok,
+            format!("{spec}: monochrome because NO_COLOR is set"),
+        );
+    }
+    let follows_omarchy = spec == AUTO_THEME || spec == OMARCHY_THEME;
+    let (status, detail) = match config.try_resolve_theme() {
+        Ok(_) if follows_omarchy => omarchy_detail(spec, omarchy.as_deref()),
+        Ok(theme) => {
+            let flavor = if theme.is_light() { "light" } else { "dark" };
+            let kind = if zdeck_tui::Theme::preset(spec).is_some() {
+                "built-in"
+            } else {
+                "theme file"
+            };
+            (Status::Ok, format!("{spec} ({kind}, {flavor})"))
+        }
+        Err(err) => (Status::Warn, format!("{err}; using terminal colors")),
+    };
+    advisory("theme", status, format!("{detail}{downgrade}"))
+}
+
+/// Describes an `auto` or `omarchy` setting given the detected `colors.toml`.
+fn omarchy_detail(spec: &str, colors: Option<&std::path::Path>) -> (Status, String) {
+    let Some(path) = colors else {
+        return (
+            Status::Ok,
+            format!("{spec}: terminal ANSI colors (no Omarchy colors.toml detected)"),
+        );
+    };
+    match zdeck_tui::theme::omarchy::load_omarchy_theme_from(path) {
+        Ok(_) => (
+            Status::Ok,
+            format!(
+                "{spec}: Omarchy palette from {}, reloads live",
+                path.display()
+            ),
+        ),
+        Err(err) => (
+            Status::Warn,
+            format!("{spec}: Omarchy colors.toml is invalid ({err}); using terminal colors"),
+        ),
+    }
+}
+
+fn icons_detail(config: &FileConfig, env: ThemeEnv) -> String {
+    match (env.icons, config.nerd_font_icons()) {
+        (IconMode::Ascii, true) => {
+            "ascii (Nerd Font requested, but the locale is not UTF-8)".to_owned()
+        }
+        (IconMode::Ascii, false) => "ascii (the locale is not UTF-8)".to_owned(),
+        (IconMode::NerdFont, _) => "nerd font".to_owned(),
+        (IconMode::Unicode, _) => "unicode".to_owned(),
+    }
+}
+
+fn cobra_detail(config: &FileConfig) -> String {
+    match config.cobra_setting() {
+        CobraSetting::Explicit => "explicit (probe trusted Cobra CLIs on Tab)".to_owned(),
+        CobraSetting::Off => "off".to_owned(),
+        CobraSetting::Allowlist => {
+            let names = config.allowlist();
+            if names.is_empty() {
+                "allowlist (empty, so nothing is probed)".to_owned()
+            } else {
+                format!("allowlist ({})", names.join(", "))
+            }
+        }
+    }
+}
+
+fn abbr_detail(count: usize) -> String {
+    match count {
+        0 => "none configured".to_owned(),
+        1 => "1 abbreviation".to_owned(),
+        n => format!("{n} abbreviations"),
+    }
 }
 
 /// Returns a non-empty environment value as UTF-8 text, lossily converted.

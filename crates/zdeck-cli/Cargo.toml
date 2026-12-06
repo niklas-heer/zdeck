@@ -12,6 +12,7 @@ name = "zdeck"
 path = "src/main.rs"
 
 [dependencies]
+ratatui.workspace = true
 serde.workspace = true
 toml.workspace = true
 toml_edit.workspace = true

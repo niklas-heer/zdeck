@@ -5,15 +5,23 @@
 //! A missing file means defaults. A broken file also means defaults, plus a
 //! warning string the caller can show.
 
-use std::ffi::OsString;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use zdeck_core::{DeckConfig, Micros};
+use zdeck_core::{DeckConfig, Micros, UpKeyMode};
+use zdeck_providers::cobra::CobraMode;
 use zdeck_tui::Theme;
+use zdeck_tui::icons::IconMode;
 use zdeck_tui::theme::ThemeError;
+
+/// Theme setting used when `theme` is left out: Omarchy when present, else terminal ANSI.
+pub const AUTO_THEME: &str = "auto";
+/// Theme setting that follows the active Omarchy desktop theme.
+pub const OMARCHY_THEME: &str = "omarchy";
 
 /// Inclusive bounds for `max_menu_rows`.
 const MENU_ROWS_BOUNDS: (u16, u16) = (1, 30);
@@ -33,8 +41,18 @@ const CURSOR_QUERY_TIMEOUT_BOUNDS: (u64, u64) = (100, 5_000);
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct FileConfig {
-    /// Theme preset name, or a path to a TOML theme file.
+    /// `auto` (the default), `omarchy`, a preset name, or a path to a TOML theme file.
     pub theme: Option<String>,
+    /// Behavior of `Up` on a single-line prompt: `search` (default) or `cycle`.
+    pub up_key_mode: Option<UpKeySetting>,
+    /// Use Nerd Font icons (`true`) instead of portable Unicode symbols (default `false`).
+    pub icons: Option<bool>,
+    /// Cobra `__complete` probing: `explicit` (default), `off`, or `allowlist`.
+    pub cobra_complete: Option<CobraSetting>,
+    /// Command names that may be probed when `cobra_complete` is `allowlist` (or unset).
+    pub cobra_allowlist: Option<Vec<String>>,
+    /// Fish-style abbreviations expanded on `Space`, keyed by the typed word.
+    pub abbr: BTreeMap<String, String>,
     /// Whether to display the contextual info panel.
     pub show_info_panel: Option<bool>,
     /// Maximum visible completion menu rows, clamped to `1..=30`.
@@ -50,6 +68,62 @@ pub struct FileConfig {
     /// Timeout in milliseconds for the terminal's cursor position reply, clamped to
     /// `100..=5_000`.
     pub cursor_query_timeout_ms: Option<u64>,
+}
+
+/// `up_key_mode` values accepted in `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpKeySetting {
+    /// `Up` opens the recall list filtered by the current buffer.
+    #[default]
+    Search,
+    /// `Up` cycles through prefix-matching history entries in place.
+    Cycle,
+}
+
+impl UpKeySetting {
+    /// Returns the spelling used in `config.toml`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Search => "search",
+            Self::Cycle => "cycle",
+        }
+    }
+
+    /// Maps the setting onto the deck's [`UpKeyMode`].
+    #[must_use]
+    pub const fn to_mode(self) -> UpKeyMode {
+        match self {
+            Self::Search => UpKeyMode::Search,
+            Self::Cycle => UpKeyMode::Cycle,
+        }
+    }
+}
+
+/// `cobra_complete` values accepted in `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CobraSetting {
+    /// Probe any trusted Cobra binary, on explicit `Tab` only.
+    #[default]
+    Explicit,
+    /// Never probe.
+    Off,
+    /// Probe only the commands listed in `cobra_allowlist`.
+    Allowlist,
+}
+
+impl CobraSetting {
+    /// Returns the spelling used in `config.toml`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Off => "off",
+            Self::Allowlist => "allowlist",
+        }
+    }
 }
 
 /// Reasons a config file cannot be parsed.
@@ -122,6 +196,73 @@ impl FileConfig {
         }
     }
 
+    /// Returns the effective theme setting: the configured value, or [`AUTO_THEME`].
+    #[must_use]
+    pub fn theme_spec(&self) -> &str {
+        self.theme
+            .as_deref()
+            .filter(|spec| !spec.is_empty())
+            .unwrap_or(AUTO_THEME)
+    }
+
+    /// Returns the effective `up_key_mode` setting (default `search`).
+    #[must_use]
+    pub fn up_key_setting(&self) -> UpKeySetting {
+        self.up_key_mode.unwrap_or_default()
+    }
+
+    /// Returns the effective `cobra_complete` setting.
+    ///
+    /// Left unset, a non-empty `cobra_allowlist` selects `allowlist`; otherwise `explicit`.
+    #[must_use]
+    pub fn cobra_setting(&self) -> CobraSetting {
+        self.cobra_complete.unwrap_or_else(|| {
+            if self.allowlist().is_empty() {
+                CobraSetting::Explicit
+            } else {
+                CobraSetting::Allowlist
+            }
+        })
+    }
+
+    /// Maps the Cobra settings onto the provider's [`CobraMode`].
+    #[must_use]
+    pub fn cobra_mode(&self) -> CobraMode {
+        match self.cobra_setting() {
+            CobraSetting::Explicit => CobraMode::Explicit,
+            CobraSetting::Off => CobraMode::Off,
+            CobraSetting::Allowlist => CobraMode::Allowlist(self.allowlist().to_vec()),
+        }
+    }
+
+    /// Returns the configured Cobra allowlist (empty when unset).
+    #[must_use]
+    pub fn allowlist(&self) -> &[String] {
+        self.cobra_allowlist.as_deref().unwrap_or_default()
+    }
+
+    /// Returns whether Nerd Font icons were requested.
+    #[must_use]
+    pub fn nerd_font_icons(&self) -> bool {
+        self.icons.unwrap_or(false)
+    }
+
+    /// Builds the session [`DeckConfig`] from built-in defaults and this file.
+    ///
+    /// Besides [`FileConfig::apply_to`], this fills in the v0.2 defaults (`Up`
+    /// searches history), the abbreviations, the `F2` theme list, and the active
+    /// theme name. `omarchy_available` adds the `omarchy` entry to the picker.
+    #[must_use]
+    pub fn to_deck_config(&self, omarchy_available: bool) -> DeckConfig {
+        let mut config = DeckConfig::default();
+        self.apply_to(&mut config);
+        config.up_key_mode = self.up_key_setting().to_mode();
+        config.abbrs.clone_from(&self.abbr);
+        config.available_themes = Theme::available_theme_entries(omarchy_available);
+        self.theme_spec().clone_into(&mut config.active_theme);
+        config
+    }
+
     /// Applies file configuration overrides onto a [`DeckConfig`].
     ///
     /// Fields left out keep their current value. Numeric fields are clamped again,
@@ -139,6 +280,12 @@ impl FileConfig {
         if let Some(ms) = self.duration_threshold_ms {
             target.duration_threshold_ms = ms;
         }
+        if let Some(mode) = self.up_key_mode {
+            target.up_key_mode = mode.to_mode();
+        }
+        if !self.abbr.is_empty() {
+            target.abbrs.clone_from(&self.abbr);
+        }
         if let Some(ms) = self.boot_timeout_ms {
             target.boot_timeout =
                 Micros::from_millis(ms.clamp(BOOT_TIMEOUT_BOUNDS.0, BOOT_TIMEOUT_BOUNDS.1));
@@ -155,15 +302,6 @@ impl FileConfig {
         }
     }
 
-    /// Resolves the configured theme, honoring `NO_COLOR` first.
-    ///
-    /// Falls back to the default theme when the theme setting is invalid. Use
-    /// [`FileConfig::try_resolve_theme`] to get the error instead.
-    #[must_use]
-    pub fn resolve_theme(&self) -> Theme {
-        Theme::resolve(self.theme.as_deref(), no_color_requested())
-    }
-
     /// Resolves the configured theme, returning an error for an unreadable or
     /// invalid theme file or an unknown preset path.
     ///
@@ -171,7 +309,16 @@ impl FileConfig {
     ///
     /// Returns [`ThemeError`] when the theme setting cannot be read or parsed.
     pub fn try_resolve_theme(&self) -> Result<Theme, ThemeError> {
-        Theme::try_resolve(self.theme.as_deref(), no_color_requested())
+        Theme::try_resolve(Some(self.theme_spec()), no_color_requested())
+    }
+
+    /// Resolves the session theme for `env`: the effective theme setting with
+    /// icons applied and truecolor downgraded when the terminal lacks it.
+    ///
+    /// Falls back to terminal ANSI colors when the setting is invalid.
+    #[must_use]
+    pub fn session_theme(&self, env: ThemeEnv) -> Theme {
+        build_theme(self.theme_spec(), env).unwrap_or_else(|_| env.finish(Theme::default_ansi()))
     }
 
     /// Returns a copy with numeric fields clamped to their documented ranges.
@@ -191,8 +338,125 @@ impl FileConfig {
         self.cursor_query_timeout_ms = self
             .cursor_query_timeout_ms
             .map(|ms| ms.clamp(CURSOR_QUERY_TIMEOUT_BOUNDS.0, CURSOR_QUERY_TIMEOUT_BOUNDS.1));
+        // A Space-triggered abbreviation must be one non-empty word.
+        self.abbr
+            .retain(|name, expansion| is_abbr_name(name) && !expansion.is_empty());
         self
     }
+}
+
+/// Returns `true` when `name` can be typed as one word and expanded on `Space`.
+#[must_use]
+pub fn is_abbr_name(name: &str) -> bool {
+    !name.is_empty() && !name.chars().any(char::is_whitespace)
+}
+
+/// Terminal capabilities and preferences that shape every resolved theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemeEnv {
+    /// `NO_COLOR` is set: every theme becomes monochrome.
+    pub no_color: bool,
+    /// The terminal advertises truecolor (`COLORTERM=truecolor` or `24bit`).
+    pub truecolor: bool,
+    /// Glyph family for prompts, rows, and markers.
+    pub icons: IconMode,
+}
+
+impl ThemeEnv {
+    /// Reads `NO_COLOR`, `COLORTERM`, and the locale from the process environment.
+    ///
+    /// `nerd_font` is the `icons` setting. A non-UTF-8 locale forces ASCII glyphs.
+    #[must_use]
+    pub fn detect(nerd_font: bool) -> Self {
+        let var = std::env::var_os;
+        Self {
+            no_color: no_color_requested(),
+            truecolor: truecolor_from(var("COLORTERM").as_deref()),
+            icons: icon_mode_for(
+                nerd_font,
+                utf8_locale(
+                    var("LC_ALL").as_deref(),
+                    var("LC_CTYPE").as_deref(),
+                    var("LANG").as_deref(),
+                ),
+            ),
+        }
+    }
+
+    /// Applies the glyph family and, without truecolor, the xterm-256 downgrade.
+    #[must_use]
+    pub fn finish(self, theme: Theme) -> Theme {
+        let theme = theme.with_icon_mode(self.icons);
+        if self.truecolor || self.no_color {
+            theme
+        } else {
+            theme.downgrade_256()
+        }
+    }
+
+    /// Returns a copy using `icons` as the glyph family, still honoring the locale.
+    ///
+    /// Used by previews that toggle the `icons` setting live.
+    #[must_use]
+    pub const fn with_nerd_font(self, nerd_font: bool) -> Self {
+        let icons = match (self.icons, nerd_font) {
+            (IconMode::Ascii, _) => IconMode::Ascii,
+            (_, true) => IconMode::NerdFont,
+            (_, false) => IconMode::Unicode,
+        };
+        Self { icons, ..self }
+    }
+}
+
+/// Resolves a theme setting (`auto`, `omarchy`, a preset, or a file) for `env`.
+///
+/// # Errors
+///
+/// Returns [`ThemeError`] when the setting names a missing Omarchy theme or an
+/// unreadable or invalid theme file.
+pub fn build_theme(spec: &str, env: ThemeEnv) -> Result<Theme, ThemeError> {
+    Theme::try_resolve(Some(spec), env.no_color).map(|theme| env.finish(theme))
+}
+
+/// Chooses the glyph family from the `icons` setting and whether the locale is UTF-8.
+#[must_use]
+pub const fn icon_mode_for(nerd_font: bool, utf8: bool) -> IconMode {
+    match (utf8, nerd_font) {
+        (false, _) => IconMode::Ascii,
+        (true, true) => IconMode::NerdFont,
+        (true, false) => IconMode::Unicode,
+    }
+}
+
+/// Returns `true` when `COLORTERM` advertises 24-bit color.
+#[must_use]
+pub fn truecolor_from(colorterm: Option<&OsStr>) -> bool {
+    colorterm.and_then(OsStr::to_str).is_some_and(|value| {
+        value.eq_ignore_ascii_case("truecolor") || value.eq_ignore_ascii_case("24bit")
+    })
+}
+
+/// Returns whether the effective locale uses UTF-8.
+///
+/// The first non-empty of `LC_ALL`, `LC_CTYPE`, and `LANG` decides. With none set,
+/// modern terminals are assumed to be UTF-8.
+#[must_use]
+pub fn utf8_locale(lc_all: Option<&OsStr>, lc_ctype: Option<&OsStr>, lang: Option<&OsStr>) -> bool {
+    let Some(locale) = [lc_all, lc_ctype, lang]
+        .into_iter()
+        .flatten()
+        .find(|value| !value.is_empty())
+    else {
+        return true;
+    };
+    let locale = locale.to_string_lossy().to_ascii_lowercase();
+    locale.contains("utf-8") || locale.contains("utf8")
+}
+
+/// Returns `true` when an Omarchy `colors.toml` is installed.
+#[must_use]
+pub fn omarchy_available() -> bool {
+    zdeck_tui::theme::default_omarchy_colors_path().is_some()
 }
 
 /// Returns `true` when `NO_COLOR` is set to a non-empty value.

@@ -14,11 +14,16 @@ mod doctor;
 
 use std::path::{Path, PathBuf};
 
-use config::{ConfigError, FileConfig, path_from_env};
+use config::{
+    CobraSetting, ConfigError, FileConfig, ThemeEnv, UpKeySetting, build_theme, icon_mode_for,
+    path_from_env, truecolor_from, utf8_locale,
+};
 use doctor::{Check, DoctorReport, Status};
-use std::ffi::OsString;
-use zdeck_core::{DeckConfig, Micros};
+use std::ffi::{OsStr, OsString};
+use zdeck_core::{DeckConfig, Micros, UpKeyMode};
+use zdeck_providers::cobra::CobraMode;
 use zdeck_tui::Theme;
+use zdeck_tui::icons::IconMode;
 
 const FULL_CONFIG: &str = r#"
 theme = "tokyo-night"
@@ -210,18 +215,185 @@ fn valid_file_loads_and_broken_file_warns() {
     assert!(warning.contains("invalid config TOML"));
 }
 
+const TRUECOLOR: ThemeEnv = ThemeEnv {
+    no_color: false,
+    truecolor: true,
+    icons: IconMode::Unicode,
+};
+
 #[test]
 fn theme_resolution_falls_back_for_unknown_file() {
     let config = FileConfig {
         theme: Some("/definitely/not/a/theme.toml".to_owned()),
         ..FileConfig::default()
     };
-    assert!(config.try_resolve_theme().is_err());
-    let expected = Theme::resolve(
-        Some("/definitely/not/a/theme.toml"),
-        config::no_color_requested(),
+    if !config::no_color_requested() {
+        assert!(config.try_resolve_theme().is_err());
+    }
+    assert_eq!(config.session_theme(TRUECOLOR), Theme::default_ansi());
+}
+
+#[test]
+fn v0_2_defaults_apply_when_settings_are_left_out() {
+    let config = FileConfig::from_toml("").expect("empty config");
+    assert_eq!(config.theme_spec(), "auto");
+    assert_eq!(config.up_key_setting(), UpKeySetting::Search);
+    assert!(!config.nerd_font_icons());
+    assert_eq!(config.cobra_setting(), CobraSetting::Explicit);
+    assert_eq!(config.cobra_mode(), CobraMode::Explicit);
+    assert!(config.abbr.is_empty());
+
+    let deck = config.to_deck_config(false);
+    assert_eq!(deck.up_key_mode, UpKeyMode::Search);
+    assert_eq!(deck.active_theme, "auto");
+    let names: Vec<&str> = deck
+        .available_themes
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(names.first(), Some(&"auto"));
+    assert!(!names.contains(&"omarchy"));
+    assert!(names.contains(&"tokyo-night"));
+    assert!(
+        config
+            .to_deck_config(true)
+            .available_themes
+            .iter()
+            .any(|(name, _)| name == "omarchy")
     );
-    assert_eq!(config.resolve_theme(), expected);
+}
+
+#[test]
+fn v0_2_settings_parse_and_reach_the_deck_config() {
+    let config = FileConfig::from_toml(
+        r#"
+theme = "omarchy"
+up_key_mode = "cycle"
+icons = true
+cobra_complete = "off"
+max_menu_rows = 10
+
+[abbr]
+gs = "git status -sb"
+gp = "git push"
+"bad name" = "dropped"
+empty = ""
+"#,
+    )
+    .expect("valid config");
+    assert_eq!(config.theme_spec(), "omarchy");
+    assert_eq!(config.up_key_mode, Some(UpKeySetting::Cycle));
+    assert!(config.nerd_font_icons());
+    assert_eq!(config.cobra_mode(), CobraMode::Off);
+    assert_eq!(config.abbr.len(), 2, "invalid entries are dropped");
+
+    let deck = config.to_deck_config(true);
+    assert_eq!(deck.up_key_mode, UpKeyMode::Cycle);
+    assert_eq!(deck.max_menu_rows, 10);
+    assert_eq!(deck.active_theme, "omarchy");
+    assert_eq!(
+        deck.abbrs.get("gs").map(String::as_str),
+        Some("git status -sb")
+    );
+}
+
+#[test]
+fn cobra_allowlist_selects_allowlist_mode_unless_overridden() {
+    let parse = |source: &str| FileConfig::from_toml(source).expect("valid config");
+    let listed = parse("cobra_allowlist = [\"kubectl\", \"gh\"]");
+    assert_eq!(
+        listed.cobra_mode(),
+        CobraMode::Allowlist(vec!["kubectl".to_owned(), "gh".to_owned()])
+    );
+    let explicit = parse("cobra_complete = \"explicit\"\ncobra_allowlist = [\"gh\"]");
+    assert_eq!(explicit.cobra_mode(), CobraMode::Explicit);
+    let empty = parse("cobra_complete = \"allowlist\"");
+    assert_eq!(empty.cobra_mode(), CobraMode::Allowlist(Vec::new()));
+    assert!(FileConfig::from_toml("cobra_complete = \"sometimes\"").is_err());
+    assert!(FileConfig::from_toml("up_key_mode = \"sideways\"").is_err());
+}
+
+#[test]
+fn v0_1_configs_keep_loading_unchanged() {
+    let config = FileConfig::from_toml(FULL_CONFIG).expect("v0.1 config");
+    assert_eq!(config.theme_spec(), "tokyo-night");
+    assert!(config.up_key_mode.is_none());
+    assert!(config.abbr.is_empty());
+    // Unknown keys from newer or older versions are ignored, not errors.
+    assert!(FileConfig::from_toml("someday = true\n[plugins]\nx = 1\n").is_ok());
+}
+
+#[test]
+fn environment_detection_is_pure_and_conservative() {
+    assert!(truecolor_from(Some(OsStr::new("truecolor"))));
+    assert!(truecolor_from(Some(OsStr::new("24BIT"))));
+    assert!(!truecolor_from(Some(OsStr::new("256color"))));
+    assert!(!truecolor_from(None));
+
+    let utf8 = Some(OsStr::new("en_US.UTF-8"));
+    let latin = Some(OsStr::new("de_DE.ISO-8859-1"));
+    assert!(utf8_locale(None, None, utf8));
+    assert!(!utf8_locale(latin, None, utf8), "LC_ALL wins");
+    assert!(utf8_locale(
+        Some(OsStr::new("")),
+        Some(OsStr::new("C.utf8")),
+        latin
+    ));
+    assert!(!utf8_locale(None, None, Some(OsStr::new("C"))));
+    assert!(utf8_locale(None, None, None), "unset locale assumes UTF-8");
+
+    assert_eq!(icon_mode_for(false, true), IconMode::Unicode);
+    assert_eq!(icon_mode_for(true, true), IconMode::NerdFont);
+    assert_eq!(icon_mode_for(true, false), IconMode::Ascii);
+}
+
+#[test]
+fn session_themes_downgrade_without_truecolor() {
+    let full = build_theme("tokyo-night", TRUECOLOR).expect("preset");
+    assert!(!full.is_ansi256());
+    let limited = ThemeEnv {
+        truecolor: false,
+        ..TRUECOLOR
+    };
+    let downgraded = build_theme("tokyo-night", limited).expect("preset");
+    assert!(downgraded.is_ansi256());
+    let mono = ThemeEnv {
+        no_color: true,
+        truecolor: false,
+        icons: IconMode::NerdFont,
+    };
+    let theme = build_theme("tokyo-night", mono).expect("preset");
+    assert!(theme.is_no_color());
+    assert!(!theme.is_ansi256(), "NO_COLOR is never downgraded");
+    assert_eq!(theme.icon_mode(), IconMode::NerdFont);
+    assert_eq!(
+        TRUECOLOR.with_nerd_font(true).icons,
+        IconMode::NerdFont,
+        "icons toggle live"
+    );
+    let ascii = ThemeEnv {
+        icons: IconMode::Ascii,
+        ..TRUECOLOR
+    };
+    assert_eq!(ascii.with_nerd_font(true).icons, IconMode::Ascii);
+}
+
+#[test]
+fn doctor_reports_the_v0_2_settings() {
+    let report = DoctorReport::collect();
+    for name in [
+        "theme",
+        "up_key_mode",
+        "icons",
+        "cobra_complete",
+        "abbr",
+        "config",
+    ] {
+        assert!(
+            report.checks.iter().any(|check| check.name == name),
+            "missing {name} check"
+        );
+    }
 }
 
 #[test]

@@ -24,10 +24,12 @@ use std::time::{Duration, Instant};
 
 use zdeck_core::term::PtyScanner;
 use zdeck_core::{
-    Deck, DeckConfig, Effect, Event, PresentOp, QueryReply, ShellRequest, SignalKind, Size, TimerId,
+    Deck, Effect, Event, Mode, PresentOp, QueryReply, ShellRequest, SignalKind, Size, TimerId,
 };
 use zdeck_providers::atuin::AtuinProvider;
 use zdeck_providers::carapace::CarapaceProvider;
+use zdeck_providers::cobra::{CobraConfig, CobraProvider};
+use zdeck_providers::files::FileWalkProvider;
 use zdeck_providers::fs::{FilesystemProvider, PathCommandsProvider};
 use zdeck_providers::git::GitProvider;
 use zdeck_providers::pool::ProviderPool;
@@ -38,9 +40,11 @@ use zdeck_pty::host::{PtyHost, SpawnConfig};
 use zdeck_pty::signals::{SignalBridge, ignore_sigtstp};
 use zdeck_shell::codec::{CodecError, decode_frame, encode_request};
 use zdeck_shell::runtime::RuntimeDir;
-use zdeck_tui::Presenter;
+use zdeck_tui::{Presenter, Theme};
 
-use crate::config::FileConfig;
+use crate::config::{self, FileConfig, ThemeEnv};
+use crate::config_write::{ConfigPatch, save_config_updates};
+use crate::theme_watch::{self, LiveTheme, ReloadSource, ThemeReloader};
 
 /// Number of provider worker threads.
 const PROVIDER_WORKERS: usize = 4;
@@ -95,6 +99,8 @@ enum ReactorMsg {
     Event(Event),
     /// The PTY master reached EOF; the main thread reaps the child.
     PtyEof,
+    /// The theme watcher loaded a new valid theme.
+    ThemeReload(ReloadSource, Theme),
 }
 
 /// Generates a fresh 128-bit session nonce as 32 lowercase hex characters.
@@ -171,12 +177,20 @@ fn run(options: &Options) -> io::Result<i32> {
     if let Some(warning) = warning {
         eprintln!("zdeck: config: {warning}");
     }
-    let mut deck_config = DeckConfig::default();
-    file_cfg.apply_to(&mut deck_config);
+    let mut deck_config = file_cfg.to_deck_config(config::omarchy_available());
     deck_config.session_nonce.clone_from(&nonce);
     deck_config.is_ssh = is_ssh_session();
     deck_config.home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
-    let theme = file_cfg.resolve_theme();
+    let env = ThemeEnv::detect(file_cfg.nerd_font_icons());
+    let spec = file_cfg.theme_spec().to_owned();
+    // Take the reload baseline before loading, so a switch in between is not missed.
+    let reloaders =
+        theme_watch::session_reloaders(&spec, zdeck_tui::theme::default_omarchy_current_dir(), env);
+    let theme = file_cfg.session_theme(env);
+    let config_path = options
+        .config_path
+        .clone()
+        .or_else(FileConfig::default_path);
 
     // Create both FIFOs and open our ends read-write before Zsh starts, so neither side
     // ever blocks on open order.
@@ -198,20 +212,33 @@ fn run(options: &Options) -> io::Result<i32> {
     pool.register(Arc::new(ZoxideProvider::new()));
     pool.register(Arc::new(AtuinProvider::new()));
     pool.register(Arc::new(GitProvider::new()));
+    pool.register(Arc::new(FileWalkProvider::new()));
+    pool.register(Arc::new(CobraProvider::with_config(CobraConfig {
+        mode: file_cfg.cobra_mode(),
+        ..CobraConfig::default()
+    })));
     spawn_forwarder("zdeck-providers-fwd", provider_rx, tx.clone(), |reply| {
         ReactorMsg::Event(Event::Query(reply))
     })?;
+    spawn_theme_watcher(reloaders.clone(), tx.clone());
     drop(tx);
 
     let size = session.size;
     let mut reactor = Reactor {
         deck: Deck::new(deck_config, size),
-        presenter: Presenter::new(theme, size),
+        presenter: Presenter::new(theme.clone(), size),
         session,
         req_tx,
         pool,
         timers: Timers::default(),
         exit: ExitWatch::new(Instant::now()),
+        theme: ThemeState {
+            live: LiveTheme::new(spec, theme, env),
+            reloaders,
+            config_path,
+            last_mode: Mode::Booting,
+            redraw: false,
+        },
     };
     // Arm `BOOT_TIMEOUT` at launch rather than on the first event.
     let result = match reactor.start() {
@@ -227,6 +254,44 @@ fn run(options: &Options) -> io::Result<i32> {
     let code = result?;
     cleanup?;
     Ok(code)
+}
+
+/// Starts the background theme watcher, if this platform has one.
+///
+/// Failure is not fatal: prompt-boundary polling still reloads themes.
+fn spawn_theme_watcher(reloaders: Vec<ThemeReloader>, tx: SyncSender<ReactorMsg>) {
+    let _ = theme_watch::spawn_watcher(reloaders, move |source, theme| {
+        tx.send(ReactorMsg::ThemeReload(source, theme)).is_ok()
+    });
+}
+
+/// Persists a committed theme to `config.toml` on a short-lived thread.
+///
+/// Best effort: a read-only or broken config never disturbs the session, and the
+/// reactor never waits on the file system.
+fn persist_theme(path: Option<PathBuf>, name: String) {
+    let Some(path) = path else {
+        return;
+    };
+    let _ = thread::Builder::new()
+        .name("zdeck-config-save".to_owned())
+        .spawn(move || {
+            let _ = save_config_updates(&path, &ConfigPatch::theme(name));
+        });
+}
+
+/// Theme bookkeeping owned by the reactor.
+struct ThemeState {
+    /// Committed theme, previews, and stashed reloads.
+    live: LiveTheme,
+    /// Prompt-boundary pollers (the fallback to the background watcher).
+    reloaders: Vec<ThemeReloader>,
+    /// Config file that `F2` commits are saved to.
+    config_path: Option<PathBuf>,
+    /// Deck mode after the previous batch of effects.
+    last_mode: Mode,
+    /// The presenter theme changed and no draw has shown it yet.
+    redraw: bool,
 }
 
 /// OS-level session resources shared by deck and native mode.
@@ -523,6 +588,7 @@ struct Reactor {
     pool: ProviderPool,
     timers: Timers,
     exit: ExitWatch,
+    theme: ThemeState,
 }
 
 impl Reactor {
@@ -551,7 +617,74 @@ impl Reactor {
                 exit.get_or_insert(code);
             }
         }
+        self.after_effects()?;
         Ok(exit)
+    }
+
+    /// Applies theme work that waits for the prompt, then redraws once if a theme
+    /// change has not been drawn yet. Nothing is drawn outside `Mode::Prompt`, so
+    /// running command output is never touched (I4).
+    fn after_effects(&mut self) -> io::Result<()> {
+        let mode = self.deck.mode();
+        let entered_prompt = mode == Mode::Prompt && self.theme.last_mode != Mode::Prompt;
+        self.theme.last_mode = mode;
+        if entered_prompt {
+            for index in 0..self.theme.reloaders.len() {
+                let Some(reloader) = self.theme.reloaders.get_mut(index) else {
+                    continue;
+                };
+                let source = reloader.target().source();
+                if let Some(theme) = reloader.poll_if_changed() {
+                    self.reload_theme(&source, theme);
+                }
+            }
+            if let Some(theme) = self.theme.live.take_pending() {
+                self.set_theme(theme);
+            }
+        }
+        if self.theme.redraw && mode == Mode::Prompt {
+            self.present(&PresentOp::Draw)?;
+        }
+        Ok(())
+    }
+
+    /// Hands the presenter a new theme and marks it for a redraw.
+    fn set_theme(&mut self, theme: Theme) {
+        if *self.presenter.theme() != theme {
+            self.presenter.set_theme(theme);
+            self.theme.redraw = true;
+        }
+    }
+
+    /// Applies a reloaded theme now (at the prompt) or stashes it for later.
+    fn reload_theme(&mut self, source: &ReloadSource, theme: Theme) {
+        let prompt = self.deck.mode() == Mode::Prompt;
+        if let Some(theme) = self.theme.live.on_reload(source, theme, prompt) {
+            self.set_theme(theme);
+        }
+    }
+
+    /// Executes the `F2` theme picker effects.
+    fn theme_effect(&mut self, effect: Effect) {
+        match effect {
+            Effect::PreviewTheme(name) => {
+                if let Some(theme) = self.theme.live.preview(&name) {
+                    self.set_theme(theme);
+                }
+            }
+            Effect::CommitTheme(name) => {
+                let (theme, persist) = self.theme.live.commit(&name);
+                self.set_theme(theme);
+                if persist {
+                    persist_theme(self.theme.config_path.clone(), name);
+                }
+            }
+            Effect::RevertTheme => {
+                let theme = self.theme.live.revert();
+                self.set_theme(theme);
+            }
+            _ => {}
+        }
     }
 
     fn execute(&mut self, effect: Effect) -> io::Result<Option<i32>> {
@@ -569,8 +702,9 @@ impl Reactor {
             Effect::StartQuery(request) => self.pool.submit(request),
             Effect::CancelQueries { before } => self.pool.cancel_before(before),
             Effect::CancelSource(source) => self.pool.cancel_source(source),
-            // Live theme switching lands with the v0.2 theme engine.
-            Effect::PreviewTheme(_) | Effect::CommitTheme(_) | Effect::RevertTheme => {}
+            Effect::PreviewTheme(_) | Effect::CommitTheme(_) | Effect::RevertTheme => {
+                self.theme_effect(effect);
+            }
             Effect::SetTimer { id, after } => {
                 self.timers
                     .set(id, Instant::now(), Duration::from_micros(after.0));
@@ -582,6 +716,13 @@ impl Reactor {
     }
 
     fn present(&mut self, op: &PresentOp) -> io::Result<()> {
+        if matches!(
+            op,
+            PresentOp::Open { .. } | PresentOp::Draw | PresentOp::Grow { .. }
+        ) && self.deck.mode() == Mode::Prompt
+        {
+            self.theme.redraw = false;
+        }
         self.presenter.set_size(self.deck.size());
         let mut buf = Vec::new();
         self.presenter.apply(op, self.deck.view(), &mut buf)?;
@@ -638,6 +779,11 @@ impl LoopHandler for Reactor {
                 self.dispatch(Event::Pty(bytes))
             }
             ReactorMsg::Event(event) => self.dispatch(event),
+            ReactorMsg::ThemeReload(source, theme) => {
+                self.reload_theme(&source, theme);
+                self.after_effects()?;
+                Ok(None)
+            }
         }
     }
 
@@ -704,7 +850,7 @@ impl LoopHandler for Native {
                 let code = self.exit.take_code().or_else(|| self.session.reap());
                 return Ok(Some(code.unwrap_or(1)));
             }
-            ReactorMsg::Event(_) => {}
+            ReactorMsg::Event(_) | ReactorMsg::ThemeReload(..) => {}
         }
         Ok(None)
     }
