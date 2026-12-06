@@ -8,9 +8,17 @@
 //! final staleness check, so once `cancel_before(g)` returns, no reply with a
 //! generation older than `g` will ever reach the reply channel.
 //!
-//! Git status queries are exempt from `cancel_before`: a keystroke must not
-//! kill the status bar's Git probe. They have their own floor, which only a
-//! newer Git submission raises, so the newest Git query always wins.
+//! Git status queries and `Ctrl-T` file walks are exempt from
+//! `cancel_before`: a keystroke must not kill the status bar's Git probe, and
+//! typing inside the file overlay only filters the walk's results locally.
+//! Each of these sources has its own floor, which only a newer submission for
+//! that source raises, so the newest query of each always wins.
+//! [`ProviderPool::cancel_source`] stops them explicitly, for example when the
+//! file overlay closes.
+//!
+//! Providers run through [`Provider::run_streaming`], so one query may deliver
+//! several replies (the file walk streams batches). Each one passes the same
+//! staleness check under the pool lock before it is sent.
 //!
 //! Subprocess-backed providers should use [`run_subprocess_bounded`] so a
 //! cancelled query also kills and reaps its child process group.
@@ -53,35 +61,47 @@ struct State {
     providers: HashMap<SourceId, Arc<dyn Provider>>,
     queue: VecDeque<QueryRequest>,
     active: Vec<ActiveQuery>,
-    /// Cancellation floor for every source except [`SourceId::Git`].
+    /// Cancellation floor for every source without its own floor.
     min_generation: Generation,
     /// Cancellation floor for [`SourceId::Git`], raised only by newer Git queries.
     git_min_generation: Generation,
+    /// Cancellation floor for [`SourceId::Files`], raised only by newer walks.
+    files_min_generation: Generation,
     next_id: u64,
     shutdown: bool,
 }
 
+/// Returns `true` for sources whose floor [`ProviderPool::cancel_before`] leaves alone.
+const fn has_own_floor(source: SourceId) -> bool {
+    matches!(source, SourceId::Git | SourceId::Files)
+}
+
 impl State {
     /// Oldest generation of `source` that may still produce a reply.
-    fn floor_for(&self, source: SourceId) -> Generation {
-        if source == SourceId::Git {
-            self.git_min_generation
-        } else {
-            self.min_generation
+    const fn floor_for(&self, source: SourceId) -> Generation {
+        match source {
+            SourceId::Git => self.git_min_generation,
+            SourceId::Files => self.files_min_generation,
+            _ => self.min_generation,
         }
     }
 
-    /// Records a new Git query at `generation`, dropping older queued Git
-    /// work and cancelling older Git work in flight.
-    fn supersede_git(&mut self, generation: Generation) {
-        self.git_min_generation = self.git_min_generation.max(generation);
-        let floor = self.git_min_generation;
+    /// Records a new query at `generation` for a source with its own floor,
+    /// dropping older queued work and cancelling older work in flight for it.
+    fn supersede_own(&mut self, source: SourceId, generation: Generation) {
+        let floor = match source {
+            SourceId::Git => &mut self.git_min_generation,
+            SourceId::Files => &mut self.files_min_generation,
+            _ => return,
+        };
+        *floor = (*floor).max(generation);
+        let floor = *floor;
         self.queue
-            .retain(|queued| queued.source != SourceId::Git || queued.generation >= floor);
+            .retain(|queued| queued.source != source || queued.generation >= floor);
         for query in self
             .active
             .iter()
-            .filter(|query| query.source == SourceId::Git && query.generation < floor)
+            .filter(|query| query.source == source && query.generation < floor)
         {
             query.token.cancel();
         }
@@ -125,6 +145,7 @@ impl ProviderPool {
                 active: Vec::new(),
                 min_generation: Generation::default(),
                 git_min_generation: Generation::default(),
+                files_min_generation: Generation::default(),
                 next_id: 0,
                 shutdown: false,
             }),
@@ -160,16 +181,17 @@ impl ProviderPool {
     /// Enqueues a provider query for execution.
     ///
     /// Queries older than their source's cancellation floor are dropped
-    /// silently. A Git query also supersedes older Git queries, which are
-    /// dropped if queued or cancelled if running. Queries for a source without
-    /// a registered provider are answered with [`QueryError::Unavailable`].
+    /// silently. A Git query or file walk also supersedes older queries for
+    /// its source, which are dropped if queued or cancelled if running.
+    /// Queries for a source without a registered provider are answered with
+    /// [`QueryError::Unavailable`].
     pub fn submit(&self, request: QueryRequest) {
         let mut state = self.shared.lock();
         if state.shutdown || request.generation < state.floor_for(request.source) {
             return;
         }
-        if request.source == SourceId::Git {
-            state.supersede_git(request.generation);
+        if has_own_floor(request.source) {
+            state.supersede_own(request.source, request.generation);
         }
         if self.workers.is_empty() {
             let reply = QueryReply {
@@ -185,22 +207,23 @@ impl ProviderPool {
         self.shared.wake.notify_one();
     }
 
-    /// Cancels all queued or active non-Git queries with `generation < before`.
+    /// Cancels all queued or active queries with `generation < before`, except
+    /// Git status queries and file walks.
     ///
     /// The cancellation floor only moves forward. After this returns, no reply
-    /// for a non-Git generation older than the floor is delivered. Git queries
-    /// are left alone; see the module docs.
+    /// for an affected generation older than the floor is delivered. Git and
+    /// file walk queries are left alone; see the module docs.
     pub fn cancel_before(&self, before: Generation) {
         let mut state = self.shared.lock();
         state.min_generation = state.min_generation.max(before);
         let floor = state.min_generation;
         state
             .queue
-            .retain(|request| request.source == SourceId::Git || request.generation >= floor);
+            .retain(|request| has_own_floor(request.source) || request.generation >= floor);
         for query in state
             .active
             .iter()
-            .filter(|query| query.source != SourceId::Git && query.generation < floor)
+            .filter(|query| !has_own_floor(query.source) && query.generation < floor)
         {
             query.token.cancel();
         }
@@ -242,26 +265,29 @@ impl Drop for ProviderPool {
 /// Pulls jobs off the queue and runs them until shutdown.
 fn worker_loop(shared: &Shared) {
     while let Some(job) = next_job(shared) {
-        let outcome = job.provider.as_ref().map_or_else(
-            || {
-                Some(QueryReply {
-                    generation: job.request.generation,
-                    source: job.request.source,
-                    outcome: Err(QueryError::Unavailable),
-                })
-            },
-            |provider| {
-                // A panicking provider must not take its worker thread down.
-                panic::catch_unwind(AssertUnwindSafe(|| provider.run(&job.request, &job.token)))
-                    .ok()
-            },
-        );
-        let reply = outcome.unwrap_or_else(|| QueryReply {
-            generation: job.request.generation,
-            source: job.request.source,
-            outcome: Err(QueryError::Io("provider panicked".into())),
-        });
-        finish(shared, &job, reply);
+        run_job(shared, &job);
+        shared.lock().active.retain(|query| query.id != job.id);
+    }
+}
+
+/// Runs one job, delivering each reply it produces while the job is current.
+fn run_job(shared: &Shared, job: &Job) {
+    let mut emit = |reply: QueryReply| deliver_if_current(shared, job, reply);
+    let error_reply = |error| QueryReply {
+        generation: job.request.generation,
+        source: job.request.source,
+        outcome: Err(error),
+    };
+    let Some(provider) = job.provider.as_ref() else {
+        emit(error_reply(QueryError::Unavailable));
+        return;
+    };
+    // A panicking provider must not take its worker thread down.
+    let finished = panic::catch_unwind(AssertUnwindSafe(|| {
+        provider.run_streaming(&job.request, &job.token, &mut emit);
+    }));
+    if finished.is_err() {
+        emit(error_reply(QueryError::Io("provider panicked".into())));
     }
 }
 
@@ -296,14 +322,13 @@ fn next_job(shared: &Shared) -> Option<Job> {
     })
 }
 
-/// Retires `job` and delivers its reply unless it became stale meanwhile.
+/// Delivers one reply of `job` unless the job became stale or was cancelled.
 #[allow(
     clippy::significant_drop_tightening,
     reason = "the staleness check and the send must happen under one lock"
 )]
-fn finish(shared: &Shared, job: &Job, reply: QueryReply) {
-    let mut state = shared.lock();
-    state.active.retain(|query| query.id != job.id);
+fn deliver_if_current(shared: &Shared, job: &Job, reply: QueryReply) {
+    let state = shared.lock();
     let current = !state.shutdown
         && job.request.generation >= state.floor_for(job.request.source)
         && !job.token.is_cancelled();

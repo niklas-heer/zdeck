@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use rustix::process::Pid;
 use zdeck_core::{
-    Generation, QueryData, QueryError, QueryKind, QueryReply, QueryRequest, SourceId,
+    FileEntry, Generation, QueryData, QueryError, QueryKind, QueryReply, QueryRequest, SourceId,
 };
 use zdeck_providers::pool::{
     ProviderPool, run_subprocess_bounded, run_subprocess_bounded_with_status,
@@ -492,4 +492,162 @@ fn drop_cancels_in_flight_work_and_joins() {
     );
     assert!(gone(pid), "child survived pool drop");
     assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+}
+
+/// Streaming file walk stand-in: emits `batches` one-entry batches, `gap` apart.
+struct Streamer {
+    batches: usize,
+    gap: Duration,
+}
+
+impl Streamer {
+    /// Sleeps for `gap`, returning `false` as soon as `cancel` fires.
+    fn pause(&self, cancel: &CancelToken) -> bool {
+        let deadline = Instant::now() + self.gap;
+        while Instant::now() < deadline {
+            if cancel.is_cancelled() {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        !cancel.is_cancelled()
+    }
+}
+
+impl Provider for Streamer {
+    fn source_id(&self) -> SourceId {
+        SourceId::Files
+    }
+
+    fn run(&self, request: &QueryRequest, _cancel: &CancelToken) -> QueryReply {
+        QueryReply {
+            generation: request.generation,
+            source: SourceId::Files,
+            outcome: Err(QueryError::Unavailable),
+        }
+    }
+
+    fn run_streaming(
+        &self,
+        request: &QueryRequest,
+        cancel: &CancelToken,
+        emit: &mut dyn FnMut(QueryReply),
+    ) {
+        for index in 0..self.batches {
+            if !self.pause(cancel) {
+                emit(QueryReply {
+                    generation: request.generation,
+                    source: SourceId::Files,
+                    outcome: Err(QueryError::Cancelled),
+                });
+                return;
+            }
+            emit(QueryReply {
+                generation: request.generation,
+                source: SourceId::Files,
+                outcome: Ok(QueryData::Files {
+                    entries: vec![FileEntry {
+                        path: format!("f{index}"),
+                        is_dir: false,
+                    }],
+                    done: index + 1 == self.batches,
+                    truncated: false,
+                }),
+            });
+        }
+    }
+}
+
+fn walk(generation: u64) -> QueryRequest {
+    QueryRequest {
+        generation: Generation(generation),
+        source: SourceId::Files,
+        kind: QueryKind::FileWalk {
+            root: "/".into(),
+            limit: 100,
+        },
+    }
+}
+
+const fn is_done(reply: &QueryReply) -> bool {
+    matches!(reply.outcome, Ok(QueryData::Files { done: true, .. }))
+}
+
+#[test]
+fn streaming_provider_delivers_every_batch() {
+    let (tx, rx) = mpsc::channel();
+    let mut pool = ProviderPool::new(1, tx);
+    pool.register(Arc::new(Streamer {
+        batches: 3,
+        gap: Duration::from_millis(5),
+    }));
+
+    pool.submit(walk(1));
+    let replies = collect(&rx, 3, Duration::from_secs(2));
+    assert_eq!(replies.len(), 3, "got {replies:?}");
+    let done: Vec<bool> = replies.iter().map(is_done).collect();
+    assert_eq!(done, vec![false, false, true]);
+    assert!(replies.iter().all(|r| r.generation == Generation(1)));
+    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+}
+
+#[test]
+fn cancel_before_leaves_file_walks_running() {
+    let (tx, rx) = mpsc::channel();
+    let mut pool = ProviderPool::new(1, tx);
+    pool.register(Arc::new(Streamer {
+        batches: 3,
+        gap: Duration::from_millis(30),
+    }));
+
+    pool.submit(walk(1));
+    thread::sleep(Duration::from_millis(10));
+    // Typing inside the `Ctrl-T` overlay bumps the generation mid-walk.
+    pool.cancel_before(Generation(2));
+    pool.cancel_before(Generation(3));
+
+    let replies = collect(&rx, 3, Duration::from_secs(2));
+    assert_eq!(replies.len(), 3, "got {replies:?}");
+    assert!(replies.last().is_some_and(is_done));
+}
+
+#[test]
+fn cancel_source_stops_an_in_flight_file_walk() {
+    let (tx, rx) = mpsc::channel();
+    let mut pool = ProviderPool::new(1, tx);
+    pool.register(Arc::new(Streamer {
+        batches: 10,
+        gap: Duration::from_millis(20),
+    }));
+
+    pool.submit(walk(1));
+    let first = collect(&rx, 1, Duration::from_secs(1));
+    assert_eq!(first.len(), 1, "the walk should start streaming");
+    // The overlay closes.
+    pool.cancel_source(SourceId::Files);
+
+    let rest = collect(&rx, 10, Duration::from_millis(300));
+    assert!(rest.is_empty(), "no batch after cancel_source: {rest:?}");
+}
+
+#[test]
+fn newer_file_walk_supersedes_older_walk() {
+    let (tx, rx) = mpsc::channel();
+    let mut pool = ProviderPool::new(2, tx);
+    pool.register(Arc::new(Streamer {
+        batches: 3,
+        gap: Duration::from_millis(30),
+    }));
+
+    pool.submit(walk(1));
+    thread::sleep(Duration::from_millis(10));
+    // The overlay is reopened before the first walk finished.
+    pool.submit(walk(4));
+    // A late submission for an older walk is ignored.
+    pool.submit(walk(2));
+
+    let replies = collect(&rx, 4, Duration::from_millis(600));
+    assert_eq!(replies.len(), 3, "got {replies:?}");
+    assert!(replies.iter().all(|r| r.generation == Generation(4)));
+    assert!(replies.last().is_some_and(is_done));
 }
