@@ -34,6 +34,13 @@ pub enum ThemeError {
         /// Human-readable explanation.
         reason: String,
     },
+    /// A required color is missing from an Omarchy `colors.toml`.
+    MissingColor {
+        /// The missing key.
+        key: String,
+    },
+    /// The `omarchy` theme was requested but no Omarchy theme is installed.
+    OmarchyNotFound,
     /// The theme file could not be read.
     Io {
         /// Path that was requested.
@@ -55,6 +62,12 @@ impl fmt::Display for ThemeError {
             Self::InvalidStyle { key, reason } => {
                 write!(f, "invalid style for theme role `{key}`: {reason}")
             }
+            Self::MissingColor { key } => write!(f, "Omarchy colors.toml is missing `{key}`"),
+            Self::OmarchyNotFound => write!(
+                f,
+                "no Omarchy theme found (looked for omarchy/current/theme/colors.toml \
+                 under $XDG_STATE_HOME and ~/.local/state)"
+            ),
             Self::Io { path, message } => write!(f, "cannot read theme `{path}`: {message}"),
         }
     }

@@ -1,142 +1,239 @@
-//! Built-in palettes and the role-to-style mapping for each palette and for `NO_COLOR`.
+//! Semantic palettes and the role-to-style mapping for colored and `NO_COLOR` themes.
+//!
+//! A palette never paints a solid background on ordinary roles: terminals such as
+//! Omarchy's rely on translucency, so only the selected menu row gets a soft
+//! `selection` tint.
 
 use ratatui::style::{Color, Modifier, Style};
 use zdeck_core::Role;
 
+use super::derive::{
+    SECONDARY_CONTRAST, TEXT_CONTRAST, blend_rgb, ensure_contrast, is_light_color,
+};
+
+/// Raw colors of a theme as its author wrote them, before contrast derivation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BaseColors {
+    /// Terminal background. Used only as the contrast reference, never painted.
+    pub background: Color,
+    /// Main text color.
+    pub foreground: Color,
+    /// Secondary text such as descriptions and comments.
+    pub muted: Color,
+    /// Errors and invalid commands.
+    pub red: Color,
+    /// Commands and success.
+    pub green: Color,
+    /// Strings and marks.
+    pub yellow: Color,
+    /// Dirty Git state and builtins.
+    pub orange: Color,
+    /// Flags, jobs, and info titles.
+    pub blue: Color,
+    /// Variables, badges, and aliases.
+    pub magenta: Color,
+    /// Paths, subcommands, and the working directory.
+    pub cyan: Color,
+    /// The single accent for the prompt symbol, selection mark, and match highlights.
+    pub accent: Color,
+    /// Selected-row tint; derived from `accent` and `background` when `None`.
+    pub selection: Option<Color>,
+}
+
 /// Semantic color slots that every colored theme fills in.
 ///
-/// `text` is `None` for the terminal's own foreground, so the ANSI theme follows
-/// the user's palette without naming a color.
+/// Optional slots are `None` for the 16-color ANSI theme, which defers to the
+/// terminal's own foreground, background, and reverse video.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Palette {
-    text: Option<Color>,
-    muted: Color,
-    red: Color,
-    green: Color,
-    yellow: Color,
-    blue: Color,
-    magenta: Color,
-    cyan: Color,
-    selected: Style,
+pub struct Palette {
+    /// Main text color, or `None` for the terminal's own foreground.
+    pub foreground: Option<Color>,
+    /// Background the palette was designed for. Contrast reference only; never painted.
+    pub background: Option<Color>,
+    /// Secondary text, lifted to at least 3:1 contrast.
+    pub muted: Color,
+    /// Error hue.
+    pub red: Color,
+    /// Success hue.
+    pub green: Color,
+    /// String hue.
+    pub yellow: Color,
+    /// Warning hue.
+    pub orange: Color,
+    /// Flag hue.
+    pub blue: Color,
+    /// Variable hue.
+    pub magenta: Color,
+    /// Path hue.
+    pub cyan: Color,
+    /// The one cohesive accent color.
+    pub accent: Color,
+    /// Subtle border blended from foreground and background.
+    pub border: Color,
+    /// Faint row or drawer highlight tint.
+    pub surface: Option<Color>,
+    /// Soft full-width selection bar tint.
+    pub selection: Option<Color>,
+    /// Text drawn on top of `selection`.
+    pub selection_text: Option<Color>,
+}
+
+impl Palette {
+    /// Returns `true` when the palette was designed for a light background.
+    #[must_use]
+    pub fn is_light(&self) -> bool {
+        self.background.is_some_and(is_light_color)
+    }
+
+    /// Builds a palette from raw colors, enforcing contrast floors against `background`.
+    ///
+    /// Body text reaches 4.5:1. Muted text, hues, and borders reach 3:1. Colors that
+    /// already pass are kept exactly.
+    #[must_use]
+    pub fn derive(base: &BaseColors) -> Self {
+        let bg = base.background;
+        let floor = |color: Color| ensure_contrast(color, bg, SECONDARY_CONTRAST);
+        let foreground = ensure_contrast(base.foreground, bg, TEXT_CONTRAST);
+        let accent = floor(base.accent);
+        let selection = base.selection.unwrap_or_else(|| blend_rgb(accent, bg, 22));
+        Self {
+            foreground: Some(foreground),
+            background: Some(bg),
+            muted: floor(base.muted),
+            red: floor(base.red),
+            green: floor(base.green),
+            yellow: floor(base.yellow),
+            orange: floor(base.orange),
+            blue: floor(base.blue),
+            magenta: floor(base.magenta),
+            cyan: floor(base.cyan),
+            accent,
+            border: floor(blend_rgb(foreground, bg, 30)),
+            surface: Some(blend_rgb(foreground, bg, 8)),
+            selection: Some(selection),
+            selection_text: Some(ensure_contrast(foreground, selection, TEXT_CONTRAST)),
+        }
+    }
+
+    /// Maps every color slot through `map`, used to downgrade truecolor palettes.
+    #[must_use]
+    pub fn map_colors(&self, map: impl Fn(Color) -> Color) -> Self {
+        Self {
+            foreground: self.foreground.map(&map),
+            background: self.background.map(&map),
+            muted: map(self.muted),
+            red: map(self.red),
+            green: map(self.green),
+            yellow: map(self.yellow),
+            orange: map(self.orange),
+            blue: map(self.blue),
+            magenta: map(self.magenta),
+            cyan: map(self.cyan),
+            accent: map(self.accent),
+            border: map(self.border),
+            surface: self.surface.map(&map),
+            selection: self.selection.map(&map),
+            selection_text: self.selection_text.map(&map),
+        }
+    }
 }
 
 /// The 16 standard ANSI colors, so the terminal's configured palette applies.
 pub(super) const ANSI: Palette = Palette {
-    text: None,
+    foreground: None,
+    background: None,
     muted: Color::DarkGray,
     red: Color::Red,
     green: Color::Green,
     yellow: Color::Yellow,
+    orange: Color::Yellow,
     blue: Color::Blue,
     magenta: Color::Magenta,
     cyan: Color::Cyan,
-    selected: Style::new().add_modifier(Modifier::REVERSED),
+    accent: Color::Cyan,
+    border: Color::DarkGray,
+    surface: None,
+    selection: None,
+    selection_text: None,
 };
 
-/// Catppuccin Mocha truecolor palette.
-pub(super) const CATPPUCCIN_MOCHA: Palette = Palette {
-    text: Some(Color::Rgb(0xcd, 0xd6, 0xf4)),
-    muted: Color::Rgb(0x6c, 0x70, 0x86),
-    red: Color::Rgb(0xf3, 0x8b, 0xa8),
-    green: Color::Rgb(0xa6, 0xe3, 0xa1),
-    yellow: Color::Rgb(0xf9, 0xe2, 0xaf),
-    blue: Color::Rgb(0x89, 0xb4, 0xfa),
-    magenta: Color::Rgb(0xcb, 0xa6, 0xf7),
-    cyan: Color::Rgb(0x89, 0xdc, 0xeb),
-    selected: Style::new()
-        .fg(Color::Rgb(0xcd, 0xd6, 0xf4))
-        .bg(Color::Rgb(0x45, 0x47, 0x5a)),
-};
-
-/// Tokyo Night truecolor palette.
-pub(super) const TOKYO_NIGHT: Palette = Palette {
-    text: Some(Color::Rgb(0xc0, 0xca, 0xf5)),
-    muted: Color::Rgb(0x56, 0x5f, 0x89),
-    red: Color::Rgb(0xf7, 0x76, 0x8e),
-    green: Color::Rgb(0x9e, 0xce, 0x6a),
-    yellow: Color::Rgb(0xe0, 0xaf, 0x68),
-    blue: Color::Rgb(0x7a, 0xa2, 0xf7),
-    magenta: Color::Rgb(0xbb, 0x9a, 0xf7),
-    cyan: Color::Rgb(0x7d, 0xcf, 0xff),
-    selected: Style::new()
-        .fg(Color::Rgb(0xc0, 0xca, 0xf5))
-        .bg(Color::Rgb(0x28, 0x34, 0x57)),
-};
-
-/// Gruvbox Dark truecolor palette.
-pub(super) const GRUVBOX_DARK: Palette = Palette {
-    text: Some(Color::Rgb(0xeb, 0xdb, 0xb2)),
-    muted: Color::Rgb(0x92, 0x83, 0x74),
-    red: Color::Rgb(0xfb, 0x49, 0x34),
-    green: Color::Rgb(0xb8, 0xbb, 0x26),
-    yellow: Color::Rgb(0xfa, 0xbd, 0x2f),
-    blue: Color::Rgb(0x83, 0xa5, 0x98),
-    magenta: Color::Rgb(0xd3, 0x86, 0x9b),
-    cyan: Color::Rgb(0x8e, 0xc0, 0x7c),
-    selected: Style::new()
-        .fg(Color::Rgb(0xeb, 0xdb, 0xb2))
-        .bg(Color::Rgb(0x50, 0x49, 0x45)),
-};
-
-fn text_style(palette: &Palette) -> Style {
-    palette
-        .text
-        .map_or_else(Style::new, |color| Style::new().fg(color))
-}
-
-/// Maps `role` to its style in a colored palette.
+/// Maps `role` to its style in a colored palette. No role except the selected
+/// menu row ever sets a background.
 pub(super) fn palette_style(palette: &Palette, role: Role) -> Style {
     let Palette {
         muted,
         red,
         green,
         yellow,
+        orange,
         blue,
         magenta,
         cyan,
+        accent,
+        border,
         ..
     } = *palette;
-    let fg = Style::new;
-    match role {
-        Role::Default | Role::InfoBody | Role::MenuItem => text_style(palette),
-        Role::PromptSymbol => fg().fg(green).add_modifier(Modifier::BOLD),
-        Role::PromptSymbolError | Role::StatusExitError => {
-            fg().fg(red).add_modifier(Modifier::BOLD)
+    let fg = |color: Color| Style::new().fg(color);
+    let bold = |color: Color| fg(color).add_modifier(Modifier::BOLD);
+    // Without a known background the contrast floor cannot run, so lean on DIM;
+    // with one, DIM would undo the floor, so the lifted color stands alone.
+    let faint = |color: Color| {
+        if palette.background.is_some() {
+            fg(color)
+        } else {
+            fg(color).add_modifier(Modifier::DIM)
         }
-        Role::StatusCwd
-        | Role::SyntaxSubcommand
-        | Role::SyntaxPath
-        | Role::MenuTagUser
-        | Role::SelectionAccent => fg().fg(cyan),
+    };
+    match role {
+        Role::Default | Role::InfoBody | Role::MenuItem => {
+            palette.foreground.map_or_else(Style::new, fg)
+        }
+        Role::PromptSymbol | Role::MenuMatchHighlight | Role::OverlayPrompt => bold(accent),
+        Role::SelectionAccent => fg(accent),
+        Role::PromptSymbolError | Role::StatusExitError => bold(red),
+        Role::StatusCwd | Role::SyntaxSubcommand | Role::SyntaxPath | Role::MenuTagUser => fg(cyan),
         Role::StatusGitClean
         | Role::StatusExitOk
         | Role::SyntaxCommand
         | Role::InfoExample
-        | Role::MenuTagSystem => fg().fg(green),
-        Role::StatusGitDirty | Role::SyntaxString | Role::MenuTagBuiltin | Role::OverlayMark => {
-            fg().fg(yellow)
-        }
+        | Role::MenuTagSystem => fg(green),
+        Role::StatusGitDirty | Role::MenuTagBuiltin => fg(orange),
+        Role::SyntaxString | Role::OverlayMark => fg(yellow),
         Role::StatusGitAheadBehind
         | Role::StatusBadge
         | Role::SyntaxVariable
-        | Role::MenuTagAlias => fg().fg(magenta),
-        Role::StatusDuration | Role::MenuBorder | Role::MenuDescription | Role::MenuTagMuted => {
-            fg().fg(muted)
-        }
-        Role::StatusJobs | Role::SyntaxFlag | Role::MenuTagFunction => fg().fg(blue),
-        Role::SyntaxCommandInvalid => fg().fg(red).add_modifier(Modifier::UNDERLINED),
-        Role::SyntaxOperator => fg().fg(red),
-        Role::SyntaxComment => fg().fg(muted).add_modifier(Modifier::ITALIC),
-        Role::GhostText | Role::Dimmed => fg().fg(muted).add_modifier(Modifier::DIM),
-        Role::MenuHeader => fg().fg(cyan).add_modifier(Modifier::BOLD),
-        Role::MenuItemSelected => palette.selected,
-        Role::MenuMatchHighlight => fg().fg(yellow).add_modifier(Modifier::BOLD),
-        Role::InfoTitle => fg().fg(blue).add_modifier(Modifier::BOLD),
-        Role::OverlayPrompt => fg().fg(magenta).add_modifier(Modifier::BOLD),
+        | Role::MenuTagAlias => fg(magenta),
+        Role::StatusDuration | Role::MenuDescription | Role::MenuTagMuted => fg(muted),
+        Role::MenuBorder => fg(border),
+        Role::MenuHeader => bold(muted),
+        Role::StatusJobs | Role::SyntaxFlag | Role::MenuTagFunction => fg(blue),
+        Role::SyntaxCommandInvalid => fg(red).add_modifier(Modifier::UNDERLINED),
+        Role::SyntaxOperator => fg(red),
+        Role::SyntaxComment => faint(muted).add_modifier(Modifier::ITALIC),
+        Role::GhostText | Role::Dimmed => faint(muted),
+        Role::MenuItemSelected => selected_style(palette),
+        Role::InfoTitle => bold(blue),
     }
 }
 
+/// Soft full-width selection bar when the palette has a tint, else reverse video.
+fn selected_style(palette: &Palette) -> Style {
+    palette.selection.map_or_else(
+        || Style::new().add_modifier(Modifier::REVERSED),
+        |bg| {
+            let style = Style::new().bg(bg).add_modifier(Modifier::BOLD);
+            palette
+                .selection_text
+                .or(palette.foreground)
+                .map_or(style, |text| style.fg(text))
+        },
+    )
+}
+
 /// Maps `role` to modifiers only, so no role ever carries a foreground or background color.
+///
+/// Selection, match highlights, and errors stay distinguishable through reverse
+/// video, underline, and bold.
 pub(super) fn no_color_style(role: Role) -> Style {
     let style = Style::new();
     match role {
@@ -164,7 +261,7 @@ pub(super) fn no_color_style(role: Role) -> Style {
         | Role::OverlayPrompt
         | Role::SelectionAccent
         | Role::OverlayMark => style.add_modifier(Modifier::BOLD),
-        Role::PromptSymbolError | Role::StatusExitError => {
+        Role::PromptSymbolError | Role::StatusExitError | Role::MenuMatchHighlight => {
             style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
         }
         Role::StatusDuration
@@ -177,11 +274,9 @@ pub(super) fn no_color_style(role: Role) -> Style {
         | Role::MenuTagFunction
         | Role::MenuTagMuted
         | Role::Dimmed => style.add_modifier(Modifier::DIM),
-        Role::SyntaxCommandInvalid | Role::MenuMatchHighlight => {
-            style.add_modifier(Modifier::UNDERLINED)
-        }
+        Role::SyntaxCommandInvalid => style.add_modifier(Modifier::UNDERLINED),
         Role::SyntaxComment => style.add_modifier(Modifier::ITALIC | Modifier::DIM),
         Role::InfoExample => style.add_modifier(Modifier::ITALIC),
-        Role::MenuItemSelected => style.add_modifier(Modifier::REVERSED),
+        Role::MenuItemSelected => style.add_modifier(Modifier::REVERSED | Modifier::BOLD),
     }
 }
