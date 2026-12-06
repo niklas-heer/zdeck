@@ -11,8 +11,11 @@ mod highlight;
 mod lexer;
 mod scan;
 mod unquote;
+mod validity;
 
-use crate::proto::{Completeness, CursorContext, HighlightSpan, IncompleteReason, Token};
+use crate::proto::{
+    Completeness, CursorContext, HighlightSpan, IncompleteReason, ShellNames, Token,
+};
 use lexer::{Block, Lexer};
 use scan::OpenKind;
 
@@ -125,7 +128,7 @@ pub fn cursor_context(input: &str, cursor: usize) -> CursorContext {
 /// Produces syntax highlight spans covering the entire input buffer without gaps.
 ///
 /// Every command word is treated as a known command. Use
-/// [`highlight_with_known`] to flag unknown commands.
+/// [`highlight_with_names`] or [`highlight_with_known`] to flag unknown commands.
 #[must_use]
 pub fn highlight(input: &str) -> Vec<HighlightSpan> {
     highlight::highlight_with_known(input, |_| true)
@@ -152,4 +155,64 @@ pub fn highlight_with_known(
     is_known_command: impl Fn(&str) -> bool,
 ) -> Vec<HighlightSpan> {
     highlight::highlight_with_known(input, is_known_command)
+}
+
+/// Produces gap-free highlight spans, checking command words against `names`.
+///
+/// A command word is [`Role::SyntaxCommand`] when it exactly names an alias,
+/// function, builtin, or external command in `names`, and
+/// [`Role::SyntaxCommandInvalid`] otherwise. Before the shell has reported any
+/// names (all tables empty) every command stays [`Role::SyntaxCommand`]. Words
+/// containing `/`, `~`, `$`, `` ` ``, `*`, `?`, or `[`, words continued by
+/// quotes or expansions, and reserved words are never flagged.
+///
+/// Use [`highlight_with_names_at`] for the live editor so a partially typed
+/// command does not flash as invalid.
+///
+/// [`Role::SyntaxCommand`]: crate::proto::Role::SyntaxCommand
+/// [`Role::SyntaxCommandInvalid`]: crate::proto::Role::SyntaxCommandInvalid
+///
+/// ```
+/// use zdeck_core::proto::{Role, ShellNames};
+/// use zdeck_core::syntax::highlight_with_names;
+///
+/// let names = ShellNames {
+///     commands: vec!["grep".to_owned()],
+///     ..ShellNames::default()
+/// };
+/// assert_eq!(highlight_with_names("grep x", &names)[0].role, Role::SyntaxCommand);
+/// assert_eq!(highlight_with_names("gre x", &names)[0].role, Role::SyntaxCommandInvalid);
+/// ```
+#[must_use]
+pub fn highlight_with_names(input: &str, names: &ShellNames) -> Vec<HighlightSpan> {
+    highlight::highlight_by(input, |word| validity::classify(names, word, None))
+}
+
+/// Like [`highlight_with_names`], but keeps the command word under `cursor` neutral.
+///
+/// When `cursor` lies within or at the end of a command word that is not an
+/// exact match yet prefixes a known name (the user is still typing it), the
+/// word is [`Role::Default`] rather than invalid. Once the cursor leaves the
+/// word, the usual valid/invalid classification applies.
+///
+/// [`Role::Default`]: crate::proto::Role::Default
+///
+/// ```
+/// use zdeck_core::proto::{Role, ShellNames};
+/// use zdeck_core::syntax::highlight_with_names_at;
+///
+/// let names = ShellNames {
+///     commands: vec!["git".to_owned()],
+///     ..ShellNames::default()
+/// };
+/// assert_eq!(highlight_with_names_at("gi", 2, &names)[0].role, Role::Default);
+/// assert_eq!(highlight_with_names_at("gi ", 3, &names)[0].role, Role::SyntaxCommandInvalid);
+/// ```
+#[must_use]
+pub fn highlight_with_names_at(
+    input: &str,
+    cursor: usize,
+    names: &ShellNames,
+) -> Vec<HighlightSpan> {
+    highlight::highlight_by(input, |word| validity::classify(names, word, Some(cursor)))
 }

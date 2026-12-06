@@ -10,10 +10,11 @@
 
 use zdeck_core::proto::{
     ByteSpan, Completeness, CursorPositionKind, HighlightSpan, IncompleteReason, QuoteState, Role,
-    TokenKind,
+    ShellNames, TokenKind,
 };
 use zdeck_core::syntax::{
-    check_completeness, cursor_context, highlight, highlight_with_known, lex,
+    check_completeness, cursor_context, highlight, highlight_with_known, highlight_with_names,
+    highlight_with_names_at, lex,
 };
 
 use IncompleteReason::{
@@ -633,6 +634,230 @@ fn highlight_without_known_treats_commands_as_valid() {
     assert_eq!(highlight(""), []);
 }
 
+// ------------------------------------------------- command validity
+
+fn shell_names() -> ShellNames {
+    let owned = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect();
+    ShellNames {
+        aliases: owned(&["gs", "ll"]),
+        functions: owned(&["mkcd"]),
+        builtins: owned(&["cd", "echo", "print"]),
+        named_dirs: owned(&["proj"]),
+        commands: owned(&["git", "gitk", "grep", "ls", "sh"]),
+        ..ShellNames::default()
+    }
+}
+
+/// Returns the role of every command token in `input` with the given cursor.
+fn command_roles(input: &str, cursor: Option<usize>, names: &ShellNames) -> Vec<(String, Role)> {
+    let spans = cursor.map_or_else(
+        || highlight_with_names(input, names),
+        |cursor| highlight_with_names_at(input, cursor, names),
+    );
+    assert_tiles(input, &spans);
+    lex(input)
+        .into_iter()
+        .filter(|t| t.kind == Command)
+        .map(|t| t.span)
+        .map(|span| {
+            let role = spans
+                .iter()
+                .find(|s| s.span.start <= span.start && span.end <= s.span.end)
+                .expect("command covered by one span")
+                .role;
+            (span.slice(input).unwrap().to_owned(), role)
+        })
+        .collect()
+}
+
+fn command_role(input: &str, cursor: Option<usize>) -> Role {
+    let roles = command_roles(input, cursor, &shell_names());
+    assert_eq!(roles.len(), 1, "{input:?}: {roles:?}");
+    roles[0].1
+}
+
+#[test]
+fn unloaded_names_never_flag_commands() {
+    let empty = ShellNames::default();
+    for input in ["nosuchcmd -x", "grpe foo | xyz", "g"] {
+        for (word, role) in command_roles(input, None, &empty)
+            .into_iter()
+            .chain(command_roles(input, Some(input.len()), &empty))
+        {
+            assert_eq!(role, Role::SyntaxCommand, "{input:?} {word:?}");
+        }
+    }
+    // Named directories alone do not count as loaded command tables.
+    let dirs_only = ShellNames {
+        named_dirs: vec!["proj".to_owned()],
+        ..ShellNames::default()
+    };
+    assert_eq!(
+        command_roles("nosuchcmd", None, &dirs_only)[0].1,
+        Role::SyntaxCommand
+    );
+}
+
+#[test]
+fn exact_names_from_every_table_are_valid() {
+    for input in [
+        "gs",
+        "ll -a",
+        "mkcd x",
+        "cd /",
+        "echo hi",
+        "git status",
+        "sh -c x",
+    ] {
+        assert_eq!(command_role(input, None), Role::SyntaxCommand, "{input:?}");
+        assert_eq!(
+            command_role(input, Some(input.len())),
+            Role::SyntaxCommand,
+            "{input:?} at end"
+        );
+        assert_eq!(
+            command_role(input, Some(0)),
+            Role::SyntaxCommand,
+            "{input:?} at 0"
+        );
+    }
+    // Escaped command words are compared unquoted.
+    assert_eq!(command_role("\\ls", None), Role::SyntaxCommand);
+}
+
+#[test]
+fn prefix_under_cursor_stays_neutral() {
+    for (input, cursor) in [
+        ("g", 1),
+        ("gi", 2),
+        ("gi", 0),
+        ("gi", 1),
+        ("gre foo", 3),
+        ("mk", 2),
+    ] {
+        assert_eq!(
+            command_role(input, Some(cursor)),
+            Role::Default,
+            "{input:?} @ {cursor}"
+        );
+    }
+    // An exact name that is also a prefix of another (`git` < `gitk`) is valid.
+    assert_eq!(command_role("git", Some(3)), Role::SyntaxCommand);
+}
+
+#[test]
+fn prefix_after_cursor_leaves_word_is_invalid() {
+    assert_eq!(command_role("gi ", Some(3)), Role::SyntaxCommandInvalid);
+    assert_eq!(
+        command_role("gi status", Some(9)),
+        Role::SyntaxCommandInvalid
+    );
+    assert_eq!(command_role("gi", None), Role::SyntaxCommandInvalid);
+}
+
+#[test]
+fn non_prefix_typos_are_invalid_even_under_cursor() {
+    for input in ["lss", "gti", "xyzzy -v"] {
+        assert_eq!(
+            command_role(input, Some(input.len())),
+            Role::SyntaxCommandInvalid,
+            "{input:?}"
+        );
+        assert_eq!(command_role(input, None), Role::SyntaxCommandInvalid);
+    }
+}
+
+#[test]
+fn paths_expansions_globs_and_keywords_are_exempt() {
+    for input in [
+        "./run.sh",
+        "/no/such/bin x",
+        "~/bin/tool",
+        "~proj",
+        "nope* x",
+        "nop? x",
+        "ls[1] x",
+        "-",
+        "- ls",
+        "foreach",
+        "end",
+        "repeat 3 ls",
+    ] {
+        for (word, role) in command_roles(input, None, &shell_names()) {
+            assert_eq!(role, Role::SyntaxCommand, "{input:?} {word:?}");
+        }
+    }
+    // Words glued to quotes or expansions resolve only at run time.
+    for input in ["$EDITOR file", "`which ls` x", "gi\"t\" x"] {
+        let spans = highlight_with_names(input, &shell_names());
+        assert_tiles(input, &spans);
+        assert!(
+            spans.iter().all(|s| s.role != Role::SyntaxCommandInvalid),
+            "{input:?}: {spans:?}"
+        );
+    }
+}
+
+#[test]
+fn pipelines_classify_each_command_with_the_cursor() {
+    let names = shell_names();
+    let input = "git status | grpe foo";
+    assert_eq!(
+        command_roles(input, None, &names),
+        [
+            ("git".to_owned(), Role::SyntaxCommand),
+            ("grpe".to_owned(), Role::SyntaxCommandInvalid),
+        ]
+    );
+    let input = "lss | gre";
+    assert_eq!(
+        command_roles(input, Some(input.len()), &names),
+        [
+            ("lss".to_owned(), Role::SyntaxCommandInvalid),
+            ("gre".to_owned(), Role::Default),
+        ]
+    );
+    let input = "gi && ls";
+    assert_eq!(
+        command_roles(input, Some(2), &names),
+        [
+            ("gi".to_owned(), Role::Default),
+            ("ls".to_owned(), Role::SyntaxCommand),
+        ]
+    );
+}
+
+#[test]
+fn names_lookup_stays_fast_with_many_commands() {
+    let mut names = shell_names();
+    names.commands = (0..5_000).map(|i| format!("cmd{i:04}")).collect();
+    names.commands.push("zzlast".to_owned());
+    let input = "zzlast | cmd4999 | nosuch | cmd49";
+    let start = std::time::Instant::now();
+    let rounds = 200_u32;
+    for _ in 0..rounds {
+        let roles: Vec<Role> = command_roles(input, Some(input.len()), &names)
+            .into_iter()
+            .map(|(_, role)| role)
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                Role::SyntaxCommand,
+                Role::SyntaxCommand,
+                Role::SyntaxCommandInvalid,
+                Role::Default,
+            ]
+        );
+    }
+    // Generous bound: catches accidental quadratic or allocating lookups, not jitter.
+    let per_call = start.elapsed() / rounds;
+    assert!(
+        per_call < std::time::Duration::from_millis(2),
+        "{per_call:?}"
+    );
+}
+
 // ------------------------------------------------------- property tests
 
 /// Small deterministic xorshift PRNG so the property test needs no extra crates.
@@ -747,6 +972,9 @@ fn check_invariants(input: &str, cursor: usize) {
     assert_tiles(input, &spans);
     let spans = highlight_with_known(input, |c| c.len() % 2 == 0);
     assert_tiles(input, &spans);
+    let names = shell_names();
+    assert_tiles(input, &highlight_with_names(input, &names));
+    assert_tiles(input, &highlight_with_names_at(input, cursor, &names));
     assert_tokens_valid(input);
     let _ = check_completeness(input);
     let ctx = cursor_context(input, cursor);
