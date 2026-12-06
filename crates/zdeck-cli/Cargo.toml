@@ -1,0 +1,18 @@
+[package]
+name = "zdeck-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "A flight deck for Zsh"
+
+[[bin]]
+name = "zdeck"
+path = "src/main.rs"
+
+[dependencies]
+zdeck-core = { path = "../zdeck-core" }
+
+[lints]
+workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "zdeck-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Sans-I/O state machine and protocol model for zdeck"
+
+[lints]
+workspace = true
