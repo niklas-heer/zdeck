@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use morrow::{
     CallError, CompileLimits, CompileOptions, Diagnostic, Instance, Limits, LinkError, Linker,
-    Program, RunStats, SourceSet, Step, TestReport, Trap, Vm, compile_with_options,
-    diagnostics_to_json, load_program, run_tests,
+    Program, RenderOptions, RunStats, SourceSet, Step, TestReport, Trap, Vm, compile_with_options,
+    diagnostics_to_json, install_std, load_program, render_diagnostics, render_trap, run_tests,
 };
 use zdeck_core::{Candidate, CursorContext};
 
@@ -80,8 +80,10 @@ pub enum PluginLoadError {
     },
     /// Morrow syntax or type diagnostics while compiling `.mr` source.
     Compile {
-        /// Plugin source text (used to render line/column JSON diagnostics).
+        /// Plugin module name.
         source_name: String,
+        /// Optional file path shown in rendered diagnostics.
+        origin: Option<PathBuf>,
         /// Original plugin source.
         source_text: String,
         /// Compiler diagnostics in deterministic order.
@@ -96,52 +98,51 @@ pub enum PluginLoadError {
 }
 
 impl PluginLoadError {
-    /// Formats compiler diagnostics using Morrow's canonical JSON format when applicable.
+    /// Formats compiler diagnostics using Morrow's canonical JSON format (`schema_version: 1`).
     #[must_use]
     pub fn diagnostics_json(&self) -> Option<String> {
         let Self::Compile {
             source_name,
+            origin,
             source_text,
             diagnostics,
         } = self
         else {
             return None;
         };
-        let sources = build_source_set(source_name, source_text).ok()?;
+        let sources = build_source_set(source_name, source_text, origin.as_deref(), true).ok()?;
         Some(diagnostics_to_json(diagnostics, Some(&sources)))
     }
 
-    /// Formats a readable human diagnostic message with line/column locations.
+    /// Formats a rich multi-span human diagnostic using `morrow::render_diagnostics`,
+    /// with optional ANSI color codes.
     #[must_use]
-    pub fn human_message(&self) -> String {
+    pub fn render_human(&self, color: bool) -> String {
         match self {
             Self::Io { path, message } => format!("failed to read {}: {message}", path.display()),
             Self::Compile {
                 source_name,
+                origin,
                 source_text,
                 diagnostics,
             } => {
-                let sources = build_source_set(source_name, source_text).ok();
-                let mut lines = Vec::with_capacity(diagnostics.len());
-                for diag in diagnostics {
-                    let loc = sources
-                        .as_ref()
-                        .and_then(|set| set.get_by_id(diag.span.source))
-                        .map_or_else(
-                            || source_name.clone(),
-                            |file| {
-                                let (line, col) = line_col(&file.text, diag.span.start);
-                                format!("{}:{line}:{col}", file.name)
-                            },
-                        );
-                    lines.push(format!("{loc}: error[{}]: {}", diag.code, diag.message));
-                }
-                lines.join("\n")
+                let sources =
+                    build_source_set(source_name, source_text, origin.as_deref(), true).ok();
+                let opts = RenderOptions { color };
+                render_diagnostics(diagnostics, sources.as_ref(), opts)
+                    .trim_end()
+                    .to_owned()
             }
             Self::Decode(message) => format!("invalid Morrow bytecode: {message}"),
             Self::Audit(err) => err.to_string(),
             Self::Link(err) => err.to_string(),
         }
+    }
+
+    /// Formats a plain (non-colored) human diagnostic message.
+    #[must_use]
+    pub fn human_message(&self) -> String {
+        self.render_human(false)
     }
 }
 
@@ -177,6 +178,20 @@ pub enum PluginRunError {
     Call(CallError),
     /// Return value failed `List<zdeck.Candidate>` decoding.
     Decode(String),
+}
+
+impl PluginRunError {
+    /// Formats a runtime error, using `morrow::render_trap` (source snippet,
+    /// stack frames, limits, and `TrapKind::help`) for VM traps.
+    #[must_use]
+    pub fn render_human(&self, sources: Option<&SourceSet>, color: bool) -> String {
+        match self {
+            Self::Trap(trap) => render_trap(trap, sources, RenderOptions { color })
+                .trim_end()
+                .to_owned(),
+            other => other.to_string(),
+        }
+    }
 }
 
 impl fmt::Display for PluginRunError {
@@ -224,7 +239,7 @@ impl LoadedPlugin {
         limits: &PluginLimits,
     ) -> Result<Self, PluginLoadError> {
         let name = name.into();
-        let program = compile_plugin_source(&name, source, &limits.compile, false)?;
+        let program = compile_plugin_source(&name, source, None, &limits.compile, false)?;
         Self::from_program(name, None, &program, policy)
     }
 
@@ -270,7 +285,9 @@ impl LoadedPlugin {
                 path: path.to_path_buf(),
                 message: err.to_string(),
             })?;
-            Self::from_source(name, &source, policy, limits)?
+            let program =
+                compile_plugin_source(&name, &source, Some(path), &limits.compile, false)?;
+            Self::from_program(name, Some(path.to_path_buf()), &program, policy)?
         };
         loaded.path = Some(path.to_path_buf());
         Ok(loaded)
@@ -412,7 +429,22 @@ pub fn check_plugin_source(
     policy: &CapabilityPolicy,
     limits: &PluginLimits,
 ) -> Result<PluginAudit, PluginLoadError> {
-    let program = compile_plugin_source(name, source, &limits.compile, true)?;
+    check_plugin_source_with_origin(name, source, None, policy, limits)
+}
+
+/// Same as [`check_plugin_source`], recording `origin` as the display path in diagnostics.
+///
+/// # Errors
+///
+/// Returns [`PluginLoadError`] if compilation or capability auditing fails.
+pub fn check_plugin_source_with_origin(
+    name: &str,
+    source: &str,
+    origin: Option<&Path>,
+    policy: &CapabilityPolicy,
+    limits: &PluginLimits,
+) -> Result<PluginAudit, PluginLoadError> {
+    let program = compile_plugin_source(name, source, origin, &limits.compile, true)?;
     audit_program(&program, policy).map_err(PluginLoadError::Audit)
 }
 
@@ -427,38 +459,80 @@ pub fn test_plugin_source(
     source: &str,
     limits: &PluginLimits,
 ) -> Result<TestReport, PluginLoadError> {
-    let program = compile_plugin_source(name, source, &limits.compile, true)?;
+    test_plugin_source_with_origin(name, source, None, limits)
+}
+
+/// Same as [`test_plugin_source`], recording `origin` as the display path in diagnostics.
+///
+/// # Errors
+///
+/// Returns [`PluginLoadError`] if compilation fails.
+pub fn test_plugin_source_with_origin(
+    name: &str,
+    source: &str,
+    origin: Option<&Path>,
+    limits: &PluginLimits,
+) -> Result<TestReport, PluginLoadError> {
+    let program = compile_plugin_source(name, source, origin, &limits.compile, true)?;
     Ok(run_tests(&program, limits.vm))
 }
 
+/// Renders a Morrow runtime [`Trap`] against `source` using `morrow::render_trap`.
+#[must_use]
+pub fn render_plugin_trap(
+    trap: &Trap,
+    name: &str,
+    source: &str,
+    origin: Option<&Path>,
+    color: bool,
+) -> String {
+    let sources = build_source_set(name, source, origin, true).ok();
+    render_trap(trap, sources.as_ref(), RenderOptions { color })
+        .trim_end()
+        .to_owned()
+}
+
 /// Builds a `SourceSet` containing the embedded `zdeck` host interface and the plugin module.
-fn build_source_set(name: &str, source: &str) -> Result<SourceSet, PluginLoadError> {
+fn build_source_set(
+    name: &str,
+    source: &str,
+    origin: Option<&Path>,
+    with_std_modules: bool,
+) -> Result<SourceSet, PluginLoadError> {
     let mut sources = SourceSet::new();
     sources
         .add(ZDECK_MODULE, ZDECK_INTERFACE)
         .map_err(|err| PluginLoadError::Decode(err.to_string()))?;
-    sources
-        .add(name, source)
-        .map_err(|err| PluginLoadError::Io {
-            path: PathBuf::from(name),
-            message: err.to_string(),
-        })?;
+    let added = if let Some(path) = origin {
+        sources.add_with_origin(name, source, path.display().to_string())
+    } else {
+        sources.add(name, source)
+    };
+    added.map_err(|err| PluginLoadError::Io {
+        path: origin.map_or_else(|| PathBuf::from(name), Path::to_path_buf),
+        message: err.to_string(),
+    })?;
+    if with_std_modules {
+        let _ = install_std(&mut sources);
+    }
     Ok(sources)
 }
 
 fn compile_plugin_source(
     name: &str,
     source: &str,
+    origin: Option<&Path>,
     limits: &CompileLimits,
     include_tests: bool,
 ) -> Result<Arc<Program>, PluginLoadError> {
-    let sources = build_source_set(name, source)?;
+    let sources = build_source_set(name, source, origin, false)?;
     let options = CompileOptions {
         limits: *limits,
         include_tests,
     };
     compile_with_options(&sources, name, &options).map_err(|diagnostics| PluginLoadError::Compile {
         source_name: name.to_owned(),
+        origin: origin.map(Path::to_path_buf),
         source_text: source.to_owned(),
         diagnostics,
     })
@@ -481,25 +555,6 @@ fn map_call_error(err: CallError) -> PluginRunError {
     }
 }
 
-/// Computes 1-based `(line, col)` for a UTF-8 byte offset within `text`.
-fn line_col(text: &str, byte_offset: u32) -> (u32, u32) {
-    let target = usize::try_from(byte_offset).unwrap_or(usize::MAX);
-    let mut line: u32 = 1;
-    let mut col: u32 = 1;
-    for (idx, ch) in text.char_indices() {
-        if idx >= target {
-            break;
-        }
-        if ch == '\n' {
-            line = line.saturating_add(1);
-            col = 1;
-        } else {
-            col = col.saturating_add(1);
-        }
-    }
-    (line, col)
-}
-
 /// Derives a valid Morrow module identifier from a plugin filename.
 #[must_use]
 pub fn plugin_module_name(path: &Path) -> String {
@@ -520,7 +575,7 @@ pub fn plugin_module_name(path: &Path) -> String {
             ident.push('_');
         }
     }
-    if ident.is_empty() || ident == ZDECK_MODULE {
+    if ident.is_empty() || ident == ZDECK_MODULE || ident == "std" {
         String::from("plugin")
     } else {
         ident

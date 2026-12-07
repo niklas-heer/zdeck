@@ -35,7 +35,8 @@ pub use self::iface::{COMPLETE_EXPORT, ZDECK_INTERFACE, ZDECK_MODULE};
 pub use self::runtime::{
     DEFAULT_CALL_DEPTH, DEFAULT_FUEL_LIMIT, DEFAULT_MAX_CANDIDATES, DEFAULT_MEMORY_LIMIT_BYTES,
     DEFAULT_SLICE_FUEL, LoadedPlugin, PluginLimits, PluginLoadError, PluginRunError,
-    PluginRunOutcome, check_plugin_source, plugin_module_name, test_plugin_source,
+    PluginRunOutcome, check_plugin_source, check_plugin_source_with_origin, plugin_module_name,
+    render_plugin_trap, test_plugin_source, test_plugin_source_with_origin,
 };
 
 /// Report of a plugin file that failed to load while scanning a directory.

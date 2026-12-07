@@ -20,8 +20,8 @@ use zdeck_core::{
 };
 use zdeck_providers::plugin::{
     AuditError, Capability, CapabilityPolicy, LoadedPlugin, PluginConfig, PluginHost, PluginLimits,
-    PluginLoadError, PluginProvider, PluginRunError, SystemPluginHost, check_plugin_source,
-    test_plugin_source,
+    PluginLoadError, PluginProvider, PluginRunError, SystemPluginHost,
+    check_plugin_source_with_origin, render_plugin_trap, test_plugin_source,
 };
 use zdeck_providers::pool::ProviderPool;
 use zdeck_providers::{CancelToken, Provider};
@@ -754,26 +754,114 @@ test "intentional failure" {
     assert_eq!(fail_report.failed, 1);
     assert!(fail_report.results[0].trap.is_some());
 
-    // Invalid script produces both human and structured JSON diagnostics.
+    // Invalid script produces rich multi-span render_diagnostics output and schema_version: 1 JSON.
     let broken_src =
         "import zdeck\npub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> { 42 }\n";
-    let err = check_plugin_source("broken", broken_src, &CapabilityPolicy::default(), &limits)
-        .expect_err("type error must fail check");
-    let human = err.human_message();
+    let err = check_plugin_source_with_origin(
+        "broken",
+        broken_src,
+        Some(std::path::Path::new("plugins/broken.mr")),
+        &CapabilityPolicy::default(),
+        &limits,
+    )
+    .expect_err("type error must fail check");
+    let human = err.render_human(false);
     assert!(
-        human.contains("broken:"),
-        "human message should include file:line:col, got: {human}"
+        human.contains("plugins/broken.mr:2:"),
+        "rendered diagnostic should include origin path:line:col, got:\n{human}"
+    );
+    assert!(
+        human.contains("-->") && human.contains('^'),
+        "rendered diagnostic should include source snippet caret, got:\n{human}"
     );
     let diag_json = err
         .diagnostics_json()
         .expect("compile error emits JSON diagnostics");
     let parsed: serde_json::Value =
         serde_json::from_str(&diag_json).expect("diagnostics_json is valid JSON");
+    assert_eq!(parsed["schema_version"], 1);
     assert_eq!(parsed["ok"], false);
     let diags = parsed["diagnostics"].as_array().expect("diagnostics array");
     assert_ne!(diags.len(), 0);
     assert!(diags[0]["code"].is_string());
     assert!(diags[0]["line"].is_u64());
+
+    // Rich render_trap output includes trap kind, source snippet, and origin path.
+    let rendered_trap = render_plugin_trap(
+        fail_report.results[0].trap.as_ref().expect("trap"),
+        "failing",
+        failing,
+        Some(std::path::Path::new("plugins/failing.mr")),
+        false,
+    );
+    assert!(
+        rendered_trap.contains("trap [") && rendered_trap.contains("plugins/failing.mr:"),
+        "rendered trap should include trap kind and origin path, got:\n{rendered_trap}"
+    );
+}
+
+#[test]
+fn plugins_can_import_bundled_std_modules_under_pure_policy() {
+    let std_plugin = r#"
+import zdeck
+import std.path as path
+import std.semver as semver
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    let Some("release") = ctx.words.first() else {
+        return []
+    }
+    let repo = path.basename(ctx.cwd).unwrap_or("app")
+    let Ok(v) = semver.parse("0.3.1") else {
+        return []
+    }
+    let next = "v" + semver.to_string(semver.bump_minor(v))
+    if next.starts_with(ctx.current) {
+        [zdeck.Candidate(
+            value: next,
+            description: Some("next minor for " + repo),
+            kind: zdeck.Kind::Subcommand,
+            weight: 100,
+        )]
+    } else {
+        []
+    }
+}
+
+test "bumps minor version with std.path and std.semver" {
+    let ctx = zdeck.Context(words: ["release"], current: "v0", cwd: "/work/zdeck")
+    let rows = complete(ctx)
+    assert_eq(rows.len(), 1)
+    assert_eq(rows[0].value, "v0.4.0")
+    assert_eq(rows[0].description, Some("next minor for zdeck"))
+}
+"#;
+    let limits = PluginLimits::default();
+    let policy = CapabilityPolicy::pure_only();
+    let loaded = LoadedPlugin::from_source("release_helper", std_plugin, &policy, &limits)
+        .expect("std.* plugin passes pure_only audit");
+    assert_eq!(loaded.audit().may_call, Vec::<String>::new());
+
+    let out = loaded
+        .run_complete(
+            &make_context(&["release"], "v0"),
+            "/home/me/projects/zdeck",
+            &MockHost::default(),
+            &policy,
+            &limits,
+            &CancelToken::new(),
+        )
+        .expect("run std.* plugin");
+    assert_eq!(out.candidates.len(), 1);
+    assert_eq!(out.candidates[0].value, "v0.4.0");
+    assert_eq!(
+        out.candidates[0].description.as_deref(),
+        Some("next minor for zdeck")
+    );
+
+    let report = test_plugin_source("release_helper", std_plugin, &limits).expect("run tests");
+    assert!(report.all_passed());
+    assert_eq!(report.passed, 1);
 }
 
 #[test]

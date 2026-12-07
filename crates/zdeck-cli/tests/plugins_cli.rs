@@ -119,8 +119,20 @@ fn plugins_check_and_test_workflows_human_and_json() {
     assert!(!broken.status.success());
     let diags: serde_json::Value =
         serde_json::from_slice(&broken.stdout).expect("valid diagnostics json");
+    assert_eq!(diags["schema_version"], 1);
     assert_eq!(diags["ok"], false);
     assert_ne!(diags["diagnostics"].as_array().expect("non-empty").len(), 0);
+
+    // 4b. Human `zdeck plugins check` renders rich multi-span diagnostic with file path
+    let broken_human = Command::new(zdeck_bin())
+        .args(["plugins", "check"])
+        .arg(&invalid_path)
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run broken human check");
+    assert!(!broken_human.status.success());
+    let stderr = String::from_utf8(broken_human.stderr).expect("utf8");
+    assert!(stderr.contains("-->") && stderr.contains("broken.mr:2:"));
 
     // 5. `zdeck plugins list --json` reports both valid and failed plugins in a directory
     let list_cfg = dir.path().join("list.toml");
@@ -140,4 +152,26 @@ fn plugins_check_and_test_workflows_human_and_json() {
     assert_eq!(listed["plugins"].as_array().expect("plugins").len(), 1);
     assert_eq!(listed["plugins"][0]["name"], "git_branch");
     assert_eq!(listed["failures"].as_array().expect("failures").len(), 1);
+}
+
+#[test]
+fn plugins_test_renders_rich_trap_on_failure() {
+    let fail_dir = TempDir::new().expect("temp fail dir");
+    let failing_test_path = fail_dir.path().join("failing_test.mr");
+    fs::write(
+        &failing_test_path,
+        "import zdeck\npub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> { [] }\ntest \"boom\" {\n    assert_eq(1, 2)\n}\n",
+    )
+    .expect("write failing test");
+    let fail_out = Command::new(zdeck_bin())
+        .args(["plugins", "test"])
+        .arg(&failing_test_path)
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run failing test");
+    assert!(!fail_out.status.success());
+    let fail_stdout = String::from_utf8(fail_out.stdout).expect("utf8");
+    assert!(fail_stdout.contains("[FAIL] boom"));
+    assert!(fail_stdout.contains("trap ["));
+    assert!(fail_stdout.contains("failing_test.mr:"));
 }

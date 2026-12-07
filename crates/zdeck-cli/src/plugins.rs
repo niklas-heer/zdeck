@@ -6,16 +6,18 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde::Serialize;
 use zdeck_providers::plugin::{
-    PluginConfig, PluginLoadError, PluginProvider, ZDECK_INTERFACE, check_plugin_source,
-    plugin_module_name, test_plugin_source,
+    PluginConfig, PluginLoadError, PluginProvider, ZDECK_INTERFACE,
+    check_plugin_source_with_origin, plugin_module_name, render_plugin_trap,
+    test_plugin_source_with_origin,
 };
 
-use crate::config::FileConfig;
+use crate::config::{FileConfig, no_color_requested};
 
 /// Exit status when plugin checking, capability auditing, or tests fail.
 const CHECK_FAILURE: u8 = 1;
@@ -100,7 +102,7 @@ fn run_check(path: &Path, json: bool, cfg: &PluginConfig) -> ExitCode {
         }
     };
     let name = plugin_module_name(path);
-    match check_plugin_source(&name, &source, &cfg.policy, &cfg.limits) {
+    match check_plugin_source_with_origin(&name, &source, Some(path), &cfg.policy, &cfg.limits) {
         Ok(audit) => {
             if json {
                 println!("{}", audit.schema_json);
@@ -136,11 +138,12 @@ fn run_test(path: &Path, json: bool, cfg: &PluginConfig) -> ExitCode {
         }
     };
     let name = plugin_module_name(path);
-    match test_plugin_source(&name, &source, &cfg.limits) {
+    match test_plugin_source_with_origin(&name, &source, Some(path), &cfg.limits) {
         Ok(report) => {
             if json {
                 println!("{}", report.to_json());
             } else {
+                let use_color = std::io::stdout().is_terminal() && !no_color_requested();
                 let mut out = String::new();
                 for case in &report.results {
                     let status = if case.passed { "pass" } else { "FAIL" };
@@ -150,7 +153,11 @@ fn run_test(path: &Path, json: bool, cfg: &PluginConfig) -> ExitCode {
                         case.name, case.stats.fuel_used, case.stats.mem_peak
                     );
                     if let Some(trap) = &case.trap {
-                        let _ = writeln!(out, "         {trap}");
+                        let rendered =
+                            render_plugin_trap(trap, &name, &source, Some(path), use_color);
+                        for line in rendered.lines() {
+                            let _ = writeln!(out, "         {line}");
+                        }
                     }
                 }
                 let _ = writeln!(
@@ -282,6 +289,7 @@ fn print_load_error(err: &PluginLoadError, json: bool) {
             println!("{text}");
         }
     } else {
-        eprintln!("{}", err.human_message());
+        let use_color = std::io::stderr().is_terminal() && !no_color_requested();
+        eprintln!("{}", err.render_human(use_color));
     }
 }

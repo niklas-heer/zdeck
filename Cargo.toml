@@ -25,7 +25,7 @@ zdeck-shell = { path = "crates/zdeck-shell" }
 zdeck-pty = { path = "crates/zdeck-pty" }
 zdeck-tui = { path = "crates/zdeck-tui" }
 zdeck-providers = { path = "crates/zdeck-providers" }
-morrow = { git = "https://github.com/morrow-lang/morrow", rev = "1bf56be" }
+morrow = { git = "https://github.com/morrow-lang/morrow", tag = "v0.2.0" }
 unicode-segmentation = "1.12"
 unicode-width = "0.2"
 nucleo-matcher = "0.3"

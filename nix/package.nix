@@ -17,7 +17,7 @@ rustPlatform.buildRustPackage {
   cargoLock = {
     lockFile = ../Cargo.lock;
     outputHashes = {
-      "morrow-0.1.0" = "sha256-c2H3VIjvAlCjsXPujjlpk8/T3xtL5jIJJ/ccCf7OSz4=";
+      "morrow-0.2.0" = "sha256-uKZChsoRvZ3PeUy27JzNQAMYwVLTvDI10zG1hZpN7Mk=";
     };
   };
   cargoBuildFlags = [
