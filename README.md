@@ -145,7 +145,13 @@ Run `zdeck doctor --shell bash` to inspect your installed Bash version, active t
 
 ## Install and quickstart
 
-`zdeck` ships prebuilt binaries for Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`), a Nix flake, and an Arch Linux package.
+`zdeck` ships through Homebrew (macOS and Linux), an Arch Linux package, a Nix flake, Cargo, and prebuilt binaries for Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`).
+
+### Homebrew (macOS and Linux)
+
+```sh
+brew install niklas-heer/tap/zdeck
+```
 
 ### Arch Linux and Omarchy (`[nheer]`)
 
