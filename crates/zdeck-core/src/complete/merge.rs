@@ -22,16 +22,17 @@ use crate::proto::CursorPositionKind;
 /// descriptions, display labels, and tags whenever it provides one.
 const fn metadata_rank(source: SourceId) -> u8 {
     match source {
-        SourceId::Carapace => 0,
-        SourceId::Zsh => 1,
-        SourceId::Builtin => 2,
-        SourceId::Zoxide => 3,
-        SourceId::PathCommands => 4,
-        SourceId::Filesystem => 5,
-        SourceId::Atuin => 6,
-        SourceId::Git => 7,
-        SourceId::Cobra => 8,
-        SourceId::Files => 9,
+        SourceId::Plugin => 0,
+        SourceId::Carapace => 1,
+        SourceId::Zsh => 2,
+        SourceId::Builtin => 3,
+        SourceId::Zoxide => 4,
+        SourceId::PathCommands => 5,
+        SourceId::Filesystem => 6,
+        SourceId::Atuin => 7,
+        SourceId::Git => 8,
+        SourceId::Cobra => 9,
+        SourceId::Files => 10,
     }
 }
 

@@ -5,7 +5,7 @@
 //! A missing file means defaults. A broken file also means defaults, plus a
 //! warning string the caller can show.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use zdeck_core::{DeckConfig, Micros, UpKeyMode};
 use zdeck_providers::cobra::CobraMode;
+use zdeck_providers::plugin::{
+    Capability, CapabilityPolicy, DEFAULT_ALLOWED_ENV, DEFAULT_FUEL_LIMIT,
+    DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_SLICE_FUEL, PluginConfig, PluginLimits,
+    default_plugins_dir,
+};
 use zdeck_tui::Theme;
 use zdeck_tui::icons::IconMode;
 use zdeck_tui::theme::ThemeError;
@@ -33,6 +38,12 @@ const BOOT_TIMEOUT_BOUNDS: (u64, u64) = (500, 30_000);
 const COMPLETION_DEBOUNCE_BOUNDS: (u64, u64) = (0, 1_000);
 /// Inclusive bounds for `cursor_query_timeout_ms`.
 const CURSOR_QUERY_TIMEOUT_BOUNDS: (u64, u64) = (100, 5_000);
+/// Inclusive bounds for `[plugins] fuel_limit`.
+const PLUGIN_FUEL_BOUNDS: (u64, u64) = (1_000, 5_000_000);
+/// Inclusive bounds for `[plugins] memory_limit_bytes` (64 KiB ..= 32 MiB).
+const PLUGIN_MEMORY_BOUNDS: (u64, u64) = (64 * 1024, 32 * 1024 * 1024);
+/// Inclusive bounds for `[plugins] slice_fuel`.
+const PLUGIN_SLICE_BOUNDS: (u64, u64) = (50, 50_000);
 
 /// Top-level TOML configuration loaded from `$XDG_CONFIG_HOME/zdeck/config.toml`.
 ///
@@ -70,6 +81,28 @@ pub struct FileConfig {
     /// Timeout in milliseconds for the terminal's cursor position reply, clamped to
     /// `100..=5_000`.
     pub cursor_query_timeout_ms: Option<u64>,
+    /// Sandboxed Morrow completer plugin settings (`[plugins]`).
+    pub plugins: PluginsSetting,
+}
+
+/// `[plugins]` table accepted in `config.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct PluginsSetting {
+    /// Whether Morrow completer plugins are enabled (default `true`).
+    pub enabled: Option<bool>,
+    /// Directory scanned for `.mr` / `.mrb` plugins (default `$XDG_CONFIG_HOME/zdeck/plugins`).
+    pub dir: Option<PathBuf>,
+    /// Permitted host capabilities (`git_branches`, `git_remotes`, `env`).
+    pub allow_capabilities: Option<Vec<String>>,
+    /// Explicit environment variable names readable via `zdeck.env`.
+    pub allow_env: Option<Vec<String>>,
+    /// Per-call instruction fuel budget (clamped to `1_000..=5_000_000`).
+    pub fuel_limit: Option<u64>,
+    /// Per-call peak VM memory budget in bytes (clamped to `64 KiB..=32 MiB`).
+    pub memory_limit_bytes: Option<u64>,
+    /// Fuel executed per cooperative preemption slice (clamped to `50..=50_000`).
+    pub slice_fuel: Option<u64>,
 }
 
 /// `up_key_mode` values accepted in `config.toml`.
@@ -249,6 +282,79 @@ impl FileConfig {
         self.icons.unwrap_or(false)
     }
 
+    /// Builds the [`PluginConfig`] from `[plugins]` settings and safe defaults.
+    #[must_use]
+    pub fn plugin_config(&self) -> PluginConfig {
+        let enabled = self.plugins.enabled.unwrap_or(true);
+        let dir = self
+            .plugins
+            .dir
+            .clone()
+            .map(|path| expand_tilde(&path))
+            .or_else(default_plugins_dir);
+        let allowed = self.plugins.allow_capabilities.as_deref().map_or_else(
+            || Capability::all().iter().copied().collect(),
+            |list| {
+                list.iter()
+                    .filter_map(|name| Capability::parse(name))
+                    .collect::<BTreeSet<_>>()
+            },
+        );
+        let allowed_env = self.plugins.allow_env.as_deref().map_or_else(
+            || {
+                DEFAULT_ALLOWED_ENV
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect()
+            },
+            |list| list.iter().cloned().collect::<BTreeSet<_>>(),
+        );
+        let mut limits = PluginLimits::default();
+        limits.vm.fuel = self
+            .plugins
+            .fuel_limit
+            .unwrap_or(DEFAULT_FUEL_LIMIT)
+            .clamp(PLUGIN_FUEL_BOUNDS.0, PLUGIN_FUEL_BOUNDS.1);
+        limits.vm.memory_bytes = self
+            .plugins
+            .memory_limit_bytes
+            .unwrap_or(DEFAULT_MEMORY_LIMIT_BYTES)
+            .clamp(PLUGIN_MEMORY_BOUNDS.0, PLUGIN_MEMORY_BOUNDS.1);
+        limits.slice_fuel = self
+            .plugins
+            .slice_fuel
+            .unwrap_or(DEFAULT_SLICE_FUEL)
+            .clamp(PLUGIN_SLICE_BOUNDS.0, PLUGIN_SLICE_BOUNDS.1);
+        PluginConfig {
+            enabled,
+            dir,
+            policy: CapabilityPolicy {
+                allowed,
+                allowed_env,
+            },
+            limits,
+        }
+    }
+}
+
+/// Expands a leading `~` or `~/...` against `$HOME`, leaving other paths intact.
+fn expand_tilde(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) else {
+        return path.to_path_buf();
+    };
+    if text == "~" {
+        PathBuf::from(home)
+    } else if let Some(rest) = text.strip_prefix("~/") {
+        PathBuf::from(home).join(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+impl FileConfig {
     /// Builds the session [`DeckConfig`] from built-in defaults and this file.
     ///
     /// Besides [`FileConfig::apply_to`], this fills in the v0.2 defaults (`Up`

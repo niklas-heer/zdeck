@@ -8,6 +8,7 @@ rust-version.workspace = true
 description = "Bounded worker pool and completion/history/context providers for zdeck"
 
 [dependencies]
+morrow.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

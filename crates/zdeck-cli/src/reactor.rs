@@ -32,6 +32,7 @@ use zdeck_providers::cobra::{CobraConfig, CobraProvider};
 use zdeck_providers::files::FileWalkProvider;
 use zdeck_providers::fs::{FilesystemProvider, PathCommandsProvider};
 use zdeck_providers::git::GitProvider;
+use zdeck_providers::plugin::PluginProvider;
 use zdeck_providers::pool::ProviderPool;
 use zdeck_providers::zoxide::ZoxideProvider;
 use zdeck_pty::fifo::{create_fifo, open_fifo_rdwr};
@@ -216,19 +217,11 @@ fn run(options: &Options) -> io::Result<i32> {
     let (req_tx, req_rx) = mpsc::sync_channel::<Vec<u8>>(REQUEST_QUEUE);
     spawn_writer("zdeck-req-fifo", req_fifo, req_rx)?;
 
+    let plugin_provider = PluginProvider::from_config(&file_cfg.plugin_config());
+    deck_config.plugins_enabled = !plugin_provider.is_empty();
+
     let (provider_tx, provider_rx) = mpsc::channel::<QueryReply>();
-    let mut pool = ProviderPool::new(PROVIDER_WORKERS, provider_tx);
-    pool.register(Arc::new(CarapaceProvider::new()));
-    pool.register(Arc::new(FilesystemProvider::new()));
-    pool.register(Arc::new(PathCommandsProvider::new()));
-    pool.register(Arc::new(ZoxideProvider::new()));
-    pool.register(Arc::new(AtuinProvider::new()));
-    pool.register(Arc::new(GitProvider::new()));
-    pool.register(Arc::new(FileWalkProvider::new()));
-    pool.register(Arc::new(CobraProvider::with_config(CobraConfig {
-        mode: file_cfg.cobra_mode(),
-        ..CobraConfig::default()
-    })));
+    let pool = build_provider_pool(&file_cfg, plugin_provider, provider_tx);
     spawn_forwarder("zdeck-providers-fwd", provider_rx, tx.clone(), |reply| {
         ReactorMsg::Event(Event::Query(reply))
     })?;
@@ -267,6 +260,28 @@ fn run(options: &Options) -> io::Result<i32> {
     let code = result?;
     cleanup?;
     Ok(code)
+}
+
+/// Creates the async provider worker pool and registers every built-in and plugin provider.
+fn build_provider_pool(
+    file_cfg: &FileConfig,
+    plugin_provider: PluginProvider,
+    provider_tx: mpsc::Sender<QueryReply>,
+) -> ProviderPool {
+    let mut pool = ProviderPool::new(PROVIDER_WORKERS, provider_tx);
+    pool.register(Arc::new(CarapaceProvider::new()));
+    pool.register(Arc::new(FilesystemProvider::new()));
+    pool.register(Arc::new(PathCommandsProvider::new()));
+    pool.register(Arc::new(ZoxideProvider::new()));
+    pool.register(Arc::new(AtuinProvider::new()));
+    pool.register(Arc::new(GitProvider::new()));
+    pool.register(Arc::new(FileWalkProvider::new()));
+    pool.register(Arc::new(CobraProvider::with_config(CobraConfig {
+        mode: file_cfg.cobra_mode(),
+        ..CobraConfig::default()
+    })));
+    pool.register(Arc::new(plugin_provider));
+    pool
 }
 
 /// Starts the background theme watcher, if this platform has one.

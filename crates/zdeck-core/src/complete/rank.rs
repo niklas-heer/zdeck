@@ -7,7 +7,7 @@ use crate::proto::{Candidate, CursorPositionKind, SourceId};
 use super::matching::{MatchClass, MatchOutcome};
 
 /// Every provider, in `SourceId` order, used to rank sources a position does not list.
-const ALL_SOURCES: [SourceId; 8] = [
+const ALL_SOURCES: [SourceId; 9] = [
     SourceId::Filesystem,
     SourceId::PathCommands,
     SourceId::Carapace,
@@ -16,6 +16,7 @@ const ALL_SOURCES: [SourceId; 8] = [
     SourceId::Zoxide,
     SourceId::Git,
     SourceId::Builtin,
+    SourceId::Plugin,
 ];
 
 /// Preferred provider order for a cursor position (earlier ranks first).
@@ -24,6 +25,7 @@ const fn preferred_sources(position: &CursorPositionKind) -> &'static [SourceId]
         CursorPositionKind::CommandPosition | CursorPositionKind::Empty => &[
             SourceId::Builtin,
             SourceId::PathCommands,
+            SourceId::Plugin,
             SourceId::Carapace,
             SourceId::Zsh,
             SourceId::Filesystem,
@@ -31,21 +33,31 @@ const fn preferred_sources(position: &CursorPositionKind) -> &'static [SourceId]
         CursorPositionKind::DirectoryArg => &[
             SourceId::Zoxide,
             SourceId::Filesystem,
+            SourceId::Plugin,
             SourceId::Carapace,
             SourceId::Zsh,
         ],
         CursorPositionKind::FlagName
         | CursorPositionKind::SubcommandOrArg
         | CursorPositionKind::FlagValue { .. } => &[
+            SourceId::Plugin,
             SourceId::Carapace,
             SourceId::Zsh,
             SourceId::Filesystem,
             SourceId::Builtin,
         ],
-        CursorPositionKind::RedirectTarget => {
-            &[SourceId::Filesystem, SourceId::Zsh, SourceId::Carapace]
-        }
-        CursorPositionKind::VariableName => &[SourceId::Zsh, SourceId::Builtin, SourceId::Carapace],
+        CursorPositionKind::RedirectTarget => &[
+            SourceId::Filesystem,
+            SourceId::Plugin,
+            SourceId::Zsh,
+            SourceId::Carapace,
+        ],
+        CursorPositionKind::VariableName => &[
+            SourceId::Zsh,
+            SourceId::Builtin,
+            SourceId::Plugin,
+            SourceId::Carapace,
+        ],
     }
 }
 

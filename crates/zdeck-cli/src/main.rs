@@ -6,6 +6,7 @@ mod config_write;
 // and calls `run_doctor_with_args`, leaving that wrapper unused in this binary.
 #[allow(dead_code)]
 mod doctor;
+mod plugins;
 mod reactor;
 mod settings;
 mod shell;
@@ -28,6 +29,8 @@ Usage:
   zdeck [options]             Start an interactive session wrapping a persistent Zsh
   zdeck doctor [--json] [--shell <auto|zsh|bash|path>]
                               Check the environment and optional integrations
+  zdeck plugins <check|test|list|iface> [options]
+                              Check, test, or inspect sandboxed Morrow completer plugins
   zdeck settings              Change theme, icons, keys, and abbreviations interactively
   zdeck themes                List color themes with swatches (plain names when piped)
   zdeck version               Print the version
@@ -78,6 +81,8 @@ enum Command {
         /// Config file to edit instead of the default.
         config_path: Option<PathBuf>,
     },
+    /// Sandboxed Morrow plugin management (`check`, `test`, `list`, `iface`).
+    Plugins(plugins::PluginsCommand),
     /// Print the version.
     Version,
     /// Print usage help.
@@ -111,6 +116,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Command::Settings { config_path }) => settings::run(config_path),
+        Ok(Command::Plugins(cmd)) => plugins::run(&cmd),
         Ok(Command::Version) => {
             println!("zdeck {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -182,6 +188,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         let at_start = std::mem::replace(&mut first, false);
         match arg {
             "doctor" if at_start => return parse_doctor(iter),
+            "plugins" if at_start => return parse_plugins(iter),
             "themes" if at_start => return no_more(iter, Command::Themes),
             "settings" if at_start => return parse_settings(iter),
             "version" if at_start => return no_more(iter, Command::Version),
@@ -239,6 +246,75 @@ fn parse_settings<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command
         }
     }
     Ok(Command::Settings { config_path })
+}
+
+/// Parses the arguments after `plugins`.
+fn parse_plugins<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
+    let Some(sub) = rest.next() else {
+        return Err("plugins requires a subcommand (check, test, list, or iface)".to_owned());
+    };
+    match sub {
+        "iface" => no_more(rest, Command::Plugins(plugins::PluginsCommand::Iface)),
+        "list" => {
+            let mut json = false;
+            let mut config_path = None;
+            while let Some(arg) = rest.next() {
+                if arg == "--json" {
+                    json = true;
+                } else if arg == "--config" {
+                    config_path = Some(path_value("--config", rest.next())?);
+                } else if let Some(value) = arg.strip_prefix("--config=") {
+                    config_path = Some(path_value("--config", Some(value))?);
+                } else {
+                    return Err(format!("unknown plugins list argument '{arg}'"));
+                }
+            }
+            Ok(Command::Plugins(plugins::PluginsCommand::List {
+                json,
+                config_path,
+            }))
+        }
+        "check" | "test" => {
+            let mut json = false;
+            let mut config_path = None;
+            let mut path: Option<PathBuf> = None;
+            while let Some(arg) = rest.next() {
+                if arg == "--json" {
+                    json = true;
+                } else if arg == "--config" {
+                    config_path = Some(path_value("--config", rest.next())?);
+                } else if let Some(value) = arg.strip_prefix("--config=") {
+                    config_path = Some(path_value("--config", Some(value))?);
+                } else if arg.starts_with('-') {
+                    return Err(format!("unknown plugins {sub} option '{arg}'"));
+                } else if path.is_some() {
+                    return Err(format!("unexpected extra argument '{arg}'"));
+                } else {
+                    path = Some(PathBuf::from(arg));
+                }
+            }
+            let Some(path) = path else {
+                return Err(format!("plugins {sub} requires a .mr plugin path"));
+            };
+            let cmd = if sub == "check" {
+                plugins::PluginsCommand::Check {
+                    path,
+                    json,
+                    config_path,
+                }
+            } else {
+                plugins::PluginsCommand::Test {
+                    path,
+                    json,
+                    config_path,
+                }
+            };
+            Ok(Command::Plugins(cmd))
+        }
+        other => Err(format!(
+            "unknown plugins subcommand '{other}' (expected check, test, list, or iface)"
+        )),
+    }
 }
 
 /// Rejects trailing arguments after a command that takes none.

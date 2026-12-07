@@ -708,6 +708,8 @@ pub enum SourceId {
     Files,
     /// Cobra `__complete` probe, run only for trusted, inspected binaries.
     Cobra,
+    /// Sandboxed Morrow completer plugins.
+    Plugin,
 }
 
 /// Semantic kind of a completion candidate.
@@ -1544,6 +1546,9 @@ pub struct DeckConfig {
     /// Whether aborting a `PS2` continuation writes raw `Ctrl-C` to the PTY
     /// (`true`, Bash) instead of sending `ShellRequest::Abort` (`false`, Zsh).
     pub abort_via_ctrl_c: bool,
+    /// Whether sandboxed Morrow completer plugins are loaded and should be
+    /// queried on completions.
+    pub plugins_enabled: bool,
 }
 
 impl DeckConfig {
@@ -1578,6 +1583,7 @@ impl Default for DeckConfig {
             strip_after_echo: true,
             defer_sync_to_ready: false,
             abort_via_ctrl_c: false,
+            plugins_enabled: false,
         }
     }
 }

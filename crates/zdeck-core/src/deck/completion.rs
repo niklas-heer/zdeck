@@ -102,6 +102,9 @@ impl Deck {
             SourceId::PathCommands,
             SourceId::Carapace,
         ];
+        if self.config.plugins_enabled {
+            sources.push(SourceId::Plugin);
+        }
         if ctx.position_kind == CursorPositionKind::DirectoryArg {
             sources.push(SourceId::Zoxide);
         }

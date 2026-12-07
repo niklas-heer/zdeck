@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use zdeck_core::DeckConfig;
+use zdeck_providers::plugin::PluginProvider;
 use zdeck_shell::{
     BashCapabilities, BashTier, BashVersion, ResolvedShell, ShellKind, ShellSelector, ShellSource,
     resolve_shell,
@@ -610,6 +611,7 @@ fn config_checks(shell: &ResolvedShell) -> Vec<Check> {
         ),
         advisory("icons", Status::Ok, icons_detail(&config, env)),
         advisory("cobra_complete", Status::Ok, cobra_detail(&config)),
+        plugins_check(&config),
         advisory("abbr", Status::Ok, abbr_detail(config.abbr.len())),
         settings,
     ]
@@ -643,6 +645,32 @@ pub fn shell_setting_check(configured: Option<&str>, shell: &ResolvedShell) -> C
             Status::Warn,
             format!("{value:?} is invalid ({err}); {active}"),
         ),
+    }
+}
+
+/// Reports the status of sandboxed Morrow plugins in the configured directory.
+fn plugins_check(config: &FileConfig) -> Check {
+    let plugin_cfg = config.plugin_config();
+    if !plugin_cfg.enabled {
+        return advisory("plugins", Status::Ok, "disabled".to_owned());
+    }
+    let provider = PluginProvider::from_config(&plugin_cfg);
+    let loaded = provider.len();
+    let failed = provider.failures().len();
+    let dir = plugin_cfg
+        .dir
+        .as_ref()
+        .map_or_else(|| "(none)".to_owned(), |p| p.display().to_string());
+    if failed > 0 {
+        advisory(
+            "plugins",
+            Status::Warn,
+            format!("{loaded} loaded, {failed} failed in {dir} (run `zdeck plugins list`)"),
+        )
+    } else if loaded == 0 {
+        advisory("plugins", Status::Ok, format!("0 loaded ({dir})"))
+    } else {
+        advisory("plugins", Status::Ok, format!("{loaded} loaded ({dir})"))
     }
 }
 

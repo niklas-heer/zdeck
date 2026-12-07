@@ -728,3 +728,82 @@ fn history_records_cwd_before_submit_and_exit_metadata_at_end() {
     assert_eq!(row.meta.exit_code, Some(3));
     assert_eq!(row.meta.duration_ms, Some(250));
 }
+
+// ---------------------------------------------------------------------------
+// Morrow completer plugins
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plugins_source_only_queried_when_enabled_and_preempted_on_keystroke() {
+    // Disabled by default: never emits SourceId::Plugin.
+    let mut disabled = H::boot(base_config());
+    disabled.typed("git s");
+    let fx = disabled.stdin(TAB);
+    assert!(
+        !queries(&fx)
+            .iter()
+            .any(|(_, source, _)| *source == SourceId::Plugin),
+        "disabled config must not query Plugin"
+    );
+
+    // Enabled: emits SourceId::Plugin, ranks plugin candidates ahead of Carapace,
+    // and cancels the stale generation on the next keystroke.
+    let mut cfg = base_config();
+    cfg.plugins_enabled = true;
+    let mut h = H::boot(cfg);
+    h.typed("git s");
+    let fx = h.stdin(TAB);
+    let plugin_gen = queries(&fx)
+        .iter()
+        .find_map(|(generation, source, _)| (*source == SourceId::Plugin).then_some(*generation))
+        .expect("enabled config emits SourceId::Plugin query");
+
+    h.feed(Event::Query(QueryReply {
+        generation: plugin_gen,
+        source: SourceId::Carapace,
+        outcome: Ok(QueryData::Candidates(vec![zdeck_core::Candidate {
+            value: "status".into(),
+            display: "status".into(),
+            description: Some("carapace desc".into()),
+            tag: None,
+            kind: zdeck_core::CandidateKind::Subcommand,
+            source: SourceId::Carapace,
+            weight: None,
+            suffix: zdeck_core::Suffix::Space,
+        }])),
+    }));
+    h.feed(Event::Query(QueryReply {
+        generation: plugin_gen,
+        source: SourceId::Plugin,
+        outcome: Ok(QueryData::Candidates(vec![zdeck_core::Candidate {
+            value: "switch".into(),
+            display: "switch".into(),
+            description: Some("plugin branch switch".into()),
+            tag: None,
+            kind: zdeck_core::CandidateKind::Subcommand,
+            source: SourceId::Plugin,
+            weight: Some(100),
+            suffix: zdeck_core::Suffix::Space,
+        }])),
+    }));
+
+    match &h.deck.view().drawer {
+        DrawerView::Completion { menu, .. } => {
+            assert_eq!(menu.rows[0].display, "switch");
+            assert_eq!(
+                menu.rows[0].description.as_deref(),
+                Some("plugin branch switch")
+            );
+        }
+        other => panic!("expected completion menu, got {other:?}"),
+    }
+
+    // Typing another key cancels the old generation immediately.
+    let next_fx = h.typed("w");
+    assert!(
+        next_fx
+            .iter()
+            .any(|eff| matches!(eff, Effect::CancelQueries { before: g } if *g > plugin_gen)),
+        "typing a new keystroke must preempt older plugin generations"
+    );
+}

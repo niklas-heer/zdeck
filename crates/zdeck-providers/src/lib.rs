@@ -7,6 +7,7 @@ pub mod cobra;
 pub mod files;
 pub mod fs;
 pub mod git;
+pub mod plugin;
 pub mod pool;
 pub mod zoxide;
 
