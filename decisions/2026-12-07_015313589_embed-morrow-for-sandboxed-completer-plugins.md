@@ -10,7 +10,7 @@ related_to = ["01M967GCBKWMK103N2JBPP3XDZ"]
 
 ## Decision
 
-Embed Morrow (`morrow-lang/morrow`, pinned to tag `v0.3.0` / commit `f36f02e`, with granular features `compiler`, `stdlib`, `regex`) inside `zdeck-providers` for sandboxed, statically typed user completer plugins, keeping `zdeck-core` pure and sans-I/O.
+Embed Morrow (`morrow-lang/morrow`, pinned to tag `v0.3.1` / commit `2b78c05`, with granular features `compiler`, `stdlib`, `regex`) inside `zdeck-providers` for sandboxed, statically typed user completer plugins, keeping `zdeck-core` pure and sans-I/O.
 
 ## Why
 
