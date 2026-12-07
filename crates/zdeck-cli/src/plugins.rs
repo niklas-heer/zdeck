@@ -13,8 +13,7 @@ use std::process::ExitCode;
 use serde::Serialize;
 use zdeck_providers::plugin::{
     PluginConfig, PluginLoadError, PluginProvider, ZDECK_INTERFACE,
-    check_plugin_source_with_origin, plugin_module_name, render_plugin_trap,
-    test_plugin_source_with_origin,
+    check_plugin_source_with_origin, plugin_module_name, test_plugin_source_with_origin,
 };
 
 use crate::config::{FileConfig, no_color_requested};
@@ -112,8 +111,13 @@ fn run_check(path: &Path, json: bool, cfg: &PluginConfig) -> ExitCode {
                 } else {
                     audit.may_call.join(", ")
                 };
+                let cmds = audit
+                    .commands
+                    .as_deref()
+                    .map_or_else(|| String::from("(all)"), |list| list.join(", "));
                 println!("ok: {} ({})", path.display(), name);
                 println!("  sha256:   {}", audit.sha256);
+                println!("  commands: {cmds}");
                 println!("  may_call: {caps}");
             }
             ExitCode::SUCCESS
@@ -139,13 +143,13 @@ fn run_test(path: &Path, json: bool, cfg: &PluginConfig) -> ExitCode {
     };
     let name = plugin_module_name(path);
     match test_plugin_source_with_origin(&name, &source, Some(path), &cfg.limits) {
-        Ok(report) => {
+        Ok(run) => {
             if json {
-                println!("{}", report.to_json());
+                println!("{}", run.report.to_json());
             } else {
                 let use_color = std::io::stdout().is_terminal() && !no_color_requested();
                 let mut out = String::new();
-                for case in &report.results {
+                for case in &run.report.results {
                     let status = if case.passed { "pass" } else { "FAIL" };
                     let _ = writeln!(
                         out,
@@ -153,8 +157,7 @@ fn run_test(path: &Path, json: bool, cfg: &PluginConfig) -> ExitCode {
                         case.name, case.stats.fuel_used, case.stats.mem_peak
                     );
                     if let Some(trap) = &case.trap {
-                        let rendered =
-                            render_plugin_trap(trap, &name, &source, Some(path), use_color);
+                        let rendered = run.render_trap(trap, use_color);
                         for line in rendered.lines() {
                             let _ = writeln!(out, "         {line}");
                         }
@@ -163,11 +166,11 @@ fn run_test(path: &Path, json: bool, cfg: &PluginConfig) -> ExitCode {
                 let _ = writeln!(
                     out,
                     "result: {} passed, {} failed",
-                    report.passed, report.failed
+                    run.report.passed, run.report.failed
                 );
                 print!("{out}");
             }
-            if report.all_passed() {
+            if run.report.all_passed() {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(CHECK_FAILURE)
@@ -193,6 +196,7 @@ struct ListedPlugin {
     name: String,
     path: Option<String>,
     sha256: String,
+    commands: Option<Vec<String>>,
     may_call: Vec<String>,
 }
 
@@ -221,6 +225,7 @@ fn run_list(json: bool, cfg: &PluginConfig) -> ExitCode {
                     name: plugin.name().to_owned(),
                     path: plugin.path().map(|p| p.display().to_string()),
                     sha256: plugin.audit().sha256.clone(),
+                    commands: plugin.audit().commands.clone(),
                     may_call: plugin.audit().may_call.clone(),
                 })
                 .collect(),

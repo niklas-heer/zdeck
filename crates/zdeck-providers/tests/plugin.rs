@@ -21,7 +21,7 @@ use zdeck_core::{
 use zdeck_providers::plugin::{
     AuditError, Capability, CapabilityPolicy, LoadedPlugin, PluginConfig, PluginHost, PluginLimits,
     PluginLoadError, PluginProvider, PluginRunError, SystemPluginHost,
-    check_plugin_source_with_origin, render_plugin_trap, test_plugin_source,
+    check_plugin_source_with_origin, test_plugin_source, test_plugin_source_with_origin,
 };
 use zdeck_providers::pool::ProviderPool;
 use zdeck_providers::{CancelToken, Provider};
@@ -438,7 +438,7 @@ fn audit_rejects_missing_or_wrong_complete_signature() {
     .expect_err("missing complete");
     assert!(matches!(
         missing,
-        PluginLoadError::Audit(AuditError::MissingExport { export: "complete" })
+        PluginLoadError::Audit(AuditError::Contract(_))
     ));
 
     let wrong_sig = LoadedPlugin::from_source(
@@ -450,7 +450,7 @@ fn audit_rejects_missing_or_wrong_complete_signature() {
     .expect_err("wrong complete signature");
     assert!(matches!(
         wrong_sig,
-        PluginLoadError::Audit(AuditError::InvalidSignature { .. })
+        PluginLoadError::Audit(AuditError::Contract(_))
     ));
 }
 
@@ -749,12 +749,18 @@ test "intentional failure" {
     assert_eq(1, 2)
 }
 "#;
-    let fail_report = test_plugin_source("failing", failing, &limits).expect("compile failing");
-    assert!(!fail_report.all_passed());
-    assert_eq!(fail_report.failed, 1);
-    assert!(fail_report.results[0].trap.is_some());
+    let fail_run = test_plugin_source_with_origin(
+        "failing",
+        failing,
+        Some(std::path::Path::new("plugins/failing.mr")),
+        &limits,
+    )
+    .expect("compile failing");
+    assert!(!fail_run.report.all_passed());
+    assert_eq!(fail_run.report.failed, 1);
+    assert!(fail_run.report.results[0].trap.is_some());
 
-    // Invalid script produces rich multi-span render_diagnostics output and schema_version: 1 JSON.
+    // Invalid script produces rich multi-span CompileError::render output and schema_version: 1 JSON.
     let broken_src =
         "import zdeck\npub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> { 42 }\n";
     let err = check_plugin_source_with_origin(
@@ -786,17 +792,143 @@ test "intentional failure" {
     assert!(diags[0]["code"].is_string());
     assert!(diags[0]["line"].is_u64());
 
-    // Rich render_trap output includes trap kind, source snippet, and origin path.
-    let rendered_trap = render_plugin_trap(
-        fail_report.results[0].trap.as_ref().expect("trap"),
-        "failing",
-        failing,
-        Some(std::path::Path::new("plugins/failing.mr")),
+    // Rich Trap::render via PluginTestRun includes trap kind, source snippet, and origin path.
+    let rendered_trap = fail_run.render_trap(
+        fail_run.report.results[0].trap.as_ref().expect("trap"),
         false,
     );
     assert!(
         rendered_trap.contains("trap [") && rendered_trap.contains("plugins/failing.mr:"),
         "rendered trap should include trap kind and origin path, got:\n{rendered_trap}"
+    );
+}
+
+#[test]
+fn pub_const_commands_routes_plugins_in_o1_without_running_unrelated_vms() {
+    let git_only = r#"
+import zdeck
+
+pub const COMMANDS: List<String> = ["git"]
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    zdeck.git_branches(ctx.cwd)
+        .filter(|b| b.starts_with(ctx.current))
+        .map(|b| zdeck.Candidate(value: b, description: None, kind: zdeck.Kind::Branch))
+}
+"#;
+    // Unrelated plugin targeting "cargo": if invoked for "git", it would trap/spin.
+    let cargo_only = r#"
+import zdeck
+
+pub const COMMANDS: List<String> = ["cargo"]
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    let mut i = 0
+    while i < 1000000 {
+        i = i + 1
+    }
+    [zdeck.Candidate(value: "build", description: None, kind: zdeck.Kind::Subcommand)]
+}
+"#;
+
+    let policy = CapabilityPolicy::default();
+    let limits = PluginLimits::default();
+    let git_plugin =
+        LoadedPlugin::from_source("git_routed", git_only, &policy, &limits).expect("compile git");
+    let cargo_plugin = LoadedPlugin::from_source("cargo_routed", cargo_only, &policy, &limits)
+        .expect("compile cargo");
+
+    assert_eq!(git_plugin.commands(), Some(&["git".to_owned()][..]));
+    assert!(git_plugin.matches_command(Some("git")));
+    assert!(!git_plugin.matches_command(Some("cargo")));
+    assert_eq!(cargo_plugin.commands(), Some(&["cargo".to_owned()][..]));
+
+    // MRBC v3 preserves `pub const COMMANDS` across bytecode round-trip.
+    let mrb = encode(git_plugin.program());
+    let from_mrb = LoadedPlugin::from_bytecode("git_routed", &mrb, &policy).expect("load mrb");
+    assert_eq!(from_mrb.commands(), Some(&["git".to_owned()][..]));
+
+    let host = Arc::new(MockHost {
+        branches: vec!["main".to_owned(), "feature/v3".to_owned()],
+        ..MockHost::default()
+    });
+    let cloned = Arc::clone(&host);
+    let dyn_host: Arc<dyn PluginHost> = cloned;
+    let provider =
+        PluginProvider::from_loaded(vec![git_plugin, cargo_plugin], dyn_host, policy, limits);
+
+    // Querying "git" runs only git_plugin (cargo_plugin is skipped without launching VM).
+    let rows = provider
+        .complete(&make_context(&["git"], "f"), "/repo", &CancelToken::new())
+        .expect("complete git");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].value, "feature/v3");
+    assert_eq!(host.branch_calls.load(Ordering::SeqCst), 1);
+
+    // Querying "hg" skips BOTH routed plugins and makes zero host calls.
+    let empty = provider
+        .complete(&make_context(&["hg"], ""), "/repo", &CancelToken::new())
+        .expect("complete hg");
+    assert_eq!(empty.len(), 0);
+    assert_eq!(host.branch_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn plugins_can_use_std_regex_toml_and_ini_under_pure_policy() {
+    let source = r#"
+import zdeck
+import std.regex as regex
+import std.toml as toml
+import std.ini as ini
+
+pub const COMMANDS: List<String> = ["proj"]
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    let cargo_toml = "[package]\nname = \"zdeck\"\nversion = \"0.3.1\"\n"
+    let git_cfg = "[remote \"origin\"]\n\turl = https://github.com/niklas-heer/zdeck.git\n"
+    let pkg = match toml.parse(cargo_toml) {
+        Ok(doc) => toml.get_string(doc, "package.name").unwrap_or("unknown"),
+        Err(_) => "err",
+    }
+    let remote = match ini.parse_git(git_cfg) {
+        Ok(entries) => ini.get_last_sub(entries, "remote", Some("origin"), "url").unwrap_or("none"),
+        Err(_) => "err",
+    }
+    let tags = ["v0.2.0", "v0.3.0", "draft-wip"].filter(|t| {
+        match regex.is_match("^v[0-9]+\\.[0-9]+\\.[0-9]+$", t) {
+            Ok(matched) => matched && t.starts_with(ctx.current),
+            Err(_) => false,
+        }
+    })
+    tags.map(|t| zdeck.Candidate(
+        value: t,
+        description: Some(pkg + " @ " + remote),
+        kind: zdeck.Kind::Branch,
+    ))
+}
+"#;
+    let policy = CapabilityPolicy::pure_only();
+    let limits = PluginLimits::default();
+    let plugin = LoadedPlugin::from_source("proj_meta", source, &policy, &limits)
+        .expect("std.regex/toml/ini plugin compiles and passes pure_only");
+    assert_eq!(plugin.audit().may_call, Vec::<String>::new());
+    assert_eq!(plugin.commands(), Some(&["proj".to_owned()][..]));
+
+    let out = plugin
+        .run_complete(
+            &make_context(&["proj"], "v0."),
+            "/repo",
+            &MockHost::default(),
+            &policy,
+            &limits,
+            &CancelToken::new(),
+        )
+        .expect("run std.regex/toml/ini plugin");
+    let vals: Vec<&str> = out.candidates.iter().map(|c| c.value.as_str()).collect();
+    assert_eq!(vals, vec!["v0.2.0", "v0.3.0"]);
+    assert_eq!(
+        out.candidates[0].description.as_deref(),
+        Some("zdeck @ https://github.com/niklas-heer/zdeck.git")
     );
 }
 

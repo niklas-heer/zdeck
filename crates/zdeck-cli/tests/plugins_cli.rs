@@ -9,6 +9,8 @@ use tempfile::TempDir;
 const SAMPLE_PLUGIN: &str = r#"
 import zdeck
 
+pub const COMMANDS: List<String> = ["git"]
+
 pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
     let Some("git") = ctx.words.first() else {
         return []
@@ -151,6 +153,7 @@ fn plugins_check_and_test_workflows_human_and_json() {
         serde_json::from_slice(&list_out.stdout).expect("valid list json");
     assert_eq!(listed["plugins"].as_array().expect("plugins").len(), 1);
     assert_eq!(listed["plugins"][0]["name"], "git_branch");
+    assert_eq!(listed["plugins"][0]["commands"][0], "git");
     assert_eq!(listed["failures"].as_array().expect("failures").len(), 1);
 }
 

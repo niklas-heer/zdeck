@@ -1,5 +1,5 @@
-//! Compilation, linking, stepped preemptible execution, and sandboxed test
-//! execution for Morrow completer plugins.
+//! Compilation, typed linking, stepped preemptible execution, and sandboxed
+//! test execution for Morrow completer plugins.
 
 use std::fmt;
 use std::fs;
@@ -7,20 +7,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use morrow::{
-    CallError, CompileLimits, CompileOptions, Diagnostic, Instance, Limits, LinkError, Linker,
-    Program, RenderOptions, RunStats, SourceSet, Step, TestReport, Trap, Vm, compile_with_options,
-    diagnostics_to_json, install_std, load_program, render_diagnostics, render_trap, run_tests,
+    CallError, CompileError, CompileLimits, CompileOptions, Instance, Limits, LinkError, Program,
+    RenderOptions, RunStats, SourceSet, Step, TestReport, Trap, Vm, compile_with_sources,
+    load_program, run_tests,
 };
 use zdeck_core::{Candidate, CursorContext};
 
 use crate::CancelToken;
 
+use super::bindings;
 use super::capabilities::{AuditError, CapabilityPolicy, PluginAudit, audit_program};
 use super::host::{PluginHost, dispatch_host_call};
-use super::iface::{
-    COMPLETE_EXPORT, ZDECK_INTERFACE, ZDECK_MODULE, candidates_from_host_value,
-    context_to_host_value,
-};
+use super::iface::{ZDECK_INTERFACE, ZDECK_MODULE, from_morrow_candidates, to_morrow_context};
 
 /// Default total instruction fuel per completion invocation.
 pub const DEFAULT_FUEL_LIMIT: u64 = 200_000;
@@ -78,20 +76,11 @@ pub enum PluginLoadError {
         /// OS error description.
         message: String,
     },
-    /// Morrow syntax or type diagnostics while compiling `.mr` source.
-    Compile {
-        /// Plugin module name.
-        source_name: String,
-        /// Optional file path shown in rendered diagnostics.
-        origin: Option<PathBuf>,
-        /// Original plugin source.
-        source_text: String,
-        /// Compiler diagnostics in deterministic order.
-        diagnostics: Vec<Diagnostic>,
-    },
+    /// Self-contained Morrow compilation error carrying diagnostics and augmented `SourceSet`.
+    Compile(CompileError),
     /// Invalid or corrupt `.mrb` bytecode image.
     Decode(String),
-    /// Static interface or capability policy failure.
+    /// Static contract or capability policy failure.
     Audit(AuditError),
     /// Linker failed to bind an extern declared by the program.
     Link(LinkError),
@@ -101,38 +90,19 @@ impl PluginLoadError {
     /// Formats compiler diagnostics using Morrow's canonical JSON format (`schema_version: 1`).
     #[must_use]
     pub fn diagnostics_json(&self) -> Option<String> {
-        let Self::Compile {
-            source_name,
-            origin,
-            source_text,
-            diagnostics,
-        } = self
-        else {
-            return None;
-        };
-        let sources = build_source_set(source_name, source_text, origin.as_deref(), true).ok()?;
-        Some(diagnostics_to_json(diagnostics, Some(&sources)))
+        match self {
+            Self::Compile(err) => Some(err.to_json()),
+            _ => None,
+        }
     }
 
-    /// Formats a rich multi-span human diagnostic using `morrow::render_diagnostics`,
+    /// Formats a rich multi-span human diagnostic using `CompileError::render`,
     /// with optional ANSI color codes.
     #[must_use]
     pub fn render_human(&self, color: bool) -> String {
         match self {
             Self::Io { path, message } => format!("failed to read {}: {message}", path.display()),
-            Self::Compile {
-                source_name,
-                origin,
-                source_text,
-                diagnostics,
-            } => {
-                let sources =
-                    build_source_set(source_name, source_text, origin.as_deref(), true).ok();
-                let opts = RenderOptions { color };
-                render_diagnostics(diagnostics, sources.as_ref(), opts)
-                    .trim_end()
-                    .to_owned()
-            }
+            Self::Compile(err) => err.render(RenderOptions { color }).trim_end().to_owned(),
             Self::Decode(message) => format!("invalid Morrow bytecode: {message}"),
             Self::Audit(err) => err.to_string(),
             Self::Link(err) => err.to_string(),
@@ -176,17 +146,18 @@ pub enum PluginRunError {
     Trap(Trap),
     /// Export disappeared or host call failed outside a trap.
     Call(CallError),
-    /// Return value failed `List<zdeck.Candidate>` decoding.
+    /// Return value failed typed `List<zdeck.Candidate>` decoding.
     Decode(String),
 }
 
 impl PluginRunError {
-    /// Formats a runtime error, using `morrow::render_trap` (source snippet,
-    /// stack frames, limits, and `TrapKind::help`) for VM traps.
+    /// Formats a runtime error, using `Trap::render` (source snippet, stack
+    /// frames, limits, and `TrapKind::help`) for VM traps.
     #[must_use]
     pub fn render_human(&self, sources: Option<&SourceSet>, color: bool) -> String {
         match self {
-            Self::Trap(trap) => render_trap(trap, sources, RenderOptions { color })
+            Self::Trap(trap) => trap
+                .render(sources, RenderOptions { color })
                 .trim_end()
                 .to_owned(),
             other => other.to_string(),
@@ -211,6 +182,7 @@ impl std::error::Error for PluginRunError {}
 pub struct LoadedPlugin {
     name: String,
     path: Option<PathBuf>,
+    sources: Option<SourceSet>,
     audit: PluginAudit,
     instance: Instance<()>,
 }
@@ -222,6 +194,7 @@ impl fmt::Debug for LoadedPlugin {
             .field("path", &self.path)
             .field("sha256", &self.audit.sha256)
             .field("may_call", &self.audit.may_call)
+            .field("commands", &self.audit.commands)
             .finish_non_exhaustive()
     }
 }
@@ -231,7 +204,7 @@ impl LoadedPlugin {
     ///
     /// # Errors
     ///
-    /// Returns [`PluginLoadError`] on syntax, type, capability audit, or linking failure.
+    /// Returns [`PluginLoadError`] on syntax, type, contract/capability audit, or linking failure.
     pub fn from_source(
         name: impl Into<String>,
         source: &str,
@@ -239,8 +212,9 @@ impl LoadedPlugin {
         limits: &PluginLimits,
     ) -> Result<Self, PluginLoadError> {
         let name = name.into();
-        let program = compile_plugin_source(&name, source, None, &limits.compile, false)?;
-        Self::from_program(name, None, &program, policy)
+        let (program, sources) =
+            compile_plugin_source(&name, source, None, &limits.compile, false)?;
+        Self::from_program(name, None, Some(sources), &program, policy)
     }
 
     /// Loads, validates, audits, and links a precompiled `.mrb` bytecode plugin.
@@ -256,7 +230,7 @@ impl LoadedPlugin {
         let name = name.into();
         let program =
             load_program(bytes).map_err(|err| PluginLoadError::Decode(err.to_string()))?;
-        Self::from_program(name, None, &program, policy)
+        Self::from_program(name, None, None, &program, policy)
     }
 
     /// Loads a `.mr` or `.mrb` plugin file from disk.
@@ -285,9 +259,15 @@ impl LoadedPlugin {
                 path: path.to_path_buf(),
                 message: err.to_string(),
             })?;
-            let program =
+            let (program, sources) =
                 compile_plugin_source(&name, &source, Some(path), &limits.compile, false)?;
-            Self::from_program(name, Some(path.to_path_buf()), &program, policy)?
+            Self::from_program(
+                name,
+                Some(path.to_path_buf()),
+                Some(sources),
+                &program,
+                policy,
+            )?
         };
         loaded.path = Some(path.to_path_buf());
         Ok(loaded)
@@ -296,14 +276,18 @@ impl LoadedPlugin {
     fn from_program(
         name: String,
         path: Option<PathBuf>,
+        sources: Option<SourceSet>,
         program: &Arc<Program>,
         policy: &CapabilityPolicy,
     ) -> Result<Self, PluginLoadError> {
         let audit = audit_program(program, policy).map_err(PluginLoadError::Audit)?;
-        let instance = link_deferred(program).map_err(PluginLoadError::Link)?;
+        let instance = bindings::deferred_linker::<()>()
+            .and_then(|linker| linker.instantiate(program))
+            .map_err(PluginLoadError::Link)?;
         Ok(Self {
             name,
             path,
+            sources,
             audit,
             instance,
         })
@@ -321,10 +305,34 @@ impl LoadedPlugin {
         self.path.as_deref()
     }
 
-    /// Static audit manifest (`sha256`, `may_call`, `schema_json`).
+    /// Augmented [`SourceSet`] retained for rich trap rendering, if loaded from `.mr` source.
+    #[must_use]
+    pub const fn sources(&self) -> Option<&SourceSet> {
+        self.sources.as_ref()
+    }
+
+    /// Static audit manifest (`sha256`, `may_call`, `commands`, `schema_json`).
     #[must_use]
     pub const fn audit(&self) -> &PluginAudit {
         &self.audit
+    }
+
+    /// Static `pub const COMMANDS: List<String>` routing list, if declared by this plugin.
+    #[must_use]
+    pub fn commands(&self) -> Option<&[String]> {
+        self.audit.commands.as_deref()
+    }
+
+    /// Returns `true` if this plugin should run for `command`.
+    ///
+    /// Plugins without `pub const COMMANDS` always match (`true`) for backward
+    /// compatibility; plugins declaring `COMMANDS` only match listed commands.
+    #[must_use]
+    pub fn matches_command(&self, command: Option<&str>) -> bool {
+        let Some(allowed) = self.commands() else {
+            return true;
+        };
+        command.is_some_and(|cmd| allowed.iter().any(|entry| entry == cmd))
     }
 
     /// Underlying verified Morrow [`Program`].
@@ -333,7 +341,8 @@ impl LoadedPlugin {
         self.instance.program()
     }
 
-    /// Runs `complete(ctx)` using cooperative stepped execution (`start`/`resume`/`provide`/`cancel`).
+    /// Runs `complete(ctx)` using cooperative stepped execution (`start_complete` /
+    /// `resume` / `decode_pending_call` / `provide` / `cancel`).
     ///
     /// Checks `cancel` before starting, between every fuel slice, and before/after
     /// every deferred host capability call. Cancelling releases VM state immediately.
@@ -355,10 +364,9 @@ impl LoadedPlugin {
         }
 
         let mut vm = Vm::new();
-        let arg = context_to_host_value(context, cwd);
-        self.instance
-            .start(&mut vm, COMPLETE_EXPORT, &[arg], limits.vm)
-            .map_err(map_call_error)?;
+        let ctx = to_morrow_context(context, cwd);
+        bindings::start_complete(&self.instance, &mut vm, ctx, limits.vm)
+            .map_err(map_invoke_error)?;
 
         let slice_fuel = limits.slice_fuel.max(1);
         let mut slices: u64 = 0;
@@ -381,9 +389,9 @@ impl LoadedPlugin {
 
             match step {
                 Step::Done(outcome) => {
-                    let candidates =
-                        candidates_from_host_value(&outcome.value, limits.max_candidates)
-                            .map_err(|err| PluginRunError::Decode(err.message))?;
+                    let rows = bindings::decode_complete_return(&outcome.value)
+                        .map_err(|err| PluginRunError::Decode(err.message))?;
+                    let candidates = from_morrow_candidates(rows, limits.max_candidates);
                     return Ok(PluginRunOutcome {
                         candidates,
                         stats: outcome.stats,
@@ -397,12 +405,13 @@ impl LoadedPlugin {
                         self.instance.cancel(&mut vm);
                         return Err(PluginRunError::Cancelled);
                     }
-                    let extern_name = self
-                        .instance
-                        .extern_name(pending.extern_idx)
-                        .unwrap_or("<unknown>");
-                    let reply =
-                        dispatch_host_call(host, policy, extern_name, &pending.args, cancel);
+                    let reply = match bindings::decode_pending_call(&self.instance, &pending) {
+                        Ok(call) => dispatch_host_call(host, policy, call, cancel),
+                        Err(err) => super::host::HostCallReply {
+                            value: Err(morrow::HostError::new(err.message)),
+                            fuel: 0,
+                        },
+                    };
                     host_calls = host_calls.saturating_add(1);
                     if cancel.is_cancelled() {
                         self.instance.cancel(&mut vm);
@@ -418,7 +427,7 @@ impl LoadedPlugin {
     }
 }
 
-/// Checks a `.mr` plugin source (syntax, types, `test` blocks, and capability audit).
+/// Checks a `.mr` plugin source (syntax, types, `test` blocks, contract, and capability audit).
 ///
 /// # Errors
 ///
@@ -444,8 +453,28 @@ pub fn check_plugin_source_with_origin(
     policy: &CapabilityPolicy,
     limits: &PluginLimits,
 ) -> Result<PluginAudit, PluginLoadError> {
-    let program = compile_plugin_source(name, source, origin, &limits.compile, true)?;
+    let (program, _) = compile_plugin_source(name, source, origin, &limits.compile, true)?;
     audit_program(&program, policy).map_err(PluginLoadError::Audit)
+}
+
+/// Result of compiling and running a `.mr` plugin's sandboxed `test` suite,
+/// retaining the augmented [`SourceSet`] for rich trap rendering.
+#[derive(Debug, Clone)]
+pub struct PluginTestRun {
+    /// Test pass/fail counts and per-case results.
+    pub report: TestReport,
+    /// Augmented `SourceSet` (including `std.*`) for [`Trap::render`].
+    pub sources: SourceSet,
+}
+
+impl PluginTestRun {
+    /// Renders a failing case's [`Trap`] with source snippets, stack frames, and help text.
+    #[must_use]
+    pub fn render_trap(&self, trap: &Trap, color: bool) -> String {
+        trap.render(Some(&self.sources), RenderOptions { color })
+            .trim_end()
+            .to_owned()
+    }
 }
 
 /// Compiles a `.mr` plugin with `include_tests: true` and runs all sandboxed
@@ -459,10 +488,11 @@ pub fn test_plugin_source(
     source: &str,
     limits: &PluginLimits,
 ) -> Result<TestReport, PluginLoadError> {
-    test_plugin_source_with_origin(name, source, None, limits)
+    test_plugin_source_with_origin(name, source, None, limits).map(|run| run.report)
 }
 
-/// Same as [`test_plugin_source`], recording `origin` as the display path in diagnostics.
+/// Same as [`test_plugin_source`], recording `origin` as the display path and
+/// returning the augmented [`SourceSet`] for rich trap rendering.
 ///
 /// # Errors
 ///
@@ -472,33 +502,19 @@ pub fn test_plugin_source_with_origin(
     source: &str,
     origin: Option<&Path>,
     limits: &PluginLimits,
-) -> Result<TestReport, PluginLoadError> {
-    let program = compile_plugin_source(name, source, origin, &limits.compile, true)?;
-    Ok(run_tests(&program, limits.vm))
+) -> Result<PluginTestRun, PluginLoadError> {
+    let (program, sources) = compile_plugin_source(name, source, origin, &limits.compile, true)?;
+    let report = run_tests(&program, limits.vm);
+    Ok(PluginTestRun { report, sources })
 }
 
-/// Renders a Morrow runtime [`Trap`] against `source` using `morrow::render_trap`.
-#[must_use]
-pub fn render_plugin_trap(
-    trap: &Trap,
+fn compile_plugin_source(
     name: &str,
     source: &str,
     origin: Option<&Path>,
-    color: bool,
-) -> String {
-    let sources = build_source_set(name, source, origin, true).ok();
-    render_trap(trap, sources.as_ref(), RenderOptions { color })
-        .trim_end()
-        .to_owned()
-}
-
-/// Builds a `SourceSet` containing the embedded `zdeck` host interface and the plugin module.
-fn build_source_set(
-    name: &str,
-    source: &str,
-    origin: Option<&Path>,
-    with_std_modules: bool,
-) -> Result<SourceSet, PluginLoadError> {
+    limits: &CompileLimits,
+    include_tests: bool,
+) -> Result<(Arc<Program>, SourceSet), PluginLoadError> {
     let mut sources = SourceSet::new();
     sources
         .add(ZDECK_MODULE, ZDECK_INTERFACE)
@@ -512,46 +528,24 @@ fn build_source_set(
         path: origin.map_or_else(|| PathBuf::from(name), Path::to_path_buf),
         message: err.to_string(),
     })?;
-    if with_std_modules {
-        let _ = install_std(&mut sources);
-    }
-    Ok(sources)
-}
-
-fn compile_plugin_source(
-    name: &str,
-    source: &str,
-    origin: Option<&Path>,
-    limits: &CompileLimits,
-    include_tests: bool,
-) -> Result<Arc<Program>, PluginLoadError> {
-    let sources = build_source_set(name, source, origin, false)?;
     let options = CompileOptions {
         limits: *limits,
         include_tests,
     };
-    compile_with_options(&sources, name, &options).map_err(|diagnostics| PluginLoadError::Compile {
-        source_name: name.to_owned(),
-        origin: origin.map(Path::to_path_buf),
-        source_text: source.to_owned(),
-        diagnostics,
-    })
-}
-
-/// Links a program with every `zdeck.*` extern deferred so the stepped loop
-/// controls cancellation, policy checks, and host fuel charging.
-fn link_deferred(program: &Arc<Program>) -> Result<Instance<()>, LinkError> {
-    let mut linker = Linker::<()>::new();
-    linker.defer("zdeck.git_branches")?;
-    linker.defer("zdeck.git_remotes")?;
-    linker.defer("zdeck.env")?;
-    linker.instantiate(program)
+    compile_with_sources(&sources, name, &options).map_err(PluginLoadError::Compile)
 }
 
 fn map_call_error(err: CallError) -> PluginRunError {
     match err {
         CallError::Trap(trap) => PluginRunError::Trap(trap),
         other @ CallError::ExportNotFound(_) => PluginRunError::Call(other),
+    }
+}
+
+fn map_invoke_error(err: bindings::InvokeError) -> PluginRunError {
+    match err {
+        bindings::InvokeError::Convert(conv) => PluginRunError::Decode(conv.message),
+        bindings::InvokeError::Call(call) => map_call_error(call),
     }
 }
 

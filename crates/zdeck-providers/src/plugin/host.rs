@@ -6,13 +6,13 @@
 
 use std::time::Duration;
 
-use morrow::{FromValue, HostError, HostValue};
+use morrow::{HostError, HostValue, IntoValue};
 
 use crate::CancelToken;
 use crate::pool::run_subprocess_bounded_with_status;
 
+use super::bindings::ExternCall;
 use super::capabilities::CapabilityPolicy;
-use super::iface::{option_string_to_host_value, string_list_to_host_value};
 
 /// Wall-clock budget for one host `git` helper call.
 pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -76,14 +76,15 @@ pub trait PluginHost: Send + Sync {
     fn env(&self, name: &str) -> Option<String>;
 }
 
-/// Dispatches a deferred `zdeck.*` extern call against `host` and `policy`.
+/// Dispatches a typed [`ExternCall`] decoded by `bindings::decode_pending_call`
+/// against `host` and `policy`.
 pub fn dispatch_host_call(
     host: &dyn PluginHost,
     policy: &CapabilityPolicy,
-    extern_name: &str,
-    args: &[HostValue],
+    call: ExternCall,
     cancel: &CancelToken,
 ) -> HostCallReply {
+    let extern_name = call.name();
     if !policy.permits_extern(extern_name) {
         return HostCallReply {
             value: Err(HostError::new(format!(
@@ -93,55 +94,44 @@ pub fn dispatch_host_call(
         };
     }
 
-    match extern_name {
-        "zdeck.git_branches" => {
-            let value = first_string_arg(args, extern_name)
-                .and_then(|cwd| host.git_branches(&cwd, cancel))
-                .and_then(|branches| {
-                    string_list_to_host_value(branches).map_err(|err| HostError::new(err.message))
-                });
+    match call {
+        ExternCall::GitBranches { cwd } => {
+            let value = host.git_branches(&cwd, cancel).and_then(|branches| {
+                branches
+                    .into_value()
+                    .map_err(|err| HostError::new(err.message))
+            });
             HostCallReply {
                 value,
                 fuel: GIT_BRANCHES_FUEL,
             }
         }
-        "zdeck.git_remotes" => {
-            let value = first_string_arg(args, extern_name)
-                .and_then(|cwd| host.git_remotes(&cwd, cancel))
-                .and_then(|remotes| {
-                    string_list_to_host_value(remotes).map_err(|err| HostError::new(err.message))
-                });
+        ExternCall::GitRemotes { cwd } => {
+            let value = host.git_remotes(&cwd, cancel).and_then(|remotes| {
+                remotes
+                    .into_value()
+                    .map_err(|err| HostError::new(err.message))
+            });
             HostCallReply {
                 value,
                 fuel: GIT_REMOTES_FUEL,
             }
         }
-        "zdeck.env" => {
-            let value = first_string_arg(args, extern_name).and_then(|name| {
-                let exposed = if policy.permits_env(&name) {
-                    host.env(&name)
-                } else {
-                    None
-                };
-                option_string_to_host_value(exposed).map_err(|err| HostError::new(err.message))
-            });
+        ExternCall::Env { name } => {
+            let exposed = if policy.permits_env(&name) {
+                host.env(&name)
+            } else {
+                None
+            };
+            let value = exposed
+                .into_value()
+                .map_err(|err| HostError::new(err.message));
             HostCallReply {
                 value,
                 fuel: ENV_FUEL,
             }
         }
-        other => HostCallReply {
-            value: Err(HostError::new(format!("unknown host extern `{other}`"))),
-            fuel: 0,
-        },
     }
-}
-
-fn first_string_arg(args: &[HostValue], extern_name: &str) -> Result<String, HostError> {
-    let first = args
-        .first()
-        .ok_or_else(|| HostError::new(format!("missing argument for `{extern_name}`")))?;
-    String::from_value(first).map_err(|err| HostError::new(err.message))
 }
 
 /// Production [`PluginHost`] backed by bounded `git` subprocesses and `std::env`.

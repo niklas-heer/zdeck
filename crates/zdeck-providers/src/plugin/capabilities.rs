@@ -1,15 +1,19 @@
-//! Static capability auditing for Morrow plugins using `morrow::export_reaches`.
+//! Static contract verification, `pub const COMMANDS` routing metadata, and
+//! capability auditing for Morrow plugins using `morrow bindgen` and
+//! `morrow::export_reaches`.
 //!
 //! Every plugin is audited against [`CapabilityPolicy`] before executing a single
-//! instruction: `complete` must exist with the expected signature, and every
-//! host extern reachable from `complete` must be explicitly permitted.
+//! instruction: `bindings::verify` checks the full structural contract (export
+//! and extern signatures plus every record field and enum variant), and
+//! `export_reaches` ensures every reachable host extern is explicitly permitted.
 
 use std::collections::BTreeSet;
 use std::fmt;
 
 use morrow::{Program, export_reaches, program_schema_json, program_sha256};
 
-use super::iface::{COMPLETE_EXPORT, EXPECTED_PARAM_TYPE, EXPECTED_RETURN_TYPE};
+use super::bindings;
+use super::iface::{COMMANDS_CONST, COMPLETE_EXPORT};
 
 /// Default environment variables exposed to plugins when `Capability::Env` is enabled.
 pub const DEFAULT_ALLOWED_ENV: &[&str] = &["GIT_DEFAULT_BRANCH"];
@@ -125,25 +129,21 @@ pub struct PluginAudit {
     pub sha256: String,
     /// Sorted qualified host extern names reachable from `complete`.
     pub may_call: Vec<String>,
+    /// Optional static `pub const COMMANDS: List<String>` declared by the plugin.
+    ///
+    /// When present, `zdeck` skips invoking the plugin unless the active command
+    /// matches an entry in this list.
+    pub commands: Option<Vec<String>>,
     /// Canonical Morrow JSON capability manifest (`program_schema_json`).
     pub schema_json: String,
 }
 
-/// Reasons a compiled plugin fails static interface or capability auditing.
+/// Reasons a compiled plugin fails static contract or capability auditing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuditError {
-    /// The program does not export `pub fn complete`.
-    MissingExport {
-        /// Expected export name.
-        export: &'static str,
-    },
-    /// The `complete` export does not match `(zdeck.Context) -> List<zdeck.Candidate>`.
-    InvalidSignature {
-        /// Actual rendered parameter types.
-        params: Vec<String>,
-        /// Actual rendered return type.
-        ret: String,
-    },
+    /// The program failed `morrow bindgen`'s structural contract verification
+    /// (missing export, wrong signature, or mismatched record/enum/extern types).
+    Contract(bindings::VerifyError),
     /// `complete` can reach one or more disallowed or unknown host externs.
     DisallowedCapabilities {
         /// Denied qualified extern names, sorted.
@@ -154,14 +154,7 @@ pub enum AuditError {
 impl fmt::Display for AuditError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingExport { export } => {
-                write!(f, "plugin does not export `pub fn {export}`")
-            }
-            Self::InvalidSignature { params, ret } => write!(
-                f,
-                "export `{COMPLETE_EXPORT}` has signature ({}) -> {ret}, expected ({EXPECTED_PARAM_TYPE}) -> {EXPECTED_RETURN_TYPE}",
-                params.join(", ")
-            ),
+            Self::Contract(err) => write!(f, "plugin contract check failed: {err}"),
             Self::DisallowedCapabilities { denied } => write!(
                 f,
                 "plugin export `{COMPLETE_EXPORT}` may call disallowed host capabilities: {}",
@@ -173,36 +166,23 @@ impl fmt::Display for AuditError {
 
 impl std::error::Error for AuditError {}
 
-/// Statically audits `program` against the `zdeck` contract and `policy` without
-/// running a single VM instruction.
+/// Statically verifies `program` against the generated `zdeck` contract and
+/// `policy` without running a single VM instruction.
 ///
 /// # Errors
 ///
-/// Returns [`AuditError`] if `complete` is missing, has the wrong type signature,
-/// or can reach any extern not permitted by `policy`.
+/// Returns [`AuditError`] if `complete` or any `zdeck` type/extern mismatches the
+/// contract, or if `complete` can reach any extern not permitted by `policy`.
 pub fn audit_program(
     program: &Program,
     policy: &CapabilityPolicy,
 ) -> Result<PluginAudit, AuditError> {
-    let Some((_, func)) = program.find_export(COMPLETE_EXPORT) else {
-        return Err(AuditError::MissingExport {
-            export: COMPLETE_EXPORT,
-        });
-    };
+    bindings::verify(program).map_err(AuditError::Contract)?;
 
-    let params: Vec<String> = func
-        .sig
-        .params
-        .iter()
-        .map(|ty| ty.display_with(&program.types))
-        .collect();
-    let ret = func.sig.ret.display_with(&program.types);
-    if params.as_slice() != [EXPECTED_PARAM_TYPE] || ret != EXPECTED_RETURN_TYPE {
-        return Err(AuditError::InvalidSignature { params, ret });
-    }
-
-    let may_call = export_reaches(program, COMPLETE_EXPORT).ok_or(AuditError::MissingExport {
-        export: COMPLETE_EXPORT,
+    let may_call = export_reaches(program, COMPLETE_EXPORT).ok_or_else(|| {
+        AuditError::Contract(bindings::VerifyError {
+            message: format!("plugin does not export `{COMPLETE_EXPORT}`"),
+        })
     })?;
     let denied: Vec<String> = may_call
         .iter()
@@ -213,9 +193,14 @@ pub fn audit_program(
         return Err(AuditError::DisallowedCapabilities { denied });
     }
 
+    let commands = program
+        .pub_const_strings(COMMANDS_CONST)
+        .map(|items| items.into_iter().map(str::to_owned).collect());
+
     Ok(PluginAudit {
         sha256: program_sha256(program),
         may_call,
+        commands,
         schema_json: program_schema_json(program),
     })
 }

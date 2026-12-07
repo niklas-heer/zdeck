@@ -2,18 +2,24 @@
 //!
 //! Plugins live as `.mr` source files or precompiled `.mrb` bytecode images
 //! (by default under `$XDG_CONFIG_HOME/zdeck/plugins`). Every plugin is
-//! statically checked against the embedded `zdeck` host interface and audited
-//! with `morrow::export_reaches` before executing a single instruction.
+//! statically verified against the generated `zdeck` host contract ([`bindings`])
+//! and audited with `morrow::export_reaches` before executing a single
+//! instruction.
 //!
-//! During completion, each plugin executes cooperatively through Morrow's
-//! stepped API (`start`/`resume`/`provide`/`cancel`) under strict fuel and
-//! memory caps so new keystrokes preempt running plugins promptly.
+//! Plugins that declare `pub const COMMANDS: List<String>` are indexed in an
+//! `O(1)` command routing table so unrelated commands skip the VM completely.
+//! Matching plugins execute cooperatively through Morrow's stepped API
+//! (`start_complete`/`resume`/`provide`/`cancel`) under strict fuel and memory
+//! caps so new keystrokes preempt running plugins promptly.
 
+#[allow(dead_code)]
+pub mod bindings;
 pub mod capabilities;
 pub mod host;
 pub mod iface;
 pub mod runtime;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,12 +37,12 @@ pub use self::host::{
     DEFAULT_GIT_TIMEOUT, ENV_FUEL, GIT_BRANCHES_FUEL, GIT_REMOTES_FUEL, HostCallReply, PluginHost,
     SystemPluginHost,
 };
-pub use self::iface::{COMPLETE_EXPORT, ZDECK_INTERFACE, ZDECK_MODULE};
+pub use self::iface::{COMMANDS_CONST, COMPLETE_EXPORT, ZDECK_INTERFACE, ZDECK_MODULE};
 pub use self::runtime::{
     DEFAULT_CALL_DEPTH, DEFAULT_FUEL_LIMIT, DEFAULT_MAX_CANDIDATES, DEFAULT_MEMORY_LIMIT_BYTES,
     DEFAULT_SLICE_FUEL, LoadedPlugin, PluginLimits, PluginLoadError, PluginRunError,
-    PluginRunOutcome, check_plugin_source, check_plugin_source_with_origin, plugin_module_name,
-    render_plugin_trap, test_plugin_source, test_plugin_source_with_origin,
+    PluginRunOutcome, PluginTestRun, check_plugin_source, check_plugin_source_with_origin,
+    plugin_module_name, test_plugin_source, test_plugin_source_with_origin,
 };
 
 /// Report of a plugin file that failed to load while scanning a directory.
@@ -91,6 +97,10 @@ pub fn default_plugins_dir() -> Option<PathBuf> {
 /// Completion provider executing sandboxed Morrow plugins for [`SourceId::Plugin`].
 pub struct PluginProvider {
     plugins: Vec<LoadedPlugin>,
+    /// Indices into `plugins` keyed by statically declared `pub const COMMANDS`.
+    by_command: BTreeMap<String, Vec<usize>>,
+    /// Indices into `plugins` that did not declare `pub const COMMANDS` (always run).
+    wildcard_plugins: Vec<usize>,
     failures: Vec<PluginLoadFailure>,
     host: Arc<dyn PluginHost>,
     policy: CapabilityPolicy,
@@ -101,6 +111,8 @@ impl std::fmt::Debug for PluginProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PluginProvider")
             .field("plugins", &self.plugins)
+            .field("routed_commands", &self.by_command.len())
+            .field("wildcard_plugins", &self.wildcard_plugins.len())
             .field("failures", &self.failures.len())
             .field("policy", &self.policy)
             .field("limits", &self.limits)
@@ -112,13 +124,13 @@ impl PluginProvider {
     /// Creates an empty provider with no loaded plugins.
     #[must_use]
     pub fn empty() -> Self {
-        Self {
-            plugins: Vec::new(),
-            failures: Vec::new(),
-            host: Arc::new(SystemPluginHost::new()),
-            policy: CapabilityPolicy::default(),
-            limits: PluginLimits::default(),
-        }
+        Self::build(
+            Vec::new(),
+            Vec::new(),
+            Arc::new(SystemPluginHost::new()),
+            CapabilityPolicy::default(),
+            PluginLimits::default(),
+        )
     }
 
     /// Loads every `.mr` and `.mrb` file in `config.dir` (sorted deterministically by path).
@@ -135,13 +147,13 @@ impl PluginProvider {
     #[must_use]
     pub fn from_config_with_host(config: &PluginConfig, host: Arc<dyn PluginHost>) -> Self {
         if !config.enabled {
-            return Self {
-                plugins: Vec::new(),
-                failures: Vec::new(),
+            return Self::build(
+                Vec::new(),
+                Vec::new(),
                 host,
-                policy: config.policy.clone(),
-                limits: config.limits,
-            };
+                config.policy.clone(),
+                config.limits,
+            );
         }
         let mut plugins = Vec::new();
         let mut failures = Vec::new();
@@ -153,13 +165,13 @@ impl PluginProvider {
                 }
             }
         }
-        Self {
+        Self::build(
             plugins,
             failures,
             host,
-            policy: config.policy.clone(),
-            limits: config.limits,
-        }
+            config.policy.clone(),
+            config.limits,
+        )
     }
 
     /// Constructs a provider directly from pre-loaded plugins (useful in tests and benchmarks).
@@ -170,9 +182,35 @@ impl PluginProvider {
         policy: CapabilityPolicy,
         limits: PluginLimits,
     ) -> Self {
+        Self::build(plugins, Vec::new(), host, policy, limits)
+    }
+
+    fn build(
+        plugins: Vec<LoadedPlugin>,
+        failures: Vec<PluginLoadFailure>,
+        host: Arc<dyn PluginHost>,
+        policy: CapabilityPolicy,
+        limits: PluginLimits,
+    ) -> Self {
+        let mut by_command: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut wildcard_plugins = Vec::new();
+        for (idx, plugin) in plugins.iter().enumerate() {
+            if let Some(commands) = plugin.commands() {
+                for cmd in commands {
+                    let list = by_command.entry(cmd.clone()).or_default();
+                    if list.last().copied() != Some(idx) {
+                        list.push(idx);
+                    }
+                }
+            } else {
+                wildcard_plugins.push(idx);
+            }
+        }
         Self {
             plugins,
-            failures: Vec::new(),
+            by_command,
+            wildcard_plugins,
+            failures,
             host,
             policy,
             limits,
@@ -203,7 +241,29 @@ impl PluginProvider {
         &self.failures
     }
 
-    /// Runs all loaded plugins for `context` and `cwd`, returning merged candidates.
+    /// Returns indices of plugins eligible for `context`, in deterministic load order.
+    ///
+    /// Uses `pub const COMMANDS` routing so plugins targeting other commands are
+    /// skipped in `O(1)` without launching the VM.
+    fn routed_indices(&self, context: &CursorContext) -> Vec<usize> {
+        let active_cmd = context
+            .words
+            .get(..context.word_index)
+            .and_then(|preceding| preceding.first())
+            .map(String::as_str)
+            .or(context.command.as_deref());
+        let mut indices = self.wildcard_plugins.clone();
+        if let Some(cmd) = active_cmd
+            && let Some(routed) = self.by_command.get(cmd)
+        {
+            indices.extend_from_slice(routed);
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+
+    /// Runs matching plugins for `context` and `cwd`, returning merged candidates.
     ///
     /// # Errors
     ///
@@ -218,10 +278,13 @@ impl PluginProvider {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        for plugin in &self.plugins {
+        for idx in self.routed_indices(context) {
             if cancel.is_cancelled() {
                 return Err(QueryError::Cancelled);
             }
+            let Some(plugin) = self.plugins.get(idx) else {
+                continue;
+            };
             match plugin.run_complete(
                 context,
                 cwd,
