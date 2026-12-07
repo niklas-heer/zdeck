@@ -660,7 +660,32 @@ pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
 
 #[test]
 fn provider_pool_preempts_stale_generation_and_isolates_plugin_traps() {
-    let policy = CapabilityPolicy::pure_only();
+    struct GatedHost {
+        entered_tx: mpsc::SyncSender<()>,
+    }
+
+    impl PluginHost for GatedHost {
+        fn git_branches(&self, cwd: &str, cancel: &CancelToken) -> Result<Vec<String>, HostError> {
+            if cwd == "/slow-gen1" {
+                let _ = self.entered_tx.try_send(());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !cancel.is_cancelled() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Ok(vec!["main".to_owned()])
+        }
+
+        fn git_remotes(&self, _cwd: &str, _cancel: &CancelToken) -> Result<Vec<String>, HostError> {
+            Ok(Vec::new())
+        }
+
+        fn env(&self, _name: &str) -> Option<String> {
+            None
+        }
+    }
+
+    let policy = CapabilityPolicy::default();
     let mut limits = PluginLimits::default();
     limits.vm.fuel = 5_000;
     limits.slice_fuel = 200;
@@ -679,12 +704,27 @@ pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
         &limits,
     )
     .expect("compile broken");
+    let gated_git = LoadedPlugin::from_source(
+        "gated_git",
+        r#"
+import zdeck
+pub const COMMANDS: List<String> = ["git"]
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    zdeck.git_branches(ctx.cwd)
+        .map(|b| zdeck.Candidate(value: b, description: None, kind: zdeck.Kind::Branch))
+}
+"#,
+        &policy,
+        &limits,
+    )
+    .expect("compile gated_git");
     let healthy =
         LoadedPlugin::from_source("deploy", PURE_PLUGIN, &policy, &limits).expect("compile pure");
 
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
     let provider = Arc::new(PluginProvider::from_loaded(
-        vec![broken, healthy],
-        Arc::new(MockHost::default()),
+        vec![broken, gated_git, healthy],
+        Arc::new(GatedHost { entered_tx }),
         policy,
         limits,
     ));
@@ -693,16 +733,21 @@ pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
     let mut pool = ProviderPool::new(2, tx);
     pool.register(provider);
 
-    // Submit gen 1, immediately supersede with gen 2.
+    // Submit gen 1 and wait until it is actively inside the deferred host call.
     pool.submit(QueryRequest {
         generation: Generation(1),
         source: SourceId::Plugin,
         kind: QueryKind::Complete {
-            context: make_context(&["deploy"], "s"),
-            cwd: "/repo".to_owned(),
+            context: make_context(&["git"], ""),
+            cwd: "/slow-gen1".to_owned(),
             explicit: false,
         },
     });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("gen 1 entered host call");
+
+    // Preempt gen 1 cleanly via cancel_before(gen 2), then run gen 2.
     pool.cancel_before(Generation(2));
     pool.submit(QueryRequest {
         generation: Generation(2),
