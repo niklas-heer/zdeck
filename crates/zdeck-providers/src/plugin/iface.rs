@@ -15,9 +15,6 @@ pub const ZDECK_MODULE: &str = "zdeck";
 /// Exported entry point every completer plugin must define.
 pub const COMPLETE_EXPORT: &str = "complete";
 
-/// Optional static `pub const` name declaring the commands a plugin handles.
-pub const COMMANDS_CONST: &str = "COMMANDS";
-
 /// Embedded Morrow source for the `zdeck` host interface module, generated
 /// directly by `morrow bindgen` so interface and bindings never drift.
 pub const ZDECK_INTERFACE: &str = bindings::INTERFACE_SOURCE;

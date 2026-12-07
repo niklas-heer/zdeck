@@ -199,19 +199,17 @@ fn morrow_config_mr_file_configures_plugins_and_cli() {
 pub record Plugins {{
     enabled: Bool = true,
     dir: String = "{escaped_dir}",
-    allow_capabilities: List<String>,
+    allow_capabilities: List<String> = ["git_branches"],
 }}
 
 pub record Config {{
-    theme: String = "tokyo-night",
+    theme: String = "auto",
     icons: Bool = true,
-    plugins: Plugins,
+    plugins: Plugins = Plugins(),
 }}
 
 pub fn config() -> Config {{
-    Config(
-        plugins: Plugins(allow_capabilities: ["git_branches"]),
-    )
+    Config(theme: "tokyo-night")
 }}
 "#
         ),

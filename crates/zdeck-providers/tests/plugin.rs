@@ -453,6 +453,19 @@ fn audit_rejects_missing_or_wrong_complete_signature() {
         wrong_sig,
         PluginLoadError::Audit(AuditError::Contract(_))
     ));
+
+    // Optional `expect pub const COMMANDS?: List<String>` type mismatch is rejected by verify().
+    let wrong_const = LoadedPlugin::from_source(
+        "bad_const",
+        "import zdeck\npub const COMMANDS: Int = 42\npub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> { [] }\n",
+        &policy,
+        &limits,
+    )
+    .expect_err("wrong COMMANDS const type");
+    assert!(matches!(
+        wrong_const,
+        PluginLoadError::Audit(AuditError::Contract(_))
+    ));
 }
 
 #[test]
@@ -1155,25 +1168,25 @@ pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
 
 #[test]
 fn eval_config_json_evaluates_pure_config_and_rejects_impure_or_err() {
+    // Rich v0.5.0 record field defaults: List, Map, Option, and nested Plugins()
+    // allow writing `Config(theme: "tokyo-night")` with zero boilerplate!
     let valid = r#"
 pub record Plugins {
     enabled: Bool = true,
-    allow_env: List<String>,
+    allow_env: List<String> = ["GIT_DEFAULT_BRANCH"],
 }
 
 pub record Config {
-    theme: String = "tokyo-night",
+    theme: String = "auto",
     icons: Bool = true,
     max_menu_rows: Int = 12,
-    abbr: Map<String, String>,
-    plugins: Plugins,
+    shell: Option<String> = None,
+    abbr: Map<String, String> = ["g": "git", "gs": "git status"],
+    plugins: Plugins = Plugins(),
 }
 
 pub fn config() -> Config {
-    Config(
-        abbr: ["g": "git", "gs": "git status"],
-        plugins: Plugins(allow_env: ["GIT_DEFAULT_BRANCH"]),
-    )
+    Config(theme: "tokyo-night")
 }
 "#;
     let json = eval_config_json(valid, Some(std::path::Path::new("config.mr")))

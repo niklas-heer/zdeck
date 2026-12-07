@@ -17,7 +17,7 @@ use zdeck_providers::cobra::CobraMode;
 use zdeck_providers::plugin::{
     Capability, CapabilityPolicy, DEFAULT_ALLOWED_ENV, DEFAULT_FUEL_LIMIT,
     DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_SLICE_FUEL, PluginConfig, PluginLimits,
-    default_plugins_cache_dir, default_plugins_dir, eval_config_json, parse_capability,
+    default_plugins_cache_dir, default_plugins_dir, eval_config_json,
 };
 use zdeck_tui::Theme;
 use zdeck_tui::icons::IconMode;
@@ -336,7 +336,9 @@ impl FileConfig {
             || Capability::ALL.iter().copied().collect(),
             |list| {
                 list.iter()
-                    .filter_map(|name| parse_capability(name))
+                    .filter_map(|name| {
+                        Capability::from_short_name(name).or_else(|| Capability::from_name(name))
+                    })
                     .collect::<BTreeSet<_>>()
             },
         );

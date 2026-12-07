@@ -32,13 +32,13 @@ use crate::{CancelToken, Provider};
 
 pub use self::capabilities::{
     AuditError, Capability, CapabilityPolicy, DEFAULT_ALLOWED_ENV, PluginAudit, audit_program,
-    parse_capability, reachable_capabilities,
+    reachable_capabilities,
 };
 pub use self::host::{
     DEFAULT_GIT_TIMEOUT, ENV_FUEL, GIT_BRANCHES_FUEL, GIT_REMOTES_FUEL, HostCallReply, PluginHost,
     SystemPluginHost,
 };
-pub use self::iface::{COMMANDS_CONST, COMPLETE_EXPORT, ZDECK_INTERFACE, ZDECK_MODULE};
+pub use self::iface::{COMPLETE_EXPORT, ZDECK_INTERFACE, ZDECK_MODULE};
 pub use self::runtime::{
     CONFIG_EXPORT, DEFAULT_CALL_DEPTH, DEFAULT_FUEL_LIMIT, DEFAULT_MAX_CANDIDATES,
     DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_SLICE_FUEL, LoadedPlugin, PluginLimits, PluginLoadError,

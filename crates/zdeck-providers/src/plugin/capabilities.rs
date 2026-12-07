@@ -10,25 +10,10 @@ use morrow::{Program, export_reaches, program_schema_json, program_sha256};
 
 use super::bindings;
 pub use super::bindings::{Capability, reachable_capabilities};
-use super::iface::{COMMANDS_CONST, COMPLETE_EXPORT};
+use super::iface::COMPLETE_EXPORT;
 
 /// Default environment variables exposed to plugins when `Capability::Env` is enabled.
 pub const DEFAULT_ALLOWED_ENV: &[&str] = &["GIT_DEFAULT_BRANCH"];
-
-/// Parses either a short config name (`git_branches`, `git_remotes`, `env`) or
-/// a qualified Morrow extern name (`zdeck.git_branches`, etc.) into [`Capability`].
-#[must_use]
-pub fn parse_capability(name: &str) -> Option<Capability> {
-    if let Some(cap) = Capability::from_name(name) {
-        return Some(cap);
-    }
-    match name {
-        "git_branches" => Some(Capability::GitBranches),
-        "git_remotes" => Some(Capability::GitRemotes),
-        "env" => Some(Capability::Env),
-        _ => None,
-    }
-}
 
 /// Host capability policy enforced statically at load time and dynamically on dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,8 +84,8 @@ pub struct PluginAudit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuditError {
     /// The program failed `morrow bindgen`'s structural contract verification
-    /// (missing export, wrong signature, or mismatched record/enum/extern types).
-    Contract(bindings::VerifyError),
+    /// (missing export, wrong signature, invalid public constant, or mismatched types).
+    Contract(bindings::ContractError),
     /// `complete` can reach one or more disallowed or unknown host externs.
     DisallowedCapabilities {
         /// Denied qualified extern names, sorted.
@@ -137,9 +122,9 @@ pub fn audit_program(
     bindings::verify(program).map_err(AuditError::Contract)?;
 
     let may_call = export_reaches(program, COMPLETE_EXPORT).ok_or_else(|| {
-        AuditError::Contract(bindings::VerifyError {
+        AuditError::Contract(bindings::ContractError::Signature(bindings::VerifyError {
             message: format!("plugin does not export `{COMPLETE_EXPORT}`"),
-        })
+        }))
     })?;
     let capabilities = reachable_capabilities(program, COMPLETE_EXPORT).unwrap_or_default();
     let denied: Vec<String> = may_call
@@ -151,9 +136,7 @@ pub fn audit_program(
         return Err(AuditError::DisallowedCapabilities { denied });
     }
 
-    let commands = program
-        .pub_const_strings(COMMANDS_CONST)
-        .map(|items| items.into_iter().map(str::to_owned).collect());
+    let commands = bindings::commands(program);
 
     Ok(PluginAudit {
         sha256: program_sha256(program),
