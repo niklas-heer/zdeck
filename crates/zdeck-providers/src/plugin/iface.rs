@@ -1,9 +1,9 @@
 //! Canonical `zdeck` Morrow host interface and typed conversions over the
-//! generated `morrow bindgen` contract ([`super::bindings`]).
+//! generated `morrow bindgen --mode stepped` contract ([`super::bindings`]).
 //!
-//! Plugins `import zdeck` and export `pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate>`.
-//! Plugins may also declare `pub const COMMANDS: List<String> = ["git"]` so `zdeck`
-//! can route completions in `O(1)` without launching the VM for unrelated commands.
+//! The canonical interface source (`ZDECK_INTERFACE`) is re-exported directly
+//! from `bindings::INTERFACE_SOURCE` so the embedded `.mr` source and generated
+//! Rust contract can never drift.
 
 use zdeck_core::{Candidate, CandidateKind, CursorContext, SourceId, Suffix};
 
@@ -18,44 +18,9 @@ pub const COMPLETE_EXPORT: &str = "complete";
 /// Optional static `pub const` name declaring the commands a plugin handles.
 pub const COMMANDS_CONST: &str = "COMMANDS";
 
-/// Embedded Morrow source for the `zdeck` host interface module.
-pub const ZDECK_INTERFACE: &str = "\
-/// Host interface for zdeck, a shell completion engine that loads Morrow completer plugins.
-///
-/// The host implements every `extern fn` below and calls a plugin's `pub fn complete`.
-
-/// What a completion candidate inserts.
-pub enum Kind {
-    Subcommand,
-    Flag,
-    Branch,
-    File,
-}
-
-/// One row in the completion menu. Higher `weight` sorts first.
-pub record Candidate {
-    value: String,
-    description: Option<String>,
-    kind: Kind,
-    weight: Int = 0,
-}
-
-/// The command line being completed.
-pub record Context {
-    words: List<String>,
-    current: String,
-    cwd: String,
-}
-
-/// Local branch names of the Git repository at `cwd`, most recently used first.
-pub extern fn git_branches(cwd: String) -> List<String>
-
-/// Remote names configured for the Git repository at `cwd`.
-pub extern fn git_remotes(cwd: String) -> List<String>
-
-/// Value of environment variable `name`, if the host chooses to expose it.
-pub extern fn env(name: String) -> Option<String>
-";
+/// Embedded Morrow source for the `zdeck` host interface module, generated
+/// directly by `morrow bindgen` so interface and bindings never drift.
+pub const ZDECK_INTERFACE: &str = bindings::INTERFACE_SOURCE;
 
 /// Converts a `zdeck` [`CursorContext`] and working directory into a typed Morrow [`bindings::Context`].
 ///

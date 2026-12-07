@@ -17,7 +17,7 @@ use zdeck_providers::cobra::CobraMode;
 use zdeck_providers::plugin::{
     Capability, CapabilityPolicy, DEFAULT_ALLOWED_ENV, DEFAULT_FUEL_LIMIT,
     DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_SLICE_FUEL, PluginConfig, PluginLimits,
-    default_plugins_dir,
+    default_plugins_cache_dir, default_plugins_dir, eval_config_json, parse_capability,
 };
 use zdeck_tui::Theme;
 use zdeck_tui::icons::IconMode;
@@ -196,6 +196,23 @@ impl FileConfig {
             })
     }
 
+    /// Evaluates a pure Morrow config file (`pub fn config() -> ...`) and clamps
+    /// numeric fields to their ranges.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Syntax`] when the script fails to compile, reaches
+    /// any host extern, traps, returns `Result::Err`, or produces an invalid config shape.
+    pub fn from_morrow(input: &str, origin: Option<&Path>) -> Result<Self, ConfigError> {
+        let json =
+            eval_config_json(input, origin).map_err(|message| ConfigError::Syntax { message })?;
+        serde_json::from_str::<Self>(&json)
+            .map(Self::clamped)
+            .map_err(|err| ConfigError::Syntax {
+                message: format!("invalid Morrow config value: {err}"),
+            })
+    }
+
     /// Returns the config path derived from the process environment, if any.
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
@@ -205,24 +222,47 @@ impl FileConfig {
         )
     }
 
-    /// Loads the default config file.
+    /// Loads the default config file (`config.toml`, falling back to `config.mr`
+    /// in the same directory when `config.toml` does not exist).
     ///
-    /// Returns defaults when the file is missing or no path can be derived.
-    /// When the file exists but cannot be read or parsed, returns defaults and a
+    /// Returns defaults when neither file exists or no path can be derived.
+    /// When a file exists but cannot be read or parsed, returns defaults and a
     /// warning that names the file. This never fails.
     #[must_use]
     pub fn load_default() -> (Self, Option<String>) {
-        Self::default_path().map_or_else(|| (Self::default(), None), |path| Self::load_from(&path))
+        let Some(toml_path) = Self::default_path() else {
+            return (Self::default(), None);
+        };
+        if toml_path.exists() {
+            return Self::load_from(&toml_path);
+        }
+        let mr_path = toml_path.with_extension("mr");
+        if mr_path.exists() {
+            return Self::load_from(&mr_path);
+        }
+        (Self::default(), None)
     }
 
-    /// Loads a config file from `path` with the same rules as [`FileConfig::load_default`].
+    /// Loads a config file (`.toml` or pure Morrow `.mr`) from `path` with the
+    /// same fallback rules as [`FileConfig::load_default`].
     #[must_use]
     pub fn load_from(path: &Path) -> (Self, Option<String>) {
+        let is_morrow = path
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mr"));
         match std::fs::read_to_string(path) {
-            Ok(source) => match Self::from_toml(&source) {
-                Ok(config) => (config, None),
-                Err(err) => (Self::default(), Some(format!("{}: {err}", path.display()))),
-            },
+            Ok(source) => {
+                let parsed = if is_morrow {
+                    Self::from_morrow(&source, Some(path))
+                } else {
+                    Self::from_toml(&source)
+                };
+                match parsed {
+                    Ok(config) => (config, None),
+                    Err(err) => (Self::default(), Some(format!("{}: {err}", path.display()))),
+                }
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => (Self::default(), None),
             Err(err) => (
                 Self::default(),
@@ -293,10 +333,10 @@ impl FileConfig {
             .map(|path| expand_tilde(&path))
             .or_else(default_plugins_dir);
         let allowed = self.plugins.allow_capabilities.as_deref().map_or_else(
-            || Capability::all().iter().copied().collect(),
+            || Capability::ALL.iter().copied().collect(),
             |list| {
                 list.iter()
-                    .filter_map(|name| Capability::parse(name))
+                    .filter_map(|name| parse_capability(name))
                     .collect::<BTreeSet<_>>()
             },
         );
@@ -328,6 +368,7 @@ impl FileConfig {
         PluginConfig {
             enabled,
             dir,
+            cache_dir: default_plugins_cache_dir(),
             policy: CapabilityPolicy {
                 allowed,
                 allowed_env,

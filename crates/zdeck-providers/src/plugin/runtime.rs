@@ -1,5 +1,5 @@
-//! Compilation, typed linking, stepped preemptible execution, and sandboxed
-//! test execution for Morrow completer plugins.
+//! Compilation, `CacheEnvelope` bytecode caching, typed stepped execution,
+//! sandboxed test execution, and pure Morrow config evaluation.
 
 use std::fmt;
 use std::fs;
@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use morrow::{
-    CallError, CompileError, CompileLimits, CompileOptions, Instance, Limits, LinkError, Program,
-    RenderOptions, RunStats, SourceSet, Step, TestReport, Trap, Vm, compile_with_sources,
-    load_program, run_tests,
+    CacheEnvelope, CallError, CompileError, CompileLimits, CompileOptions, ConfigError, Instance,
+    Limits, LinkError, Program, RenderOptions, RunStats, SourceSet, Step, TestReport, Trap, Vm,
+    compile_with_sources, eval_pure_value, export_output_type, load_program, run_tests,
+    source_fingerprint, value_to_typed_json,
 };
 use zdeck_core::{Candidate, CursorContext};
 
@@ -37,6 +38,9 @@ pub const DEFAULT_SLICE_FUEL: u64 = 500;
 
 /// Default cap on candidates returned by a single plugin invocation.
 pub const DEFAULT_MAX_CANDIDATES: usize = 256;
+
+/// Export name evaluated when loading a Morrow `config.mr` file.
+pub const CONFIG_EXPORT: &str = "config";
 
 /// Resource and preemption budgets for compiling and running Morrow plugins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,6 +187,7 @@ pub struct LoadedPlugin {
     name: String,
     path: Option<PathBuf>,
     sources: Option<SourceSet>,
+    from_cache: bool,
     audit: PluginAudit,
     instance: Instance<()>,
 }
@@ -192,6 +197,7 @@ impl fmt::Debug for LoadedPlugin {
         f.debug_struct("LoadedPlugin")
             .field("name", &self.name)
             .field("path", &self.path)
+            .field("from_cache", &self.from_cache)
             .field("sha256", &self.audit.sha256)
             .field("may_call", &self.audit.may_call)
             .field("commands", &self.audit.commands)
@@ -214,7 +220,7 @@ impl LoadedPlugin {
         let name = name.into();
         let (program, sources) =
             compile_plugin_source(&name, source, None, &limits.compile, false)?;
-        Self::from_program(name, None, Some(sources), &program, policy)
+        Self::from_program(name, None, Some(sources), false, &program, policy)
     }
 
     /// Loads, validates, audits, and links a precompiled `.mrb` bytecode plugin.
@@ -230,16 +236,36 @@ impl LoadedPlugin {
         let name = name.into();
         let program =
             load_program(bytes).map_err(|err| PluginLoadError::Decode(err.to_string()))?;
-        Self::from_program(name, None, None, &program, policy)
+        Self::from_program(name, None, None, false, &program, policy)
     }
 
-    /// Loads a `.mr` or `.mrb` plugin file from disk.
+    /// Loads a `.mr` or `.mrb` plugin file from disk without disk caching.
     ///
     /// # Errors
     ///
     /// Returns [`PluginLoadError`] if the file cannot be read, compiled, decoded, audited, or linked.
     pub fn from_file(
         path: &Path,
+        policy: &CapabilityPolicy,
+        limits: &PluginLimits,
+    ) -> Result<Self, PluginLoadError> {
+        Self::from_file_cached(path, None, policy, limits)
+    }
+
+    /// Loads a `.mr` or `.mrb` plugin file from disk, optionally reusing and
+    /// populating a `CacheEnvelope` bytecode cache under `cache_dir`.
+    ///
+    /// The cache key is keyed by `morrow::source_fingerprint(&sources, name)`
+    /// (covering Morrow version, MRBC version, `zdeck.mr` interface source, and
+    /// plugin source). Stale, corrupt, or unreadable cache files silently fall
+    /// back to recompiling from `.mr`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginLoadError`] if the file cannot be read, compiled, decoded, audited, or linked.
+    pub fn from_file_cached(
+        path: &Path,
+        cache_dir: Option<&Path>,
         policy: &CapabilityPolicy,
         limits: &PluginLimits,
     ) -> Result<Self, PluginLoadError> {
@@ -259,15 +285,43 @@ impl LoadedPlugin {
                 path: path.to_path_buf(),
                 message: err.to_string(),
             })?;
-            let (program, sources) =
-                compile_plugin_source(&name, &source, Some(path), &limits.compile, false)?;
-            Self::from_program(
-                name,
-                Some(path.to_path_buf()),
-                Some(sources),
-                &program,
-                policy,
-            )?
+            let sources = build_plugin_sources(&name, &source, Some(path))?;
+            let fingerprint = source_fingerprint(&sources, &name);
+            let cache_path = cache_dir.map(|dir| dir.join(format!("{name}.mrbc")));
+
+            if let Some(cached_file) = cache_path.as_deref()
+                && let Ok(bytes) = fs::read(cached_file)
+                && let Ok(program) = CacheEnvelope::decode(&bytes, fingerprint)
+            {
+                Self::from_program(
+                    name,
+                    Some(path.to_path_buf()),
+                    Some(sources),
+                    true,
+                    &program,
+                    policy,
+                )?
+            } else {
+                let options = CompileOptions {
+                    limits: limits.compile,
+                    include_tests: false,
+                };
+                let (program, compiled_sources) = compile_with_sources(&sources, &name, &options)
+                    .map_err(PluginLoadError::Compile)?;
+                let loaded = Self::from_program(
+                    name,
+                    Some(path.to_path_buf()),
+                    Some(compiled_sources),
+                    false,
+                    &program,
+                    policy,
+                )?;
+                if let Some(cached_file) = cache_path.as_deref() {
+                    let encoded = CacheEnvelope::encode(&program, fingerprint);
+                    write_cache_atomic(cached_file, &encoded);
+                }
+                loaded
+            }
         };
         loaded.path = Some(path.to_path_buf());
         Ok(loaded)
@@ -277,17 +331,22 @@ impl LoadedPlugin {
         name: String,
         path: Option<PathBuf>,
         sources: Option<SourceSet>,
+        from_cache: bool,
         program: &Arc<Program>,
         policy: &CapabilityPolicy,
     ) -> Result<Self, PluginLoadError> {
         let audit = audit_program(program, policy).map_err(PluginLoadError::Audit)?;
-        let instance = bindings::deferred_linker::<()>()
-            .and_then(|linker| linker.instantiate(program))
-            .map_err(PluginLoadError::Link)?;
+        let instance = bindings::instantiate_deferred::<()>(program).map_err(|err| match err {
+            bindings::BindError::Verify(verify) => {
+                PluginLoadError::Audit(AuditError::Contract(verify))
+            }
+            bindings::BindError::Link(link) => PluginLoadError::Link(link),
+        })?;
         Ok(Self {
             name,
             path,
             sources,
+            from_cache,
             audit,
             instance,
         })
@@ -305,13 +364,19 @@ impl LoadedPlugin {
         self.path.as_deref()
     }
 
+    /// Whether this plugin was loaded from a valid `CacheEnvelope` hit rather than freshly compiled.
+    #[must_use]
+    pub const fn from_cache(&self) -> bool {
+        self.from_cache
+    }
+
     /// Augmented [`SourceSet`] retained for rich trap rendering, if loaded from `.mr` source.
     #[must_use]
     pub const fn sources(&self) -> Option<&SourceSet> {
         self.sources.as_ref()
     }
 
-    /// Static audit manifest (`sha256`, `may_call`, `commands`, `schema_json`).
+    /// Static audit manifest (`sha256`, `may_call`, `capabilities`, `commands`, `schema_json`).
     #[must_use]
     pub const fn audit(&self) -> &PluginAudit {
         &self.audit
@@ -427,6 +492,58 @@ impl LoadedPlugin {
     }
 }
 
+/// Evaluates a pure Morrow config file (`pub fn config() -> ...` or `Result<..., String>`)
+/// and materializes its return value as canonical typed JSON suitable for deserializing
+/// into `zdeck`'s `FileConfig`.
+///
+/// Purity is enforced statically via `morrow::eval_pure_value` before executing a single
+/// VM instruction, so a `config.mr` file can never reach any host extern.
+///
+/// # Errors
+///
+/// Returns a rendered human-readable error message (with source snippets on compile
+/// errors and traps) when the script fails to compile, is impure, traps, or returns
+/// `Result::Err`.
+pub fn eval_config_json(source: &str, origin: Option<&Path>) -> Result<String, String> {
+    let name = origin.map_or_else(|| String::from("config"), plugin_module_name);
+    let mut sources = SourceSet::new();
+    let added = if let Some(path) = origin {
+        sources.add_with_origin(&name, source, path.display().to_string())
+    } else {
+        sources.add(&name, source)
+    };
+    added.map_err(|err| err.to_string())?;
+
+    let options = CompileOptions {
+        limits: CompileLimits::default(),
+        include_tests: false,
+    };
+    let (program, compiled) = compile_with_sources(&sources, &name, &options)
+        .map_err(|err| err.render(RenderOptions::plain()).trim_end().to_owned())?;
+
+    let limits = Limits {
+        fuel: DEFAULT_FUEL_LIMIT,
+        memory_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
+        call_depth: DEFAULT_CALL_DEPTH,
+    };
+    let outcome = eval_pure_value(&program, CONFIG_EXPORT, &[], limits).map_err(|err| {
+        err.render(Some(&compiled), RenderOptions::plain())
+            .trim_end()
+            .to_owned()
+    })?;
+    let ty = export_output_type(&program, CONFIG_EXPORT).ok_or_else(|| {
+        ConfigError::ExportNotFound(CONFIG_EXPORT.to_owned())
+            .render(Some(&compiled), RenderOptions::plain())
+            .trim_end()
+            .to_owned()
+    })?;
+    value_to_typed_json(&program, &ty, &outcome.value).map_err(|err| {
+        err.render(Some(&compiled), RenderOptions::plain())
+            .trim_end()
+            .to_owned()
+    })
+}
+
 /// Checks a `.mr` plugin source (syntax, types, `test` blocks, contract, and capability audit).
 ///
 /// # Errors
@@ -508,13 +625,11 @@ pub fn test_plugin_source_with_origin(
     Ok(PluginTestRun { report, sources })
 }
 
-fn compile_plugin_source(
+fn build_plugin_sources(
     name: &str,
     source: &str,
     origin: Option<&Path>,
-    limits: &CompileLimits,
-    include_tests: bool,
-) -> Result<(Arc<Program>, SourceSet), PluginLoadError> {
+) -> Result<SourceSet, PluginLoadError> {
     let mut sources = SourceSet::new();
     sources
         .add(ZDECK_MODULE, ZDECK_INTERFACE)
@@ -528,11 +643,40 @@ fn compile_plugin_source(
         path: origin.map_or_else(|| PathBuf::from(name), Path::to_path_buf),
         message: err.to_string(),
     })?;
+    Ok(sources)
+}
+
+fn compile_plugin_source(
+    name: &str,
+    source: &str,
+    origin: Option<&Path>,
+    limits: &CompileLimits,
+    include_tests: bool,
+) -> Result<(Arc<Program>, SourceSet), PluginLoadError> {
+    let sources = build_plugin_sources(name, source, origin)?;
     let options = CompileOptions {
         limits: *limits,
         include_tests,
     };
     compile_with_sources(&sources, name, &options).map_err(PluginLoadError::Compile)
+}
+
+/// Best-effort atomic write of a compiled `CacheEnvelope` to disk.
+fn write_cache_atomic(path: &Path, bytes: &[u8]) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let tmp = path.with_extension(format!("mrbc.tmp.{}", std::process::id()));
+    if fs::write(&tmp, bytes).is_ok() {
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
 }
 
 fn map_call_error(err: CallError) -> PluginRunError {

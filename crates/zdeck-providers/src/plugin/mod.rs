@@ -1,10 +1,11 @@
 //! Sandboxed Morrow completer plugin provider for `zdeck`.
 //!
 //! Plugins live as `.mr` source files or precompiled `.mrb` bytecode images
-//! (by default under `$XDG_CONFIG_HOME/zdeck/plugins`). Every plugin is
-//! statically verified against the generated `zdeck` host contract ([`bindings`])
-//! and audited with `morrow::export_reaches` before executing a single
-//! instruction.
+//! (by default under `$XDG_CONFIG_HOME/zdeck/plugins`) and are transparently
+//! cached as fingerprinted `CacheEnvelope` blobs under
+//! `$XDG_CACHE_HOME/zdeck/plugins`. Every plugin is statically verified
+//! against the generated `zdeck` host contract ([`bindings`]) and audited with
+//! `morrow::export_reaches` before executing a single instruction.
 //!
 //! Plugins that declare `pub const COMMANDS: List<String>` are indexed in an
 //! `O(1)` command routing table so unrelated commands skip the VM completely.
@@ -12,7 +13,6 @@
 //! (`start_complete`/`resume`/`provide`/`cancel`) under strict fuel and memory
 //! caps so new keystrokes preempt running plugins promptly.
 
-#[allow(dead_code)]
 pub mod bindings;
 pub mod capabilities;
 pub mod host;
@@ -32,6 +32,7 @@ use crate::{CancelToken, Provider};
 
 pub use self::capabilities::{
     AuditError, Capability, CapabilityPolicy, DEFAULT_ALLOWED_ENV, PluginAudit, audit_program,
+    parse_capability, reachable_capabilities,
 };
 pub use self::host::{
     DEFAULT_GIT_TIMEOUT, ENV_FUEL, GIT_BRANCHES_FUEL, GIT_REMOTES_FUEL, HostCallReply, PluginHost,
@@ -39,10 +40,11 @@ pub use self::host::{
 };
 pub use self::iface::{COMMANDS_CONST, COMPLETE_EXPORT, ZDECK_INTERFACE, ZDECK_MODULE};
 pub use self::runtime::{
-    DEFAULT_CALL_DEPTH, DEFAULT_FUEL_LIMIT, DEFAULT_MAX_CANDIDATES, DEFAULT_MEMORY_LIMIT_BYTES,
-    DEFAULT_SLICE_FUEL, LoadedPlugin, PluginLimits, PluginLoadError, PluginRunError,
-    PluginRunOutcome, PluginTestRun, check_plugin_source, check_plugin_source_with_origin,
-    plugin_module_name, test_plugin_source, test_plugin_source_with_origin,
+    CONFIG_EXPORT, DEFAULT_CALL_DEPTH, DEFAULT_FUEL_LIMIT, DEFAULT_MAX_CANDIDATES,
+    DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_SLICE_FUEL, LoadedPlugin, PluginLimits, PluginLoadError,
+    PluginRunError, PluginRunOutcome, PluginTestRun, check_plugin_source,
+    check_plugin_source_with_origin, eval_config_json, plugin_module_name, test_plugin_source,
+    test_plugin_source_with_origin,
 };
 
 /// Report of a plugin file that failed to load while scanning a directory.
@@ -61,6 +63,8 @@ pub struct PluginConfig {
     pub enabled: bool,
     /// Directory scanned for `.mr` and `.mrb` plugins (`None` loads no files).
     pub dir: Option<PathBuf>,
+    /// Directory for `CacheEnvelope` compiled bytecode caches (`None` disables disk caching).
+    pub cache_dir: Option<PathBuf>,
     /// Allowed host capabilities and environment variables.
     pub policy: CapabilityPolicy,
     /// Compile, VM fuel/memory, and preemption slice limits.
@@ -72,6 +76,7 @@ impl Default for PluginConfig {
         Self {
             enabled: true,
             dir: default_plugins_dir(),
+            cache_dir: default_plugins_cache_dir(),
             policy: CapabilityPolicy::default(),
             limits: PluginLimits::default(),
         }
@@ -89,6 +94,22 @@ pub fn default_plugins_dir() -> Option<PathBuf> {
         .map(|home| {
             PathBuf::from(home)
                 .join(".config")
+                .join("zdeck")
+                .join("plugins")
+        })
+}
+
+/// Default plugin bytecode cache directory: `$XDG_CACHE_HOME/zdeck/plugins` or `~/.cache/zdeck/plugins`.
+#[must_use]
+pub fn default_plugins_cache_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("zdeck").join("plugins"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".cache")
                 .join("zdeck")
                 .join("plugins")
         })
@@ -133,7 +154,8 @@ impl PluginProvider {
         )
     }
 
-    /// Loads every `.mr` and `.mrb` file in `config.dir` (sorted deterministically by path).
+    /// Loads every `.mr` and `.mrb` file in `config.dir` (sorted deterministically by path),
+    /// using `config.cache_dir` for `CacheEnvelope` bytecode caching when set.
     ///
     /// A missing plugin directory yields an empty provider with no failures.
     /// Individual broken or disallowed plugins are recorded in [`Self::failures`]
@@ -159,7 +181,12 @@ impl PluginProvider {
         let mut failures = Vec::new();
         if let Some(dir) = config.dir.as_deref() {
             for path in discover_plugin_files(dir) {
-                match LoadedPlugin::from_file(&path, &config.policy, &config.limits) {
+                match LoadedPlugin::from_file_cached(
+                    &path,
+                    config.cache_dir.as_deref(),
+                    &config.policy,
+                    &config.limits,
+                ) {
                     Ok(loaded) => plugins.push(loaded),
                     Err(error) => failures.push(PluginLoadFailure { path, error }),
                 }

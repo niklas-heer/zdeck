@@ -21,7 +21,8 @@ use zdeck_core::{
 use zdeck_providers::plugin::{
     AuditError, Capability, CapabilityPolicy, LoadedPlugin, PluginConfig, PluginHost, PluginLimits,
     PluginLoadError, PluginProvider, PluginRunError, SystemPluginHost,
-    check_plugin_source_with_origin, test_plugin_source, test_plugin_source_with_origin,
+    check_plugin_source_with_origin, eval_config_json, test_plugin_source,
+    test_plugin_source_with_origin,
 };
 use zdeck_providers::pool::ProviderPool;
 use zdeck_providers::{CancelToken, Provider};
@@ -1042,6 +1043,178 @@ test "bumps minor version with std.path and std.semver" {
 }
 
 #[test]
+fn cache_envelope_hits_on_unchanged_source_and_invalidates_on_edit_or_corruption() {
+    let plugin_dir = TempDir::new().expect("temp plugin dir");
+    let cache_dir = TempDir::new().expect("temp cache dir");
+    let plugin_path = plugin_dir.path().join("deploy.mr");
+    fs::write(&plugin_path, PURE_PLUGIN).expect("write v1 plugin");
+
+    let cfg = PluginConfig {
+        enabled: true,
+        dir: Some(plugin_dir.path().to_path_buf()),
+        cache_dir: Some(cache_dir.path().to_path_buf()),
+        policy: CapabilityPolicy::pure_only(),
+        limits: PluginLimits::default(),
+    };
+
+    // 1. Cold load compiles from .mr and populates the CacheEnvelope file.
+    let first = PluginProvider::from_config_with_host(&cfg, Arc::new(MockHost::default()));
+    assert_eq!(first.len(), 1);
+    assert!(!first.plugins()[0].from_cache());
+    let cache_file = cache_dir.path().join("deploy.mrbc");
+    assert!(cache_file.exists(), "expected cache envelope file on disk");
+    let first_sha = first.plugins()[0].audit().sha256.clone();
+
+    // 2. Second load hits CacheEnvelope directly with identical sha256 and output.
+    let second = PluginProvider::from_config_with_host(&cfg, Arc::new(MockHost::default()));
+    assert_eq!(second.len(), 1);
+    assert!(second.plugins()[0].from_cache());
+    assert_eq!(second.plugins()[0].audit().sha256, first_sha);
+    let rows = second
+        .complete(
+            &make_context(&["deploy"], "p"),
+            "/repo",
+            &CancelToken::new(),
+        )
+        .expect("run cached plugin");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].value, "production");
+
+    // 3. Editing source changes source_fingerprint -> automatic recompile.
+    let updated = PURE_PLUGIN.replace("\"production\"", "\"canary\"");
+    fs::write(&plugin_path, updated).expect("write v2 plugin");
+    let third = PluginProvider::from_config_with_host(&cfg, Arc::new(MockHost::default()));
+    assert_eq!(third.len(), 1);
+    assert!(!third.plugins()[0].from_cache());
+    let rows = third
+        .complete(
+            &make_context(&["deploy"], "c"),
+            "/repo",
+            &CancelToken::new(),
+        )
+        .expect("run updated plugin");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].value, "canary");
+
+    // 4. Corrupt cache file falls back cleanly to recompile without failing.
+    fs::write(&cache_file, b"NOT_A_VALID_ENVELOPE").expect("corrupt cache");
+    let fourth = PluginProvider::from_config_with_host(&cfg, Arc::new(MockHost::default()));
+    assert_eq!(fourth.len(), 1);
+    assert!(!fourth.plugins()[0].from_cache());
+}
+
+#[test]
+fn plugins_can_use_std_yaml_and_std_json_under_pure_policy() {
+    let source = r#"
+import zdeck
+import std.yaml as yaml
+import std.json as json
+
+pub const COMMANDS: List<String> = ["compose"]
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    let doc = "services:\n  web:\n    image: nginx:1.27\n  api:\n    image: rust:1.97\n"
+    let Ok(as_json) = yaml.to_json(doc) else {
+        return []
+    }
+    let web_img = match json.get(as_json, "/services/web/image") {
+        Ok(Some(v)) => v,
+        _ => "unknown",
+    }
+    [zdeck.Candidate(
+        value: "web",
+        description: Some(web_img),
+        kind: zdeck.Kind::Subcommand,
+    )]
+}
+"#;
+    let policy = CapabilityPolicy::pure_only();
+    let limits = PluginLimits::default();
+    let plugin = LoadedPlugin::from_source("compose", source, &policy, &limits)
+        .expect("std.yaml + std.json plugin compiles under pure_only");
+    assert_eq!(plugin.audit().may_call, Vec::<String>::new());
+    assert_eq!(plugin.audit().capabilities, Vec::<Capability>::new());
+
+    let out = plugin
+        .run_complete(
+            &make_context(&["compose"], ""),
+            "/repo",
+            &MockHost::default(),
+            &policy,
+            &limits,
+            &CancelToken::new(),
+        )
+        .expect("run compose plugin");
+    assert_eq!(out.candidates.len(), 1);
+    assert_eq!(out.candidates[0].value, "web");
+    assert_eq!(
+        out.candidates[0].description.as_deref(),
+        Some("\"nginx:1.27\"")
+    );
+}
+
+#[test]
+fn eval_config_json_evaluates_pure_config_and_rejects_impure_or_err() {
+    let valid = r#"
+pub record Plugins {
+    enabled: Bool = true,
+    allow_env: List<String>,
+}
+
+pub record Config {
+    theme: String = "tokyo-night",
+    icons: Bool = true,
+    max_menu_rows: Int = 12,
+    abbr: Map<String, String>,
+    plugins: Plugins,
+}
+
+pub fn config() -> Config {
+    Config(
+        abbr: ["g": "git", "gs": "git status"],
+        plugins: Plugins(allow_env: ["GIT_DEFAULT_BRANCH"]),
+    )
+}
+"#;
+    let json = eval_config_json(valid, Some(std::path::Path::new("config.mr")))
+        .expect("pure config evaluates");
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+    assert_eq!(parsed["theme"], "tokyo-night");
+    assert_eq!(parsed["icons"], true);
+    assert_eq!(parsed["max_menu_rows"], 12);
+    assert_eq!(parsed["abbr"]["gs"], "git status");
+    assert_eq!(parsed["plugins"]["allow_env"][0], "GIT_DEFAULT_BRANCH");
+
+    // Domain validation via Result::Err surfaces the domain error string cleanly.
+    let domain_err = r#"
+pub fn config() -> Result<Map<String, String>, String> {
+    Err("theme must not be empty")
+}
+"#;
+    let err = eval_config_json(domain_err, Some(std::path::Path::new("bad.mr")))
+        .expect_err("domain err fails");
+    assert!(
+        err.contains("theme must not be empty"),
+        "expected domain error message, got: {err}"
+    );
+
+    // Impure config calling an extern is statically rejected before execution.
+    let impure = r#"
+extern fn leak(name: String) -> String
+
+pub fn config() -> Map<String, String> {
+    ["theme": leak("HOME")]
+}
+"#;
+    let err = eval_config_json(impure, Some(std::path::Path::new("impure.mr")))
+        .expect_err("impure config must be rejected");
+    assert!(
+        err.contains("leak"),
+        "expected impure extern name in error, got: {err}"
+    );
+}
+
+#[test]
 fn system_host_completes_real_git_repository() {
     let repo_dir = TempDir::new().expect("temp git repo");
     let plugin_dir = TempDir::new().expect("temp plugin dir");
@@ -1080,8 +1253,9 @@ fn system_host_completes_real_git_repository() {
     let cfg = PluginConfig {
         enabled: true,
         dir: Some(plugin_dir.path().to_path_buf()),
+        cache_dir: None,
         policy: CapabilityPolicy {
-            allowed: Capability::all().iter().copied().collect(),
+            allowed: Capability::ALL.iter().copied().collect(),
             allowed_env: BTreeSet::from(["GIT_DEFAULT_BRANCH".to_owned()]),
         },
         limits: PluginLimits::default(),

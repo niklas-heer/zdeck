@@ -196,6 +196,7 @@ struct ListedPlugin {
     name: String,
     path: Option<String>,
     sha256: String,
+    cached: bool,
     commands: Option<Vec<String>>,
     may_call: Vec<String>,
 }
@@ -225,6 +226,7 @@ fn run_list(json: bool, cfg: &PluginConfig) -> ExitCode {
                     name: plugin.name().to_owned(),
                     path: plugin.path().map(|p| p.display().to_string()),
                     sha256: plugin.audit().sha256.clone(),
+                    cached: plugin.from_cache(),
                     commands: plugin.audit().commands.clone(),
                     may_call: plugin.audit().may_call.clone(),
                 })

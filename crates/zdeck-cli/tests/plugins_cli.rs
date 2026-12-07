@@ -178,3 +178,60 @@ fn plugins_test_renders_rich_trap_on_failure() {
     assert!(fail_stdout.contains("trap ["));
     assert!(fail_stdout.contains("failing_test.mr:"));
 }
+
+#[test]
+fn morrow_config_mr_file_configures_plugins_and_cli() {
+    let dir = TempDir::new().expect("temp dir");
+    let plugins_dir = dir.path().join("plugins");
+    fs::create_dir_all(&plugins_dir).expect("create plugins dir");
+    fs::write(plugins_dir.join("git_branch.mr"), SAMPLE_PLUGIN).expect("write sample plugin");
+
+    let cfg_path = dir.path().join("config.mr");
+    let escaped_dir = plugins_dir
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+pub record Plugins {{
+    enabled: Bool = true,
+    dir: String = "{escaped_dir}",
+    allow_capabilities: List<String>,
+}}
+
+pub record Config {{
+    theme: String = "tokyo-night",
+    icons: Bool = true,
+    plugins: Plugins,
+}}
+
+pub fn config() -> Config {{
+    Config(
+        plugins: Plugins(allow_capabilities: ["git_branches"]),
+    )
+}}
+"#
+        ),
+    )
+    .expect("write config.mr");
+
+    let out = Command::new(zdeck_bin())
+        .args(["plugins", "list", "--json", "--config"])
+        .arg(&cfg_path)
+        .output()
+        .expect("run plugins list with config.mr");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid list json");
+    assert_eq!(listed["enabled"], true);
+    assert_eq!(listed["plugins"].as_array().expect("plugins").len(), 1);
+    assert_eq!(listed["plugins"][0]["name"], "git_branch");
+    assert_eq!(listed["plugins"][0]["commands"][0], "git");
+    assert!(listed["plugins"][0]["cached"].is_boolean());
+}
