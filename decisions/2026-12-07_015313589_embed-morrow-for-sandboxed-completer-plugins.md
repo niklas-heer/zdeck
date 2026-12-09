@@ -10,11 +10,11 @@ related_to = ["01M967GCBKWMK103N2JBPP3XDZ"]
 
 ## Decision
 
-Embed Morrow (`morrow-lang/morrow`, pinned to tag `v0.5.0` / commit `56d61f5`, with granular features `compiler`, `std-core`, `std-semver`, `std-ini`, `std-json`, `std-toml`, `std-yaml`, `regex`) inside `zdeck-providers` for sandboxed, statically typed user completer plugins and optional pure `config.mr` files, keeping `zdeck-core` pure and sans-I/O.
+Embed Morrow (`morrow-lang/morrow`, pinned to tag `v0.7.0` / commit `0f569c4`, with granular features `compiler`, `std-core`, `std-semver`, `std-ini`, `std-json`, `std-toml`, `std-yaml`, `std-glob`, `std-args`, `regex`) inside `zdeck-providers` for sandboxed, statically typed user completer plugins and optional pure `config.mr` files, keeping `zdeck-core` pure and sans-I/O.
 
 ## Why
 
-Morrow compiles to a tiny deterministic bytecode VM with zero external dependencies, feature-gated pure `std.*` modules (`std.math`, `std.text`, `std.path`, `std.encoding`, `std.semver`, `std.regex`, `std.ini`, `std.json`, `std.toml`, `std.yaml`), explicit fuel and memory caps, cooperative stepped preemption (`start`/`resume`/`provide`/`cancel`), generated stepped Rust host bindings (`morrow bindgen --mode stepped` emitting `INTERFACE_SOURCE`, `Capability`, `reachable_capabilities`, and `instantiate_deferred`), `CacheEnvelope` bytecode disk caching, static `pub const COMMANDS` routing metadata, pure config evaluation (`eval_pure_value`), self-contained `CompileError`/`Trap::render` diagnostics, and built-in mocked tests. Running plugins off the UI thread behind `ProviderPool` lets new keystrokes preempt running scripts within microseconds while keeping `zdeck-core` free of VM dependencies.
+Morrow compiles to a tiny deterministic bytecode VM with `FastPlan` superinstructions and zero external dependencies, feature-gated pure `std.*` modules (`std.math`, `std.text`, `std.path`, `std.encoding`, `std.semver`, `std.regex`, `std.ini`, `std.json`, `std.toml`, `std.yaml`, `std.glob`, `std.args`), explicit fuel and memory caps, cooperative stepped preemption (`start`/`resume`/`provide`/`cancel`), generated stepped Rust host bindings (`morrow bindgen --mode stepped` emitting `INTERFACE_SOURCE`, `Capability`, `reachable_capabilities`, and `instantiate_deferred`), `CacheEnvelope` bytecode disk caching, static `pub const COMMANDS` routing metadata, pure config evaluation (`eval_pure_value`), self-contained `CompileError`/`Trap::render` diagnostics, and built-in mocked tests. Running plugins off the UI thread behind `ProviderPool` lets new keystrokes preempt running scripts within microseconds while keeping `zdeck-core` free of VM dependencies.
 
 ## Consequences
 

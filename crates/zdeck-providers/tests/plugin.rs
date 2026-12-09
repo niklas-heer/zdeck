@@ -1167,6 +1167,63 @@ pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
 }
 
 #[test]
+fn plugins_can_use_v0_7_std_glob_args_and_unique_builtin() {
+    let source = r#"
+import zdeck
+import std.glob as glob
+import std.args as args
+
+pub const COMMANDS: List<String> = ["deploy"]
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    let specs = [
+        args.FlagSpec(name: "env", short: "e", takes_value: true, default_value: "staging"),
+    ]
+    let env_name = match args.parse(specs, ctx.words.slice(1, ctx.words.len())) {
+        Ok(parsed) => args.get(parsed, "env").unwrap_or("staging"),
+        Err(_) => "staging",
+    }
+    let rules = glob.parse_rules("target/\n*.tmp\n")
+    let raw = ["src/app.rs", "target/debug", "scratch.tmp", "src/app.rs", "Cargo.toml"]
+    let visible = glob.filter_paths(rules, raw).unique()
+    let mut out: List<zdeck.Candidate> = []
+    for path in visible {
+        out.push(zdeck.Candidate(
+            value: path,
+            description: Some("env: " + env_name),
+            kind: zdeck.Kind::File,
+            weight: 10,
+        ))
+    }
+    out
+}
+"#;
+    let policy = CapabilityPolicy::default();
+    let limits = PluginLimits::default();
+    let plugin = LoadedPlugin::from_source("deploy", source, &policy, &limits)
+        .expect("compile deploy plugin using std.glob, std.args, and List.unique");
+    assert_eq!(plugin.audit().may_call, Vec::<String>::new());
+    assert_eq!(
+        plugin.audit().commands.as_deref(),
+        Some(&["deploy".to_owned()][..])
+    );
+
+    let out = plugin
+        .run_complete(
+            &make_context(&["deploy", "--env", "prod"], ""),
+            "/repo",
+            &MockHost::default(),
+            &policy,
+            &limits,
+            &CancelToken::new(),
+        )
+        .expect("run deploy plugin");
+    let vals: Vec<&str> = out.candidates.iter().map(|c| c.value.as_str()).collect();
+    assert_eq!(vals, vec!["src/app.rs", "Cargo.toml"]);
+    assert_eq!(out.candidates[0].description.as_deref(), Some("env: prod"));
+}
+
+#[test]
 fn eval_config_json_evaluates_pure_config_and_rejects_impure_or_err() {
     // Rich v0.5.0 record field defaults: List, Map, Option, and nested Plugins()
     // allow writing `Config(theme: "tokyo-night")` with zero boilerplate!
