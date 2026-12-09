@@ -18,6 +18,7 @@ pub mod capabilities;
 pub mod host;
 pub mod iface;
 pub mod runtime;
+pub mod watch;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -46,6 +47,7 @@ pub use self::runtime::{
     check_plugin_source_with_origin, eval_config_json, plugin_module_name, test_plugin_source,
     test_plugin_source_with_origin,
 };
+pub use self::watch::{PluginDirSnapshot, PluginFileStamp, UserPluginWatcher, UserReloadOutcome};
 
 /// Report of a plugin file that failed to load while scanning a directory.
 #[derive(Debug, Clone)]
@@ -117,7 +119,8 @@ pub fn default_plugins_cache_dir() -> Option<PathBuf> {
 
 /// Completion provider executing sandboxed Morrow plugins for [`SourceId::Plugin`].
 pub struct PluginProvider {
-    plugins: Vec<LoadedPlugin>,
+    /// Shared so a hot reload can keep a last-good plugin while its file is broken.
+    plugins: Vec<Arc<LoadedPlugin>>,
     /// Indices into `plugins` keyed by statically declared `pub const COMMANDS`.
     by_command: BTreeMap<String, Vec<usize>>,
     /// Indices into `plugins` that did not declare `pub const COMMANDS` (always run).
@@ -187,7 +190,7 @@ impl PluginProvider {
                     &config.policy,
                     &config.limits,
                 ) {
-                    Ok(loaded) => plugins.push(loaded),
+                    Ok(loaded) => plugins.push(Arc::new(loaded)),
                     Err(error) => failures.push(PluginLoadFailure { path, error }),
                 }
             }
@@ -209,11 +212,25 @@ impl PluginProvider {
         policy: CapabilityPolicy,
         limits: PluginLimits,
     ) -> Self {
-        Self::build(plugins, Vec::new(), host, policy, limits)
+        let shared = plugins.into_iter().map(Arc::new).collect();
+        Self::build(shared, Vec::new(), host, policy, limits)
+    }
+
+    /// Constructs a provider from shared plugins and load failures, as produced
+    /// by [`UserPluginWatcher`] hot reloads.
+    #[must_use]
+    pub fn from_shared(
+        plugins: Vec<Arc<LoadedPlugin>>,
+        failures: Vec<PluginLoadFailure>,
+        host: Arc<dyn PluginHost>,
+        policy: CapabilityPolicy,
+        limits: PluginLimits,
+    ) -> Self {
+        Self::build(plugins, failures, host, policy, limits)
     }
 
     fn build(
-        plugins: Vec<LoadedPlugin>,
+        plugins: Vec<Arc<LoadedPlugin>>,
         failures: Vec<PluginLoadFailure>,
         host: Arc<dyn PluginHost>,
         policy: CapabilityPolicy,
@@ -258,7 +275,7 @@ impl PluginProvider {
 
     /// Successfully loaded plugins in deterministic execution order.
     #[must_use]
-    pub fn plugins(&self) -> &[LoadedPlugin] {
+    pub fn plugins(&self) -> &[Arc<LoadedPlugin>] {
         &self.plugins
     }
 
