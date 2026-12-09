@@ -51,7 +51,7 @@ Run `mise run bench-check` to reproduce the microbenchmarks locally with automat
 
 ### Live command tags, alias expansions, and validity highlighting
 
-Type any command prefix to see grouped completions tagged by kind (`alias`, `builtin`, `function`, `user command`, and `system`), with optional Nerd Font icons (`icons = true`). Aliases display their expansion (`→ git status -s`), and tools in `$HOME` (`~/.local/bin`, `~/.cargo/bin`) rank ahead of generic system binaries.
+Type any command prefix to see grouped completions tagged by kind (`alias`, `builtin`, `function`, `user command`, and `system`), with optional Nerd Font icons (`icons = true`). Aliases display their expansion (`→ git status -s`), shell builtins carry built-in summaries, installed tools show live one-line descriptions from your OS man-page index (`apropos`/`whatis`, disk-cached in the background), and tools in `$HOME` (`~/.local/bin`, `~/.cargo/bin`) rank ahead of generic system binaries. `zdeck` syncs your shell's live `$PATH` across prompts so binaries added by `mise`, `direnv`, or `nix develop` appear right away.
 
 Commands highlight in real time against your live Zsh aliases, functions, builtins, and `$PATH` commands: valid commands stay highlighted, partial prefixes stay neutral while you type, and typos turn red as soon as they stop matching any known command.
 
@@ -61,7 +61,7 @@ Commands highlight in real time against your live Zsh aliases, functions, builti
 
 ### Grouped completions, Cobra probing, and a command info panel
 
-Completions combine Carapace, live Zsh `compadd`, filesystem paths, Zoxide directories, and safe binary-inspected Cobra `__complete` probing on explicit `Tab` (covering Go CLIs like `kubectl`, `gh`, `helm`, and `docker` without executing untrusted binaries). A side-by-side info panel shows the command summary, expected arguments, active flag help, and short examples.
+Completions combine Carapace, live Zsh `compadd`, filesystem paths, Zoxide directories, and safe binary-inspected Cobra `__complete` probing on explicit `Tab` (covering Go CLIs like `kubectl`, `gh`, `helm`, and `docker` without executing untrusted binaries). A side-by-side info panel merges Carapace metadata with local command knowledge: disk-cached `apropos`/`whatis` summaries, local `tldr`/`tealdeer` markdown pages (summaries and examples for commands and subcommands), and resolved binary path, symlink target, or `#!` script doc-comment provenance.
 
 <p align="center">
   <img src="docs/assets/screenshot-completion.png" alt="zdeck completion menu grouped by command category next to the contextual info panel for git checkout" width="90%">

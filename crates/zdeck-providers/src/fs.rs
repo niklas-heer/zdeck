@@ -9,12 +9,15 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use zdeck_core::{
     Candidate, CandidateKind, CursorContext, CursorPositionKind, QueryData, QueryError, QueryKind,
     QueryReply, QueryRequest, QuoteState, SourceId, Suffix,
 };
 
+use crate::knowledge::CommandKnowledgeIndex;
+use crate::knowledge::shared_path::SharedPath;
 use crate::{CancelToken, Provider};
 
 /// Maximum directory entries read from one directory before truncating.
@@ -112,7 +115,9 @@ impl Provider for FilesystemProvider {
 #[derive(Debug, Default)]
 pub struct PathCommandsProvider {
     dirs: Option<Vec<PathBuf>>,
+    shared_path: Option<SharedPath>,
     home: Option<PathBuf>,
+    knowledge: Option<Arc<CommandKnowledgeIndex>>,
 }
 
 impl PathCommandsProvider {
@@ -121,7 +126,24 @@ impl PathCommandsProvider {
     pub const fn new() -> Self {
         Self {
             dirs: None,
+            shared_path: None,
             home: None,
+            knowledge: None,
+        }
+    }
+
+    /// Creates a provider backed by a live [`SharedPath`] and [`CommandKnowledgeIndex`].
+    #[must_use]
+    pub const fn with_live_knowledge(
+        shared_path: SharedPath,
+        home: Option<PathBuf>,
+        knowledge: Arc<CommandKnowledgeIndex>,
+    ) -> Self {
+        Self {
+            dirs: None,
+            shared_path: Some(shared_path),
+            home,
+            knowledge: Some(knowledge),
         }
     }
 
@@ -130,7 +152,9 @@ impl PathCommandsProvider {
     pub const fn with_dirs(dirs: Vec<PathBuf>) -> Self {
         Self {
             dirs: Some(dirs),
+            shared_path: None,
             home: None,
+            knowledge: None,
         }
     }
 
@@ -140,7 +164,9 @@ impl PathCommandsProvider {
     pub fn with_dirs_and_home(dirs: Vec<PathBuf>, home: impl Into<PathBuf>) -> Self {
         Self {
             dirs: Some(dirs),
+            shared_path: None,
             home: Some(home.into()),
+            knowledge: None,
         }
     }
 
@@ -151,9 +177,13 @@ impl PathCommandsProvider {
     }
 
     fn search_dirs(&self) -> Vec<PathBuf> {
-        self.dirs.clone().unwrap_or_else(|| {
-            env::var_os("PATH").map_or_else(Vec::new, |path| env::split_paths(&path).collect())
-        })
+        if let Some(dirs) = &self.dirs {
+            return dirs.clone();
+        }
+        if let Some(shared) = &self.shared_path {
+            return shared.dirs();
+        }
+        env::var_os("PATH").map_or_else(Vec::new, |path| env::split_paths(&path).collect())
     }
 
     fn complete(
@@ -180,6 +210,10 @@ impl PathCommandsProvider {
                     CandidateKind::UserCommand => ("user commands", Some(1)),
                     _ => ("system", None),
                 };
+                let description = self
+                    .knowledge
+                    .as_ref()
+                    .and_then(|index| index.summary(&name));
                 Candidate {
                     value: if quoted {
                         name.clone()
@@ -187,7 +221,7 @@ impl PathCommandsProvider {
                         escape_unquoted(&name)
                     },
                     display: name,
-                    description: None,
+                    description,
                     tag: Some(tag.to_owned()),
                     kind,
                     source: SourceId::PathCommands,

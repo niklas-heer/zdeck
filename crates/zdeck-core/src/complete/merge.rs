@@ -34,6 +34,7 @@ const fn metadata_rank(source: SourceId) -> u8 {
         SourceId::Cobra => 9,
         SourceId::Files => 10,
         SourceId::XRay => 11,
+        SourceId::CommandKnowledge => 12,
     }
 }
 

@@ -531,6 +531,8 @@ pub struct ShellNames {
     pub alias_values: BTreeMap<String, String>,
     /// External commands known to Zsh (`${(ko)commands}`), empty until reported.
     pub commands: Vec<String>,
+    /// Live `$PATH` reported by the shell, used to keep host command lookups in sync.
+    pub path: Option<String>,
 }
 
 /// Response frame received from Zsh over the response FIFO.
@@ -731,6 +733,8 @@ pub enum SourceId {
     Plugin,
     /// Asynchronous X-Ray command preview (bounded glob expansion).
     XRay,
+    /// Local command knowledge index (`whatis`/man, local `tldr`, binary provenance).
+    CommandKnowledge,
 }
 
 /// Semantic kind of a completion candidate.
@@ -1782,6 +1786,8 @@ pub struct DeckConfig {
     pub guardrails: bool,
     /// Whether live X-Ray glob/variable previews are enabled.
     pub xray_preview: bool,
+    /// Whether local command knowledge (`whatis`/man, local `tldr`, path provenance) is enabled.
+    pub command_knowledge: bool,
 }
 
 impl DeckConfig {
@@ -1821,6 +1827,7 @@ impl Default for DeckConfig {
             output_capture_bytes: 131_072,
             guardrails: true,
             xray_preview: true,
+            command_knowledge: true,
         }
     }
 }

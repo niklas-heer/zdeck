@@ -18,7 +18,7 @@ The workspace has eight crates. The `zdeck-core` crate uses no other workspace c
 | `zdeck-shell` | Shell bootstrap: picks Zsh or Bash, writes the Zsh `ZDOTDIR` shim or the Bash `--rcfile` shim, creates the private runtime directory and FIFOs, encodes the request and response frames, and indexes `$PATH` for Bash. | `zdeck-core` |
 | `zdeck-pty` | OS primitives: spawns Zsh or Bash on a PTY, sets raw mode with an RAII guard, opens FIFOs, and handles signals. | `zdeck-core` |
 | `zdeck-tui` | Rendering: a Ratatui backend that writes bytes to any `Write`, an inline presenter, widgets, and color themes. | `zdeck-core` |
-| `zdeck-providers` | Bounded worker pool with cancellation, Morrow `v0.7.0` plugin runtime (built-ins, user, and trust-gated repo plugins), X-Ray glob preview, and adapters for Carapace, Cobra, Atuin, Zoxide, Git, and the file system. | `zdeck-core` |
+| `zdeck-providers` | Bounded worker pool with cancellation, Morrow `v0.7.0` plugin runtime (built-ins, user, and trust-gated repo plugins), local command knowledge (`whatis`/man, local `tldr`, live `$PATH` provenance), X-Ray glob preview, and adapters for Carapace, Cobra, Atuin, Zoxide, Git, and the file system. | `zdeck-core` |
 | `zdeck-sim` | Deterministic simulation testing (DST) harness. It also uses the `vt100` and `vte` parsers as oracles. | `zdeck-core`, `zdeck-tui` |
 | `zdeck-e2e` | End-to-end test kit. It starts the compiled `zdeck` binary and a real Zsh on an outer PTY. | Nothing in the workspace |
 | `zdeck-cli` | The `zdeck` binary: entrypoint, config file loader, `zdeck doctor`, and the runtime reactor. | All of the above except `zdeck-sim` and `zdeck-e2e` |

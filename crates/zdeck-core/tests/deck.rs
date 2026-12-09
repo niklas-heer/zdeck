@@ -1499,6 +1499,7 @@ fn command_position_offers_shell_names() {
         named_dirs: vec![],
         alias_values: std::collections::BTreeMap::from([("ll".into(), "ls -la".into())]),
         commands: vec![],
+        path: None,
     })));
     h.stdin(b"l");
     h.stdin(b"\t");
@@ -1627,4 +1628,86 @@ fn info_panel_data_is_dropped_when_the_command_changes() {
         outcome: Err(QueryError::Timeout),
     }));
     assert_eq!(h.deck.view().drawer, empty);
+}
+
+#[test]
+fn command_knowledge_merges_with_carapace_and_survives_carapace_unavailable() {
+    let mut h = H::new();
+    h.deck = Deck::new(
+        DeckConfig {
+            session_nonce: NONCE.into(),
+            show_info_panel: true,
+            ..DeckConfig::default()
+        },
+        Size::new(90, 24),
+    );
+    h.boot();
+    h.stdin(b"ffmpeg ");
+    let fx = h.feed(Event::Timer(TimerId::COMPLETION_DEBOUNCE));
+    assert!(started_queries(&fx).iter().any(|(src, kind)| {
+        *src == SourceId::CommandKnowledge && matches!(kind, QueryKind::CommandInfo { .. })
+    }));
+
+    // Knowledge replies with summary + tldr examples.
+    h.reply(
+        SourceId::CommandKnowledge,
+        QueryData::CommandInfo(Some(zdeck_core::CommandInfoData {
+            synopsis: "ffmpeg (/usr/bin/ffmpeg)".to_owned(),
+            summary: "Video conversion tool".to_owned(),
+            active_flag: None,
+            expected_arg: None,
+            examples: vec!["ffmpeg -i <in.mp4> <out.mkv>".to_owned()],
+        })),
+    );
+    // Carapace replies with active flag only (empty summary/examples) -> merged cleanly.
+    h.reply(
+        SourceId::Carapace,
+        QueryData::CommandInfo(Some(zdeck_core::CommandInfoData {
+            synopsis: "ffmpeg".to_owned(),
+            summary: String::new(),
+            active_flag: Some("-i  input file".to_owned()),
+            expected_arg: None,
+            examples: Vec::new(),
+        })),
+    );
+    let DrawerView::InfoOnly(info) = &h.deck.view().drawer else {
+        panic!("expected InfoOnly drawer, got {:?}", h.deck.view().drawer);
+    };
+    assert_eq!(info.summary, "Video conversion tool");
+    assert_eq!(info.active_flag.as_deref(), Some("-i  input file"));
+    assert_eq!(info.examples, vec!["ffmpeg -i <in.mp4> <out.mkv>"]);
+
+    // If Carapace fails later, CommandKnowledge remains visible.
+    h.feed(Event::Query(QueryReply {
+        generation: h.deck.generation(),
+        source: SourceId::Carapace,
+        outcome: Err(QueryError::Unavailable),
+    }));
+    let DrawerView::InfoOnly(after) = &h.deck.view().drawer else {
+        panic!("expected CommandKnowledge to survive Carapace error");
+    };
+    assert_eq!(after.summary, "Video conversion tool");
+}
+
+#[test]
+fn shell_builtins_get_builtin_summary_descriptions() {
+    let mut h = H::new();
+    h.boot();
+    h.feed(Event::Shell(ShellFrame::Names(ShellNames {
+        builtins: vec!["jobs".into(), "setopt".into()],
+        ..ShellNames::default()
+    })));
+    h.stdin(b"jo");
+    h.stdin(b"\t");
+    let jobs = h
+        .deck
+        .menu()
+        .items()
+        .iter()
+        .find(|item| item.candidate.value == "jobs")
+        .expect("jobs builtin candidate");
+    assert_eq!(
+        jobs.candidate.description.as_deref(),
+        Some("List active background and suspended jobs")
+    );
 }

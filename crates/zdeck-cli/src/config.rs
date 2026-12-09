@@ -91,6 +91,8 @@ pub struct FileConfig {
     pub guardrails: Option<bool>,
     /// Enable live X-Ray glob and shell variable existence previews (default `true`).
     pub xray_preview: Option<bool>,
+    /// Enable local command knowledge (`whatis`/man, local `tldr`, binary provenance; default `true`).
+    pub command_knowledge: Option<bool>,
     /// Sandboxed Morrow completer plugin settings (`[plugins]`).
     pub plugins: PluginsSetting,
 }
@@ -478,6 +480,9 @@ impl FileConfig {
         }
         if let Some(xray_preview) = self.xray_preview {
             target.xray_preview = xray_preview;
+        }
+        if let Some(command_knowledge) = self.command_knowledge {
+            target.command_knowledge = command_knowledge;
         }
     }
 

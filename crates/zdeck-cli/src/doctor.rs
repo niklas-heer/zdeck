@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use zdeck_core::DeckConfig;
+use zdeck_providers::knowledge::CommandKnowledgeIndex;
 use zdeck_providers::plugin::PluginProvider;
 use zdeck_shell::{
     BashCapabilities, BashTier, BashVersion, ResolvedShell, ShellKind, ShellSelector, ShellSource,
@@ -83,6 +84,7 @@ impl DoctorReport {
         for name in ["carapace", "atuin", "zoxide", "git"] {
             checks.push(probe_tool(name, first_line_version));
         }
+        checks.push(command_knowledge_check(home.as_deref()));
         checks.push(term_check());
         checks.push(colorterm_check());
         checks.push(no_color_check());
@@ -494,6 +496,36 @@ fn zsh_version(line: &str) -> Option<String> {
 fn first_line_version(line: &str) -> Option<String> {
     let trimmed = line.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn command_knowledge_check(home: Option<&Path>) -> Check {
+    let diag = CommandKnowledgeIndex::diagnose(home);
+    let mut parts = Vec::new();
+    match (diag.apropos_path, diag.cached_entries) {
+        (Some(path), Some(count)) => parts.push(format!("{path} ({count} cached)")),
+        (Some(path), None) => parts.push(format!("{path} (cache cold)")),
+        (None, Some(count)) => parts.push(format!("cache only ({count} entries)")),
+        (None, None) => {}
+    }
+    if let Some(root) = diag.tldr_root {
+        parts.push(format!("tldr: {}", root.display()));
+    }
+    if parts.is_empty() {
+        Check {
+            name: "command-knowledge",
+            status: Status::Missing,
+            required: false,
+            detail: "apropos and local tldr cache not found (using path provenance only)"
+                .to_owned(),
+        }
+    } else {
+        Check {
+            name: "command-knowledge",
+            status: Status::Ok,
+            required: false,
+            detail: parts.join("; "),
+        }
+    }
 }
 
 fn term_check() -> Check {

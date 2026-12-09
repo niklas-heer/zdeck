@@ -398,7 +398,7 @@ __zdeck_names() {
   # External commands from the in-memory hash table, capped by array slicing.
   cm=(${(ko)commands})
   cm=(${cm[1,@MAX_COMMANDS@]})
-  __zdeck_send names 0 "${(pj:\0:)a}" "${(pj:\0:)f}" "${(pj:\0:)b}" "${(pj:\0:)d}" "${(pj:\0:)av}" "${(pj:\0:)cm}"
+  __zdeck_send names 0 "${(pj:\0:)a}" "${(pj:\0:)f}" "${(pj:\0:)b}" "${(pj:\0:)d}" "${(pj:\0:)av}" "${(pj:\0:)cm}" "$PATH"
 }
 
 # Sends the last $1 history events, oldest first, NUL-separated.

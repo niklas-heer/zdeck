@@ -38,6 +38,8 @@ pub static BUILTIN_SPECS: &[&CommandSpec] = &[
     &shell::LN,
 ];
 
+pub use shell::builtin_summary;
+
 /// Looks up the built-in spec for a top-level command name such as `"git"`.
 ///
 /// Accepts a path (`/usr/bin/git`) and matches on its final component.

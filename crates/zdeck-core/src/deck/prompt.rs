@@ -224,14 +224,22 @@ impl Deck {
         if self.ghost.suffix_for(&text).is_none() && !text.contains('\n') {
             self.local_ghost();
         }
-        if self.info_data.is_some() {
+        if self.carapace_info.is_some() || self.knowledge_info.is_some() {
             let ctx = syntax::cursor_context(&text, self.editor.cursor());
+            let current_key = info_key(&ctx);
             if self
-                .info_data
+                .carapace_info
                 .as_ref()
-                .is_some_and(|(key, _)| *key != info_key(&ctx))
+                .is_some_and(|(key, _)| *key != current_key)
             {
-                self.info_data = None;
+                self.carapace_info = None;
+            }
+            if self
+                .knowledge_info
+                .as_ref()
+                .is_some_and(|(key, _)| *key != current_key)
+            {
+                self.knowledge_info = None;
             }
         }
         if self.menu.is_open() {
@@ -330,7 +338,8 @@ impl Deck {
         self.history.stop();
         self.completion_ctx = None;
         self.raw_candidates.clear();
-        self.info_data = None;
+        self.carapace_info = None;
+        self.knowledge_info = None;
         self.overlay_empty_hint = None;
         self.xray.clear_previews();
     }

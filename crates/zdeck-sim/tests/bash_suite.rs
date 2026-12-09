@@ -575,6 +575,7 @@ fn bash_names() -> ShellNames {
         named_dirs: Vec::new(),
         alias_values: BTreeMap::from([(String::from("ll"), String::from("ls -la"))]),
         commands: owned(&["git", "grep", "ls", "less", "vim", "sleep", "cat"]),
+        path: None,
     }
 }
 

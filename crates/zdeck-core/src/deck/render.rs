@@ -3,7 +3,7 @@
 
 use super::Deck;
 use crate::complete::RankedCandidate;
-use crate::proto::{DrawerView, Effect, Mode, PresentOp, StatusView};
+use crate::proto::{CommandInfoData, DrawerView, Effect, Mode, PresentOp, StatusView};
 use crate::{info, syntax, view};
 
 impl Deck {
@@ -94,11 +94,8 @@ impl Deck {
                 .menu
                 .selected_candidate()
                 .map(|ranked: &RankedCandidate| &ranked.candidate);
-            self.with_xray(info::build_info_view(
-                &ctx,
-                selected,
-                self.info_data.as_ref().map(|(_, data)| data),
-            ))
+            let merged = self.merged_info_data();
+            self.with_xray(info::build_info_view(&ctx, selected, merged.as_ref()))
         } else {
             None
         };
@@ -109,6 +106,43 @@ impl Deck {
             }
         } else {
             info.map_or(DrawerView::None, DrawerView::InfoOnly)
+        }
+    }
+
+    /// Merges live Carapace metadata (authoritative for subcommands and flags)
+    /// with local command knowledge (top-level summary, `tldr` examples, and
+    /// path provenance).
+    fn merged_info_data(&self) -> Option<CommandInfoData> {
+        let primary = self.carapace_info.as_ref().map(|(_, data)| data);
+        let fallback = self.knowledge_info.as_ref().map(|(_, data)| data);
+        match (primary, fallback) {
+            (None, None) => None,
+            (Some(data), None) | (None, Some(data)) => Some(data.clone()),
+            (Some(carapace), Some(knowledge)) => Some(CommandInfoData {
+                synopsis: if carapace.synopsis.is_empty() {
+                    knowledge.synopsis.clone()
+                } else {
+                    carapace.synopsis.clone()
+                },
+                summary: if carapace.summary.is_empty() {
+                    knowledge.summary.clone()
+                } else {
+                    carapace.summary.clone()
+                },
+                active_flag: carapace
+                    .active_flag
+                    .clone()
+                    .or_else(|| knowledge.active_flag.clone()),
+                expected_arg: carapace
+                    .expected_arg
+                    .clone()
+                    .or_else(|| knowledge.expected_arg.clone()),
+                examples: if carapace.examples.is_empty() {
+                    knowledge.examples.clone()
+                } else {
+                    carapace.examples.clone()
+                },
+            }),
         }
     }
 }

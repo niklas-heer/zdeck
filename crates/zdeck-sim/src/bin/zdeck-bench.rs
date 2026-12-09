@@ -322,6 +322,7 @@ fn boot_bench_deck() -> Result<Deck, String> {
                 ("gco".to_owned(), "git checkout".to_owned()),
             ]),
             commands: Vec::new(),
+            path: None,
         })),
         &mut effects,
     );

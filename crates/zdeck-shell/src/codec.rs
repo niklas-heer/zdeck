@@ -439,18 +439,18 @@ pub fn encode_frame(frame: &ShellFrame) -> Vec<u8> {
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect::<Vec<_>>()
                 .join("\0");
-            encode_raw(
-                "names",
-                0,
-                &[
-                    names.aliases.join("\0"),
-                    names.functions.join("\0"),
-                    names.builtins.join("\0"),
-                    names.named_dirs.join("\0"),
-                    alias_values,
-                    names.commands.join("\0"),
-                ],
-            )
+            let mut fields = vec![
+                names.aliases.join("\0"),
+                names.functions.join("\0"),
+                names.builtins.join("\0"),
+                names.named_dirs.join("\0"),
+                alias_values,
+                names.commands.join("\0"),
+            ];
+            if let Some(path) = &names.path {
+                fields.push(path.clone());
+            }
+            encode_raw("names", 0, &fields)
         }
         ShellFrame::History(entries) => encode_raw("history", 0, &[entries.join("\0")]),
         ShellFrame::Vars { generation, states } => {
@@ -544,37 +544,52 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(ShellFrame, usize), CodecError> {
     Ok((frame, consumed))
 }
 
-/// Decodes the 4, 5, or 6 `names` fields; later fields default to empty.
+/// Decodes the 4, 5, 6, or 7 `names` fields; later fields default to empty.
 fn decode_names(fields: &[Vec<u8>]) -> Result<ShellNames, CodecError> {
     let [aliases, functions, builtins, named_dirs, rest @ ..] = fields else {
         return Err(names_field_count());
     };
-    let (alias_values, commands) = match rest {
-        [] => (None, None),
-        [values] => (Some(values), None),
-        [values, commands] => (Some(values), Some(commands)),
+    let (alias_values, commands_field, path_field) = match rest {
+        [] => (None, None, None),
+        [values] => (Some(values), None, None),
+        [values, commands] => (Some(values), Some(commands), None),
+        [values, commands, path] => (Some(values), Some(commands), Some(path)),
         _ => return Err(names_field_count()),
     };
+    let (commands, bash_path) = commands_field.map_or_else(
+        || (Vec::new(), None),
+        |field| decode_commands_and_path(field),
+    );
+    let explicit_path = path_field
+        .map(|bytes| utf8(bytes))
+        .filter(|path| !path.is_empty());
     Ok(ShellNames {
         aliases: split_names(aliases),
         functions: split_names(functions),
         builtins: split_names(builtins),
         named_dirs: split_names(named_dirs),
         alias_values: alias_values.map_or_else(Default::default, |v| split_alias_values(v)),
-        commands: commands.map_or_else(Vec::new, |c| decode_commands(c)),
+        commands,
+        path: explicit_path.or(bash_path),
     })
 }
 
-/// Decodes the `commands` field: NUL-joined names, or `$PATH` to scan.
-fn decode_commands(field: &[u8]) -> Vec<String> {
+/// Decodes the `commands` field: NUL-joined names, or `@PATH@` to scan and extract `$PATH`.
+fn decode_commands_and_path(field: &[u8]) -> (Vec<String>, Option<String>) {
     field.strip_prefix(PATH_COMMANDS_PREFIX).map_or_else(
-        || split_names(field),
-        |path_env| scan_path_commands(&String::from_utf8_lossy(path_env), MAX_COMMANDS),
+        || (split_names(field), None),
+        |path_bytes| {
+            let raw = String::from_utf8_lossy(path_bytes);
+            let cleaned = raw.strip_prefix(':').unwrap_or(&raw);
+            let commands = scan_path_commands(cleaned, MAX_COMMANDS);
+            let path = (!cleaned.is_empty()).then(|| cleaned.to_owned());
+            (commands, path)
+        },
     )
 }
 
 fn names_field_count() -> CodecError {
-    CodecError::InvalidHeader("`names` frame needs 4 to 6 fields".to_owned())
+    CodecError::InvalidHeader("`names` frame needs 4 to 7 fields".to_owned())
 }
 
 fn unknown(raw: RawFrame, consumed: usize) -> CodecError {
@@ -800,6 +815,7 @@ mod tests {
                     ("g".to_owned(), "git".to_owned()),
                 ]),
                 commands: vec!["git".to_owned(), "ls".to_owned(), "sh".to_owned()],
+                path: Some("/usr/local/bin:/usr/bin:/bin".to_owned()),
             }),
             ShellFrame::Names(ShellNames::default()),
         ]
@@ -1048,6 +1064,7 @@ mod tests {
                 named_dirs: vec![],
                 alias_values: std::collections::BTreeMap::new(),
                 commands: vec![],
+                path: None,
             })
         );
     }
@@ -1075,8 +1092,32 @@ mod tests {
     }
 
     #[test]
+    fn seven_field_names_frame_decodes_live_path() {
+        let bytes = encode_raw(
+            "names",
+            0,
+            &[
+                "",
+                "",
+                "cd",
+                "",
+                "",
+                "ls\0git",
+                "/home/u/.local/bin:/usr/bin",
+            ],
+        );
+        let (frame, used) = decode_frame(&bytes).unwrap();
+        assert_eq!(used, bytes.len());
+        let ShellFrame::Names(names) = frame else {
+            panic!("expected names");
+        };
+        assert_eq!(names.commands, ["ls", "git"]);
+        assert_eq!(names.path.as_deref(), Some("/home/u/.local/bin:/usr/bin"));
+    }
+
+    #[test]
     fn names_frame_rejects_bad_field_counts() {
-        for n in [0, 3, 7] {
+        for n in [0, 3, 8] {
             let fields = vec![""; n];
             assert!(
                 matches!(
@@ -1147,6 +1188,7 @@ mod tests {
         let ShellFrame::Names(names) = frame else {
             panic!("expected names");
         };
+        assert_eq!(names.path.as_deref(), Some(dir.path().to_str().unwrap()));
         assert_eq!(names.aliases, ["ll"]);
         assert_eq!(names.commands, ["zdeck-a", "zdeck-b"]);
     }

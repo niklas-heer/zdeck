@@ -537,11 +537,19 @@ fn names_stamp_and_commands_follow_path_changes() {
     assert!(changed.names_stamp > boot.names_stamp);
     let (_, _, same) = shell.run("true");
     assert_eq!(same.names_stamp, changed.names_stamp);
+    let updated = names(&mut shell);
     assert!(
-        names(&mut shell)
-            .commands
-            .iter()
-            .any(|c| c == "zdeck-probe-tool")
+        updated.commands.iter().any(|c| c == "zdeck-probe-tool"),
+        "{:?}",
+        updated.commands
+    );
+    assert!(
+        updated
+            .path
+            .as_deref()
+            .is_some_and(|path| path.contains("/zbin")),
+        "expected updated $PATH to include zbin, got {:?}",
+        updated.path
     );
 }
 

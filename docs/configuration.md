@@ -37,6 +37,7 @@ Pass `--config <path>` to load a different file for one session.
 | `output_capture_bytes` | integer | `131072` | `4096` to `4194304` | Maximum raw bytes retained in the output capture ring buffer (default 128 KiB). |
 | `guardrails` | boolean | `true` | `true` or `false` | Enable pure advisory X-Ray safety badges (`CAUTION` / `DANGER`) in the info panel and status bar. |
 | `xray_preview` | boolean | `true` | `true` or `false` | Enable live approximate glob previews and shell variable existence checks (`set` / `empty` / `unset`). |
+| `command_knowledge` | boolean | `true` | `true` or `false` | Enrich command completions and the info panel from disk-cached `apropos`/`whatis` summaries, local `tldr`/`tealdeer` pages, and binary path/script provenance (never executes user binaries). |
 | `max_menu_rows` | integer | `8` | `1` to `30` | Maximum visible completion, recall, or overlay rows. |
 | `max_editor_lines` | integer | `8` | `1` to `24` | Maximum visible editor lines before vertical scrolling. |
 | `duration_threshold_ms` | integer | `2000` | `0` or greater | Minimum command duration in milliseconds before showing the status bar duration badge. |
@@ -161,7 +162,7 @@ Each table supports `fg`, `bg`, `bold`, `dim`, `italic`, `underlined`, and `reve
 | --- | --- |
 | `XDG_CONFIG_HOME` | Base directory for `zdeck/config.toml`. |
 | `XDG_STATE_HOME` | Base directory for Omarchy's `omarchy/current/theme/colors.toml` and `zdeck/trusted-plugins.json` (mode `0600`). |
-| `XDG_CACHE_HOME` | Cache directory for Cobra verdicts (`zdeck/cobra-verdicts.json`, mode `0600`) and compiled plugin bytecode (`zdeck/plugins/`). |
+| `XDG_CACHE_HOME` | Cache directory for Cobra verdicts (`zdeck/cobra-verdicts.json`, mode `0600`), compiled plugin bytecode (`zdeck/plugins/`), and the local `whatis` command-summary index (`zdeck/whatis-v1.tsv`, mode `0600`). |
 | `XDG_RUNTIME_DIR` | Private directory for the shell control FIFOs (falls back to `/tmp`). |
 | `SHELL` | Shell to host when `shell = "auto"` or `--shell auto`. |
 | `NO_COLOR` | Disables all colors when non-empty. |

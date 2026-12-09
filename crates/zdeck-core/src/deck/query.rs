@@ -88,7 +88,12 @@ impl Deck {
                     .as_ref()
                     .filter(|(generation, _)| *generation == reply.generation)
                     .map(|(_, key)| key.clone());
-                self.info_data = key.zip(data);
+                let entry = key.zip(data);
+                if reply.source == SourceId::CommandKnowledge {
+                    self.knowledge_info = entry;
+                } else {
+                    self.carapace_info = entry;
+                }
                 self.redraw(effects);
             }
             QueryData::Preview(previews) => {
@@ -143,7 +148,17 @@ impl Deck {
                     .info_query
                     .as_ref()
                     .is_some_and(|(asked, _)| *asked == generation);
-                if is_info && generation == self.generation && self.info_data.take().is_some() {
+                if is_info && generation == self.generation && self.carapace_info.take().is_some() {
+                    self.redraw_if_prompt(effects);
+                }
+            }
+            SourceId::CommandKnowledge => {
+                let is_info = self
+                    .info_query
+                    .as_ref()
+                    .is_some_and(|(asked, _)| *asked == generation);
+                if is_info && generation == self.generation && self.knowledge_info.take().is_some()
+                {
                     self.redraw_if_prompt(effects);
                 }
             }

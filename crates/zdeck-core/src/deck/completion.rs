@@ -31,9 +31,15 @@ impl Deck {
                             | CandidateKind::UserCommand
                             | CandidateKind::Builtin
                     )
-                    && let Some(spec) = info::builtin::lookup(&candidate.value)
+                    && let Some(summary) = info::builtin::lookup(&candidate.value)
+                        .map(|spec| spec.summary)
+                        .or_else(|| {
+                            (candidate.kind == CandidateKind::Builtin)
+                                .then(|| info::builtin::builtin_summary(&candidate.value))
+                                .flatten()
+                        })
                 {
-                    candidate.description = Some(spec.summary.to_owned());
+                    candidate.description = Some(summary.to_owned());
                 }
             }
         }
@@ -202,7 +208,10 @@ impl Deck {
             });
         }
         for name in &self.names.builtins {
-            let description = info::builtin::lookup(name).map(|spec| spec.summary.to_owned());
+            let description = info::builtin::lookup(name)
+                .map(|spec| spec.summary)
+                .or_else(|| info::builtin::builtin_summary(name))
+                .map(str::to_owned);
             out.push(Candidate {
                 value: name.clone(),
                 display: name.clone(),
@@ -233,15 +242,23 @@ impl Deck {
             _ => None,
         };
         self.info_query = Some((self.generation, key));
+        let kind = QueryKind::CommandInfo {
+            command,
+            subcommands,
+            flag,
+        };
         effects.push(Effect::StartQuery(QueryRequest {
             generation: self.generation,
             source: SourceId::Carapace,
-            kind: QueryKind::CommandInfo {
-                command,
-                subcommands,
-                flag,
-            },
+            kind: kind.clone(),
         }));
+        if self.config.command_knowledge {
+            effects.push(Effect::StartQuery(QueryRequest {
+                generation: self.generation,
+                source: SourceId::CommandKnowledge,
+                kind,
+            }));
+        }
     }
 
     pub(super) fn accept_selected(&mut self, effects: &mut Vec<Effect>) {

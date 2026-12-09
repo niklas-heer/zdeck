@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use zdeck_core::term::PtyScanner;
 use zdeck_core::{
-    Deck, Effect, Event, Mode, PluginStatus, PresentOp, QueryReply, ShellRequest, SignalKind, Size,
-    SourceId, TimerId, TrustDecision,
+    Deck, Effect, Event, Mode, PluginStatus, PresentOp, QueryReply, ShellFrame, ShellRequest,
+    SignalKind, Size, SourceId, TimerId, TrustDecision,
 };
 use zdeck_providers::atuin::AtuinProvider;
 use zdeck_providers::carapace::CarapaceProvider;
@@ -33,6 +33,8 @@ use zdeck_providers::cobra::{CobraConfig, CobraProvider};
 use zdeck_providers::files::FileWalkProvider;
 use zdeck_providers::fs::{FilesystemProvider, PathCommandsProvider};
 use zdeck_providers::git::GitProvider;
+use zdeck_providers::knowledge::shared_path::SharedPath;
+use zdeck_providers::knowledge::{CommandKnowledgeIndex, CommandKnowledgeProvider};
 use zdeck_providers::plugin::{
     BuiltinPlugins, PluginConfig, PluginHost, PluginProvider, RepoPluginManager, SystemPluginHost,
     TrustStore, UserPluginWatcher,
@@ -228,7 +230,8 @@ fn run(options: &Options) -> io::Result<i32> {
     deck_config.plugins_enabled = plugin_provider.is_active();
 
     let (provider_tx, provider_rx) = mpsc::channel::<QueryReply>();
-    let pool = build_provider_pool(&file_cfg, plugin_provider, provider_tx);
+    let (pool, shared_path) =
+        build_provider_pool(&file_cfg, &deck_config, plugin_provider, provider_tx);
     spawn_forwarder("zdeck-providers-fwd", provider_rx, tx.clone(), |reply| {
         ReactorMsg::Event(Event::Query(reply))
     })?;
@@ -243,6 +246,7 @@ fn run(options: &Options) -> io::Result<i32> {
         shell_kind: shell.kind,
         req_tx,
         pool,
+        shared_path,
         repo_plugins,
         timers: Timers::default(),
         exit: ExitWatch::new(Instant::now()),
@@ -314,13 +318,28 @@ fn build_plugins(
 /// Creates the async provider worker pool and registers every built-in and plugin provider.
 fn build_provider_pool(
     file_cfg: &FileConfig,
+    deck_config: &zdeck_core::DeckConfig,
     plugin_provider: PluginProvider,
     provider_tx: mpsc::Sender<QueryReply>,
-) -> ProviderPool {
+) -> (ProviderPool, SharedPath) {
+    let shared_path = SharedPath::new();
+    let home_dir = deck_config.home.as_deref().map(PathBuf::from);
+    let knowledge = CommandKnowledgeIndex::new(shared_path.clone(), home_dir.clone());
+    if deck_config.command_knowledge {
+        knowledge.warm_background();
+    }
+
     let mut pool = ProviderPool::new(PROVIDER_WORKERS, provider_tx);
     pool.register(Arc::new(CarapaceProvider::new()));
     pool.register(Arc::new(FilesystemProvider::new()));
-    pool.register(Arc::new(PathCommandsProvider::new()));
+    pool.register(Arc::new(PathCommandsProvider::with_live_knowledge(
+        shared_path.clone(),
+        home_dir,
+        Arc::clone(&knowledge),
+    )));
+    if deck_config.command_knowledge {
+        pool.register(Arc::new(CommandKnowledgeProvider::new(knowledge)));
+    }
     pool.register(Arc::new(ZoxideProvider::new()));
     pool.register(Arc::new(AtuinProvider::new()));
     pool.register(Arc::new(GitProvider::new()));
@@ -331,7 +350,7 @@ fn build_provider_pool(
     })));
     pool.register(Arc::new(XRayProvider::new()));
     pool.register(Arc::new(plugin_provider));
-    pool
+    (pool, shared_path)
 }
 
 /// Starts the background theme watcher, if this platform has one.
@@ -701,6 +720,8 @@ struct Reactor {
     shell_kind: ShellKind,
     req_tx: SyncSender<Vec<u8>>,
     pool: ProviderPool,
+    /// Live `$PATH` reported by the hosted shell, shared with command providers.
+    shared_path: SharedPath,
     /// Commands for the repository plugin thread (`None` when plugins are disabled).
     repo_plugins: Option<Sender<PluginCmd>>,
     timers: Timers,
@@ -718,6 +739,11 @@ impl Reactor {
 
     /// Feeds `event` into the deck and executes every resulting effect in order.
     fn dispatch(&mut self, event: Event) -> io::Result<Option<i32>> {
+        if let Event::Shell(ShellFrame::Names(names)) = &event
+            && let Some(path) = names.path.as_deref()
+        {
+            self.shared_path.update_from_env(path);
+        }
         let mut effects = Vec::new();
         self.deck.handle(event, &mut effects);
         self.execute_all(effects)
