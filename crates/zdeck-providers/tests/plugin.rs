@@ -1328,6 +1328,7 @@ fn system_host_completes_real_git_repository() {
         policy: CapabilityPolicy {
             allowed: Capability::ALL.iter().copied().collect(),
             allowed_env: BTreeSet::from(["GIT_DEFAULT_BRANCH".to_owned()]),
+            require_declared_reads: false,
         },
         limits: PluginLimits::default(),
         builtins_enabled: false,

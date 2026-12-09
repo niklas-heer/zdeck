@@ -25,6 +25,9 @@ pub struct CapabilityPolicy {
     /// Empty means `zdeck.env` always returns `None`, preventing ambient secret
     /// leakage even when `Capability::Env` is permitted.
     pub allowed_env: BTreeSet<String>,
+    /// When `true`, `read_project_file` is strictly restricted to filenames
+    /// listed in `pub const READS` (an absent or empty `READS` denies every read).
+    pub require_declared_reads: bool,
 }
 
 impl Default for CapabilityPolicy {
@@ -41,6 +44,7 @@ impl Default for CapabilityPolicy {
                 .iter()
                 .map(|name| (*name).to_owned())
                 .collect(),
+            require_declared_reads: false,
         }
     }
 }
@@ -52,6 +56,7 @@ impl CapabilityPolicy {
         Self {
             allowed: BTreeSet::new(),
             allowed_env: BTreeSet::new(),
+            require_declared_reads: true,
         }
     }
 
@@ -66,11 +71,12 @@ impl CapabilityPolicy {
                 Capability::SshHosts,
             ]),
             allowed_env: BTreeSet::new(),
+            require_declared_reads: true,
         }
     }
 
     /// Maximum capability ceiling permitted for approved repository-local plugins
-    /// (never permits `SshHosts` or ambient `Env`).
+    /// (never permits `SshHosts` or ambient `Env`, and enforces declared `READS`).
     #[must_use]
     pub fn repo_ceiling() -> Self {
         Self {
@@ -80,6 +86,7 @@ impl CapabilityPolicy {
                 Capability::ReadProjectFile,
             ]),
             allowed_env: BTreeSet::new(),
+            require_declared_reads: true,
         }
     }
 

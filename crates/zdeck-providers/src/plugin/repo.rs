@@ -349,6 +349,7 @@ fn clamp_to_ceiling(policy: &CapabilityPolicy) -> CapabilityPolicy {
             .copied()
             .collect(),
         allowed_env: std::collections::BTreeSet::new(),
+        require_declared_reads: true,
     }
 }
 

@@ -3,7 +3,7 @@ schema_version = 1
 id = "01M9D2PYGKV1JP9EXN4TTHV5EC"
 title = "Keep command X-Ray strictly advisory"
 date = "2026-12-09"
-status = "proposed"
+status = "accepted"
 tags = ["security", "ux", "architecture"]
 +++
 

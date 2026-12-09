@@ -495,8 +495,9 @@ impl LoadedPlugin {
                     }
                     let scope = HostScope {
                         cwd,
-                        allowed_reads: (!self.audit.reads.is_empty())
-                            .then_some(self.audit.reads.as_slice()),
+                        allowed_reads: (policy.require_declared_reads
+                            || !self.audit.reads.is_empty())
+                        .then_some(self.audit.reads.as_slice()),
                     };
                     let reply = match bindings::decode_pending_call(&self.instance, &pending) {
                         Ok(call) => dispatch_host_call(host, policy, scope, call, cancel),

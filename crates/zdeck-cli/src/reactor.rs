@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use zdeck_core::term::PtyScanner;
 use zdeck_core::{
-    Deck, Effect, Event, Mode, PresentOp, QueryReply, ShellRequest, SignalKind, Size, TimerId,
-    TrustDecision,
+    Deck, Effect, Event, Mode, PluginStatus, PresentOp, QueryReply, ShellRequest, SignalKind, Size,
+    SourceId, TimerId, TrustDecision,
 };
 use zdeck_providers::atuin::AtuinProvider;
 use zdeck_providers::carapace::CarapaceProvider;
@@ -33,7 +33,10 @@ use zdeck_providers::cobra::{CobraConfig, CobraProvider};
 use zdeck_providers::files::FileWalkProvider;
 use zdeck_providers::fs::{FilesystemProvider, PathCommandsProvider};
 use zdeck_providers::git::GitProvider;
-use zdeck_providers::plugin::{PluginProvider, RepoPluginManager, TrustStore};
+use zdeck_providers::plugin::{
+    PluginConfig, PluginHost, PluginProvider, RepoPluginManager, SystemPluginHost, TrustStore,
+    UserPluginWatcher,
+};
 use zdeck_providers::pool::ProviderPool;
 use zdeck_providers::xray::XRayProvider;
 use zdeck_providers::zoxide::ZoxideProvider;
@@ -106,6 +109,8 @@ enum ReactorMsg {
     PtyEof,
     /// The theme watcher loaded a new valid theme.
     ThemeReload(ReloadSource, Theme),
+    /// The plugin watcher reloaded user plugins (keeping built-ins and repo layer intact).
+    PluginReload(Arc<PluginProvider>, PluginStatus),
 }
 
 /// Generates a fresh 128-bit session nonce as 32 lowercase hex characters.
@@ -272,20 +277,36 @@ fn build_plugins(
     tx: &SyncSender<ReactorMsg>,
 ) -> io::Result<(PluginProvider, Option<Sender<PluginCmd>>)> {
     let plugin_config = file_cfg.plugin_config();
-    let plugin_provider = PluginProvider::from_config(&plugin_config);
+    let host: Arc<dyn PluginHost> = Arc::new(SystemPluginHost::new());
+    let mut watcher = UserPluginWatcher::new();
+    let initial = watcher.reload_if_changed(&plugin_config, &host);
+    let plugin_provider = initial.map_or_else(
+        || PluginProvider::from_config_with_host(&plugin_config, Arc::clone(&host)),
+        |outcome| outcome.provider,
+    );
     if !plugin_config.enabled {
         return Ok((plugin_provider, None));
     }
     let base_active = plugin_provider.is_active();
     let base_loaded = plugin_provider.len();
-    let manager = RepoPluginManager::new(
+    let mut manager = RepoPluginManager::new(
         TrustStore::open_default(),
         plugin_config.cache_dir.clone(),
         plugin_config.limits,
-    )
-    .with_user_policy(&plugin_config.policy);
+    );
+    if file_cfg.plugins.allow_capabilities.is_some() {
+        manager = manager.with_user_policy(&plugin_config.policy);
+    }
     let plugin_provider = plugin_provider.with_repo_layer(manager.layer());
-    let repo_plugins = spawn_repo_plugins(manager, base_active, base_loaded, tx.clone())?;
+    let repo_plugins = spawn_repo_plugins(
+        manager,
+        watcher,
+        plugin_config,
+        host,
+        base_active,
+        base_loaded,
+        tx.clone(),
+    )?;
     Ok((plugin_provider, Some(repo_plugins)))
 }
 
@@ -736,6 +757,7 @@ impl Reactor {
             if let Some(theme) = self.theme.live.take_pending() {
                 self.set_theme(theme);
             }
+            self.send_plugin_cmd(PluginCmd::PollUser);
         }
         if self.theme.redraw && mode == Mode::Prompt {
             self.present(&PresentOp::Draw)?;
@@ -896,6 +918,11 @@ impl LoopHandler for Reactor {
                 self.after_effects()?;
                 Ok(None)
             }
+            ReactorMsg::PluginReload(provider, status) => {
+                self.pool.register(provider);
+                self.pool.cancel_source(SourceId::Plugin);
+                self.dispatch(Event::Plugins(status))
+            }
         }
     }
 
@@ -962,7 +989,7 @@ impl LoopHandler for Native {
                 let code = self.exit.take_code().or_else(|| self.session.reap());
                 return Ok(Some(code.unwrap_or(1)));
             }
-            ReactorMsg::Event(_) | ReactorMsg::ThemeReload(..) => {}
+            ReactorMsg::Event(_) | ReactorMsg::ThemeReload(..) | ReactorMsg::PluginReload(..) => {}
         }
         Ok(None)
     }
@@ -999,9 +1026,11 @@ where
         .map(drop)
 }
 
-/// Command for the repository plugin thread.
+/// Command for the background plugin thread (user hot-reload + repository trust).
 #[derive(Debug)]
 enum PluginCmd {
+    /// Stat the user plugin directory at a prompt boundary and hot-reload changed files.
+    PollUser,
     /// Rediscover repository plugins for this working directory.
     Sync(String),
     /// Apply the user's trust decision to a pending plugin.
@@ -1013,28 +1042,48 @@ enum PluginCmd {
     },
 }
 
-/// Runs repository plugin discovery, compilation, and trust decisions off the
-/// main thread, reporting each resulting status to the deck.
-///
-/// `base_active` and `base_loaded` describe the user plugin layer so the
-/// status covers every plugin source.
+/// Runs prompt-boundary user plugin hot-reload and repository plugin discovery,
+/// compilation, and trust decisions off the main thread.
 fn spawn_repo_plugins(
     mut manager: RepoPluginManager,
-    base_active: bool,
-    base_loaded: usize,
+    mut watcher: UserPluginWatcher,
+    plugin_config: PluginConfig,
+    host: Arc<dyn PluginHost>,
+    mut base_active: bool,
+    mut base_loaded: usize,
     tx: SyncSender<ReactorMsg>,
 ) -> io::Result<Sender<PluginCmd>> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<PluginCmd>();
     spawn_named("zdeck-repo-plugins", move || {
+        let mut user_notices: Vec<String> = Vec::new();
         for cmd in cmd_rx {
             match cmd {
+                PluginCmd::PollUser => {
+                    let Some(outcome) = watcher.reload_if_changed(&plugin_config, &host) else {
+                        continue;
+                    };
+                    let provider = outcome.provider.with_repo_layer(manager.layer());
+                    base_active = provider.is_active();
+                    base_loaded = provider.len();
+                    user_notices = outcome.notices;
+                    let mut status = manager.status(base_active, base_loaded);
+                    status.notices.extend(user_notices.iter().cloned());
+                    if tx
+                        .send(ReactorMsg::PluginReload(Arc::new(provider), status))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 PluginCmd::Sync(cwd) => manager.sync(Path::new(&cwd)),
                 PluginCmd::Resolve { id, decision } => {
                     // Failures surface as sanitized notices in the status.
                     let _ = manager.resolve_trust(&id, decision);
                 }
             }
-            let status = manager.status(base_active, base_loaded);
+            let mut status = manager.status(base_active, base_loaded);
+            status.notices.extend(user_notices.iter().cloned());
             if tx.send(ReactorMsg::Event(Event::Plugins(status))).is_err() {
                 break;
             }

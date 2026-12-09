@@ -268,13 +268,17 @@ impl UserPluginWatcher {
                 })
             })
             .collect();
-        PluginProvider::from_shared(
+        let mut provider = PluginProvider::from_shared(
             plugins,
             failures,
             Arc::clone(host),
             config.policy.clone(),
             config.limits,
-        )
+        );
+        if config.enabled && config.builtins_enabled {
+            provider = provider.with_builtins();
+        }
+        provider
     }
 }
 

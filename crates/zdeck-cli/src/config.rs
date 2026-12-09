@@ -44,6 +44,8 @@ const PLUGIN_FUEL_BOUNDS: (u64, u64) = (1_000, 5_000_000);
 const PLUGIN_MEMORY_BOUNDS: (u64, u64) = (64 * 1024, 32 * 1024 * 1024);
 /// Inclusive bounds for `[plugins] slice_fuel`.
 const PLUGIN_SLICE_BOUNDS: (u64, u64) = (50, 50_000);
+/// Inclusive bounds for `output_capture_bytes` (4 KiB ..= 4 MiB).
+const OUTPUT_CAPTURE_BYTES_BOUNDS: (usize, usize) = (4 * 1024, 4 * 1024 * 1024);
 
 /// Top-level TOML configuration loaded from `$XDG_CONFIG_HOME/zdeck/config.toml`.
 ///
@@ -81,6 +83,14 @@ pub struct FileConfig {
     /// Timeout in milliseconds for the terminal's cursor position reply, clamped to
     /// `100..=5_000`.
     pub cursor_query_timeout_ms: Option<u64>,
+    /// Capture bounded output of the last foreground command for `Alt-O` / `Ctrl-O` (default `true`).
+    pub output_capture: Option<bool>,
+    /// Maximum raw bytes kept for `Alt-O` / `Ctrl-O`, clamped to `4 KiB..=4 MiB`.
+    pub output_capture_bytes: Option<usize>,
+    /// Enable advisory X-Ray footgun guardrails in the info panel and status bar (default `true`).
+    pub guardrails: Option<bool>,
+    /// Enable live X-Ray glob and shell variable existence previews (default `true`).
+    pub xray_preview: Option<bool>,
     /// Sandboxed Morrow completer plugin settings (`[plugins]`).
     pub plugins: PluginsSetting,
 }
@@ -336,7 +346,7 @@ impl FileConfig {
             .map(|path| expand_tilde(&path))
             .or_else(default_plugins_dir);
         let allowed = self.plugins.allow_capabilities.as_deref().map_or_else(
-            || Capability::ALL.iter().copied().collect(),
+            || CapabilityPolicy::default().allowed,
             |list| {
                 list.iter()
                     .filter_map(|name| {
@@ -377,6 +387,7 @@ impl FileConfig {
             policy: CapabilityPolicy {
                 allowed,
                 allowed_env,
+                require_declared_reads: false,
             },
             limits,
             builtins_enabled: self.plugins.builtins.unwrap_or(true),
@@ -454,6 +465,19 @@ impl FileConfig {
             target.cursor_query_timeout = Micros::from_millis(
                 ms.clamp(CURSOR_QUERY_TIMEOUT_BOUNDS.0, CURSOR_QUERY_TIMEOUT_BOUNDS.1),
             );
+        }
+        if let Some(capture) = self.output_capture {
+            target.output_capture = capture;
+        }
+        if let Some(bytes) = self.output_capture_bytes {
+            target.output_capture_bytes =
+                bytes.clamp(OUTPUT_CAPTURE_BYTES_BOUNDS.0, OUTPUT_CAPTURE_BYTES_BOUNDS.1);
+        }
+        if let Some(guardrails) = self.guardrails {
+            target.guardrails = guardrails;
+        }
+        if let Some(xray_preview) = self.xray_preview {
+            target.xray_preview = xray_preview;
         }
     }
 
