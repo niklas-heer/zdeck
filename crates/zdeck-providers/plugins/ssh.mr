@@ -100,3 +100,9 @@ test "scp destinations end with a colon" {
     assert_eq(complete(at(["scp"], "./local")), [])
     assert_eq(complete(at(["rsync"], "")), [])
 }
+
+test "property: arbitrary prefix always matches ssh hosts"(cur: String) {
+    mock zdeck.ssh_hosts = || ["prod-web", "staging"]
+    let rows = complete(at(["ssh"], cur))
+    assert(rows.all(|row| row.value.starts_with(cur) && !row.value.is_empty()))
+}

@@ -232,6 +232,7 @@ impl OverlayState {
     ///     commands: vec!["a".into()],
     ///     capabilities: Vec::new(),
     ///     reads: Vec::new(),
+    ///     permission_diff: None,
     /// };
     /// let overlay = OverlayState::trust(&[pending]);
     /// assert!(matches!(
@@ -771,10 +772,18 @@ fn trust_details(plugin: &PendingTrustPlugin) -> String {
         .source_sha256
         .get(..TRUST_SHORT_HASH)
         .unwrap_or(&plugin.source_sha256);
-    format!(
+    let base = format!(
         "caps {} · reads {} · cmds {} · sha {hash}",
         list(&plugin.capabilities),
         list(&plugin.reads),
         list(&plugin.commands),
-    )
+    );
+    match plugin
+        .permission_diff
+        .as_deref()
+        .filter(|diff| !diff.is_empty())
+    {
+        Some(diff) => format!("diff {diff} · {base}"),
+        None => base,
+    }
 }

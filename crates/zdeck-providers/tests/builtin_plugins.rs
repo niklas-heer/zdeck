@@ -748,3 +748,37 @@ fn builtins_read_this_repositorys_real_manifests() {
         displays(&packages)
     );
 }
+
+#[test]
+fn builtin_completers_pass_shrinking_property_fuzz_tests() {
+    use zdeck_providers::plugin::{
+        BUILTIN_SPECS, FuzzOptions, builtin_limits, test_plugin_source_with_options,
+    };
+
+    let options = FuzzOptions {
+        cases: 64,
+        ..FuzzOptions::fuzz()
+    };
+    let limits = builtin_limits();
+    for spec in BUILTIN_SPECS {
+        let run = test_plugin_source_with_options(spec.name, spec.source, None, &limits, &options)
+            .unwrap_or_else(|err| panic!("builtin {} failed to compile: {err}", spec.name));
+        assert!(
+            run.report.all_passed(),
+            "builtin {} failed fuzz tests: {}",
+            spec.name,
+            run.report.to_json()
+        );
+        let property_cases: u64 = run
+            .report
+            .results
+            .iter()
+            .filter_map(|case| case.fuzz.as_ref().map(|fuzz| fuzz.cases_run))
+            .sum();
+        assert!(
+            property_cases >= 64,
+            "builtin {} should run at least 64 fuzz cases, ran {property_cases}",
+            spec.name
+        );
+    }
+}

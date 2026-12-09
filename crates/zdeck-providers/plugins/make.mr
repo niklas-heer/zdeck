@@ -217,3 +217,9 @@ test "gnumakefile wins and flags are skipped" {
     assert_eq(complete(at(["make", "-C"], "")), [])
     assert_eq(complete(at(["make"], "-")), [])
 }
+
+test "property: arbitrary prefix always matches returned targets"(cur: String) {
+    mock zdeck.read_project_file = |name| if name == "Makefile" { Some(MAKEFILE) } else { None }
+    let rows = complete(at(["make"], cur))
+    assert(rows.all(|row| row.value.starts_with(cur) && !row.value.is_empty()))
+}

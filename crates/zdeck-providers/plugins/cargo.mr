@@ -297,3 +297,9 @@ test "other positions yield nothing" {
     assert_eq(complete(at(["cargo", "build"], "--release")), [])
     assert_eq(complete(at(["make", "--bin"], "")), [])
 }
+
+test "property: arbitrary prefix always matches cargo targets"(cur: String) {
+    mock zdeck.read_project_file = |name| if name == "Cargo.toml" { Some(CARGO_TOML) } else { None }
+    let rows = complete(at(["cargo", "run", "--bin"], cur))
+    assert(rows.all(|row| row.value.starts_with(cur) && !row.value.is_empty()))
+}

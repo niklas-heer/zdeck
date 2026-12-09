@@ -158,3 +158,9 @@ test "invalid json and other positions yield nothing" {
     assert_eq(complete(at(["npm", "install"], "")), [])
     assert_eq(complete(at(["cargo", "run"], "")), [])
 }
+
+test "property: arbitrary prefix always matches returned scripts"(cur: String) {
+    mock zdeck.read_project_file = |name| if name == "package.json" { Some(PACKAGE_JSON) } else { None }
+    let rows = complete(at(["npm", "run"], cur))
+    assert(rows.all(|row| row.value.starts_with(cur) && !row.value.is_empty()))
+}

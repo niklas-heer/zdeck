@@ -793,3 +793,67 @@ fn deck_review_is_non_modal_and_defaults_to_deny() {
         PluginStatus::default().pending_trust.as_slice()
     );
 }
+
+#[test]
+fn repo_trust_reports_static_capability_diffs_on_updated_plugins() {
+    use zdeck_providers::plugin::{PluginLimits, diff_plugin_files};
+
+    let repo = Repo::new();
+    let v1 = plugin_source("deploy", "staging");
+    repo.write("deploy.mr", &v1);
+
+    let mut manager = repo.manager();
+    manager.sync(&repo.root);
+    let pending_v1 = manager.pending();
+    assert_eq!(pending_v1.len(), 1);
+    assert_eq!(pending_v1[0].permission_diff, None);
+    let id_v1 = pending_v1[0].id.clone();
+
+    manager
+        .resolve_trust(&id_v1, TrustDecision::AllowAlways)
+        .unwrap();
+
+    // Code-only edit (same capabilities): reports `caps unchanged`.
+    let v2 = plugin_source("deploy", "prod");
+    repo.write("deploy.mr", &v2);
+    manager.sync(&repo.root);
+    let pending_v2 = manager.pending();
+    assert_eq!(pending_v2.len(), 1);
+    assert_eq!(
+        pending_v2[0].permission_diff.as_deref(),
+        Some("caps unchanged")
+    );
+
+    // Capability-widening edit adding `read_project_file`: reports `+caps read_project_file`.
+    let v3 = concat!(
+        "import zdeck\n",
+        "pub const COMMANDS: List<String> = [\"deploy\"]\n",
+        "pub const READS: List<String> = [\"deploy.toml\"]\n",
+        "pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {\n",
+        "    let _ = zdeck.read_project_file(\"deploy.toml\")\n",
+        "    [zdeck.Candidate(value: \"prod\", description: None, kind: zdeck.Kind::Subcommand)]\n",
+        "}\n",
+    );
+    repo.write("deploy.mr", v3);
+    manager.sync(&repo.root);
+    let pending_v3 = manager.pending();
+    assert_eq!(pending_v3.len(), 1);
+    assert_eq!(
+        pending_v3[0].permission_diff.as_deref(),
+        Some("+caps read_project_file")
+    );
+
+    // Verify `diff_plugin_files` directly for CLI `zdeck plugins diff`.
+    let tmp = TempDir::new().unwrap();
+    let old_path = tmp.path().join("old.mr");
+    let new_path = tmp.path().join("new.mr");
+    fs::write(&old_path, &v1).unwrap();
+    fs::write(&new_path, v3).unwrap();
+    let diff = diff_plugin_files(&old_path, &new_path, &PluginLimits::default()).unwrap();
+    assert!(diff.widens());
+    assert!(
+        diff.added_edges
+            .iter()
+            .any(|edge| edge.extern_name == "zdeck.read_project_file")
+    );
+}

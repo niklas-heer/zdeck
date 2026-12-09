@@ -1,8 +1,9 @@
-//! `zdeck plugins` subcommands: `new`, `check`, `test`, `list`, and `iface`.
+//! `zdeck plugins` subcommands: `new`, `check`, `test`, `diff`, `list`, `trust`, and `iface`.
 //!
 //! Exposes Morrow's static typechecker, `export_reaches` capability audit,
-//! canonical JSON diagnostics, and sandboxed `test`/`mock` runner directly from
-//! the `zdeck` CLI, plus a `new` scaffold that writes a working starter plugin.
+//! `reach_diff` permission diffs, canonical JSON diagnostics, and sandboxed
+//! unit/property-fuzz `test`/`mock` runner directly from the `zdeck` CLI, plus
+//! a `new` scaffold that writes a working starter plugin.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -14,8 +15,9 @@ use std::process::ExitCode;
 use serde::Serialize;
 use zdeck_core::TrustDecision;
 use zdeck_providers::plugin::{
-    PluginConfig, PluginLoadError, PluginProvider, TrustStore, ZDECK_INTERFACE,
-    check_plugin_source_with_origin, plugin_module_name, test_plugin_source_with_origin,
+    FuzzOptions, PluginConfig, PluginLoadError, PluginProvider, REACH_DIFF_NOTE, TrustStore,
+    ZDECK_INTERFACE, check_plugin_source_with_origin, diff_plugin_files, plugin_module_name,
+    test_plugin_source_with_options,
 };
 
 use crate::config::{FileConfig, no_color_requested};
@@ -35,11 +37,26 @@ pub enum PluginsCommand {
         /// Optional explicit config file path.
         config_path: Option<PathBuf>,
     },
-    /// Compile and execute sandboxed `test "..." { mock ... }` blocks in a `.mr` file.
+    /// Compile and execute sandboxed `test "..." { mock ... }` unit and property blocks.
     Test {
         /// Path to the `.mr` plugin file.
         path: PathBuf,
         /// Emit machine-readable JSON output.
+        json: bool,
+        /// Optional explicit config file path.
+        config_path: Option<PathBuf>,
+        /// Property-test fuzzing budget (`sample` by default, `fuzz` with `--fuzz`).
+        fuzz: FuzzOptions,
+    },
+    /// Compare static capability reachability between two plugin revisions or reach snapshots.
+    Diff {
+        /// Older `.mr`, `.mrb`, or `morrow reach --json` snapshot file.
+        old: PathBuf,
+        /// Newer `.mr`, `.mrb`, or `morrow reach --json` snapshot file.
+        new: PathBuf,
+        /// Exit non-zero if `new` widens host capabilities or changes an extern signature.
+        fail_on_added: bool,
+        /// Emit machine-readable JSON output (`ReachDiff::to_json`).
         json: bool,
         /// Optional explicit config file path.
         config_path: Option<PathBuf>,
@@ -103,9 +120,20 @@ pub fn run(command: &PluginsCommand) -> ExitCode {
             path,
             json,
             config_path,
+            fuzz,
         } => {
             let cfg = load_plugin_config(config_path.as_deref());
-            run_test(path, *json, &cfg)
+            run_test(path, *json, &cfg, fuzz)
+        }
+        PluginsCommand::Diff {
+            old,
+            new,
+            fail_on_added,
+            json,
+            config_path,
+        } => {
+            let cfg = load_plugin_config(config_path.as_deref());
+            run_diff(old, new, *fail_on_added, *json, &cfg)
         }
         PluginsCommand::List { json, config_path } => {
             let cfg = load_plugin_config(config_path.as_deref());
@@ -350,6 +378,12 @@ test "flags complete after a dash" {
 test "later arguments get nothing yet" {
     assert_eq(complete(at(["{{FIRST}}", "build"], "x")), [])
 }
+
+// Parameterized property test: run with `zdeck plugins test --fuzz <file>`.
+test "every returned candidate matches the typed prefix"(prefix: String) {
+    let rows = complete(at(["{{FIRST}}"], prefix))
+    assert(rows.all(|row| row.value.starts_with(prefix)))
+}
 "#;
 
 fn run_new(
@@ -484,7 +518,7 @@ fn run_check(path: &Path, json: bool, cfg: &PluginConfig) -> ExitCode {
     }
 }
 
-fn run_test(path: &Path, json: bool, cfg: &PluginConfig) -> ExitCode {
+fn run_test(path: &Path, json: bool, cfg: &PluginConfig, fuzz: &FuzzOptions) -> ExitCode {
     let source = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) => {
@@ -497,7 +531,7 @@ fn run_test(path: &Path, json: bool, cfg: &PluginConfig) -> ExitCode {
         }
     };
     let name = plugin_module_name(path);
-    match test_plugin_source_with_origin(&name, &source, Some(path), &cfg.limits) {
+    match test_plugin_source_with_options(&name, &source, Some(path), &cfg.limits, fuzz) {
         Ok(run) => {
             if json {
                 println!("{}", run.report.to_json());
@@ -506,11 +540,30 @@ fn run_test(path: &Path, json: bool, cfg: &PluginConfig) -> ExitCode {
                 let mut out = String::new();
                 for case in &run.report.results {
                     let status = if case.passed { "pass" } else { "FAIL" };
-                    let _ = writeln!(
-                        out,
-                        "  [{status}] {} (fuel: {}, peak mem: {} B)",
-                        case.name, case.stats.fuel_used, case.stats.mem_peak
-                    );
+                    if let Some(fuzz_report) = &case.fuzz {
+                        let _ = writeln!(
+                            out,
+                            "  [{status}] {} ({} fuzz cases, seed {}, peak fuel: {}, peak mem: {} B)",
+                            case.name,
+                            fuzz_report.cases_run,
+                            fuzz_report.seed,
+                            case.stats.fuel_used,
+                            case.stats.mem_peak,
+                        );
+                        if let Some(failure) = &fuzz_report.failure {
+                            let _ = writeln!(
+                                out,
+                                "         counterexample (case {}, {} shrink steps): {}",
+                                failure.case_index, failure.shrink_steps, failure.minimized_json,
+                            );
+                        }
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "  [{status}] {} (fuel: {}, peak mem: {} B)",
+                            case.name, case.stats.fuel_used, case.stats.mem_peak
+                        );
+                    }
                     if let Some(trap) = &case.trap {
                         let rendered = run.render_trap(trap, use_color);
                         for line in rendered.lines() {
@@ -535,6 +588,56 @@ fn run_test(path: &Path, json: bool, cfg: &PluginConfig) -> ExitCode {
             print_load_error(&err, json);
             ExitCode::from(CHECK_FAILURE)
         }
+    }
+}
+
+fn run_diff(
+    old: &Path,
+    new: &Path,
+    fail_on_added: bool,
+    json: bool,
+    cfg: &PluginConfig,
+) -> ExitCode {
+    let diff = match diff_plugin_files(old, new, &cfg.limits) {
+        Ok(diff) => diff,
+        Err(err) => {
+            print_load_error(&err, json);
+            return ExitCode::from(CHECK_FAILURE);
+        }
+    };
+    if json {
+        println!("{}", diff.to_json());
+    } else {
+        let mut out = String::new();
+        let _ = writeln!(out, "diff {} -> {}", old.display(), new.display());
+        if diff.has_any_change() {
+            for edge in &diff.added_edges {
+                let _ = writeln!(out, "  + {} -> {}", edge.export, edge.extern_name);
+            }
+            for edge in &diff.removed_edges {
+                let _ = writeln!(out, "  - {} -> {}", edge.export, edge.extern_name);
+            }
+            for change in &diff.signature_changes {
+                let _ = writeln!(
+                    out,
+                    "  ~ {} signature changed: {} -> {}",
+                    change.extern_name, change.old, change.new
+                );
+            }
+        } else {
+            let _ = writeln!(out, "  no capability changes");
+        }
+        let _ = writeln!(
+            out,
+            "widened: {} ({REACH_DIFF_NOTE})",
+            if diff.widens() { "yes" } else { "no" }
+        );
+        print!("{out}");
+    }
+    if fail_on_added && diff.widens() {
+        ExitCode::from(CHECK_FAILURE)
+    } else {
+        ExitCode::SUCCESS
     }
 }
 

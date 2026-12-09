@@ -1173,6 +1173,9 @@ pub struct PendingTrustPlugin {
     pub capabilities: Vec<String>,
     /// Declared `READS` project filenames.
     pub reads: Vec<String>,
+    /// Static capability diff against the previously approved version of this
+    /// plugin path (from `morrow::reach_diff`), if an earlier approval exists.
+    pub permission_diff: Option<String>,
 }
 
 /// Full plugin subsystem status snapshot pushed asynchronously from the host.

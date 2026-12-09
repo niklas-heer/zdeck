@@ -63,11 +63,13 @@ pub use self::runtime::{
     CONFIG_EXPORT, DEFAULT_CALL_DEPTH, DEFAULT_FUEL_LIMIT, DEFAULT_MAX_CANDIDATES,
     DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_SLICE_FUEL, LoadedPlugin, PluginLimits, PluginLoadError,
     PluginRunError, PluginRunOutcome, PluginTestRun, check_plugin_source,
-    check_plugin_source_with_origin, eval_config_json, plugin_module_name, test_plugin_source,
+    check_plugin_source_with_origin, diff_plugin_files, eval_config_json, plugin_module_name,
+    snapshot_plugin_file, test_plugin_source, test_plugin_source_with_options,
     test_plugin_source_with_origin,
 };
 pub use self::trust::{TRUST_FILE_NAME, TrustKey, TrustStore, TrustStoreError, default_trust_path};
 pub use self::watch::{PluginDirSnapshot, PluginFileStamp, UserPluginWatcher, UserReloadOutcome};
+pub use morrow::{FuzzOptions, REACH_DIFF_NOTE, ReachDiff, ReachSnapshot};
 
 /// Report of a plugin file that failed to load while scanning a directory.
 #[derive(Debug, Clone)]

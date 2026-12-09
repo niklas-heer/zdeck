@@ -150,6 +150,7 @@ mod tests {
             commands: vec![name.into()],
             capabilities: vec!["git_branches".into()],
             reads: vec!["package.json".into()],
+            permission_diff: None,
         }
     }
 

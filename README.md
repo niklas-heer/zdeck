@@ -38,7 +38,7 @@ Every hot path runs in compiled Rust with zero async runtime overhead and lazy Z
 | --- | ---: | --- |
 | Cold boot to first prompt (Zsh) | **6.5 ms** | Median of 10 runs (6.1 ms min) with clean `.zshrc` |
 | Cold boot to first prompt (Bash 5.3) | **20.4 ms** | Median of 10 runs (19.8 ms min) with `--shell bash` |
-| Stripped binary size | **5.04 MiB** | Includes embedded Morrow v0.7.0 VM and 7 built-in completers |
+| Stripped binary size | **5.04 MiB** | Includes embedded Morrow v0.8.0 VM and 7 built-in completers |
 | Idle memory (RSS) | **6.30 MiB** | Measured after first Zsh prompt settles |
 | Keystroke to ANSI frame | **66.7 µs** | 86.0 µs p95 (~15,000 FPS) |
 | Live command-validity highlight | **15.1 µs** | 16.1 µs p95 across 5,000 commands in `$PATH` |
@@ -96,7 +96,7 @@ Press `Tab` to mark multiple tokens in source order and `Enter` to insert them a
 
 ### Zero-config project task completers (built-in Morrow plugins)
 
-`zdeck` embeds [Morrow](https://github.com/morrow-lang/morrow) (`v0.7.0`), a tiny zero-dependency bytecode VM, and ships seven built-in project completers that compile lazily on first use with zero startup overhead:
+`zdeck` embeds [Morrow](https://github.com/morrow-lang/morrow) (`v0.8.0`), a tiny zero-dependency bytecode VM, and ships seven built-in project completers that compile lazily on first use with zero startup overhead:
 
 - **`mise`**: completes tasks from `mise.toml` / `.mise.toml` with descriptions
 - **`just`** and **`make`**: completes recipes and targets from `justfile` / `Makefile`
@@ -127,9 +127,9 @@ While you type, `zdeck` runs a pure local analyzer over the entire command buffe
 
 Write custom completers in typed `.mr` files (or configure `zdeck` with a pure `config.mr` file). Every plugin is typechecked, contract-verified, and statically capability-audited via `export_reaches` before executing a single instruction, and runs in cooperative fuel-bounded slices so new keystrokes preempt running scripts immediately:
 
-- **Scaffold and test in seconds**: run `zdeck plugins new mytool`, then verify with `zdeck plugins check` and `zdeck plugins test` (including built-in mocked `test` blocks).
+- **Scaffold, fuzz, and diff in seconds**: run `zdeck plugins new mytool`, audit capabilities with `zdeck plugins check` or `zdeck plugins diff <old> <new> --fail-on-added`, and run unit plus shrinking property fuzz tests with `zdeck plugins test --fuzz`.
 - **Prompt-boundary hot reload**: edits to `$XDG_CONFIG_HOME/zdeck/plugins/*.mr` reload automatically on the next prompt; broken edits keep the previous working plugin alive and surface a notice.
-- **Trust-prompted repository plugins (`.zdeck/plugins/*.mr`)**: when a Git repository ships completers, `zdeck` never runs them automatically and never pops a modal that could steal typeahead `Enter`. Instead, a status badge (`1 repo plugin [Alt-P]`) lets you review each file's capabilities, declared `READS`, commands, and source SHA-256 hash, then choose `Deny`, `Allow this session`, or `Always allow this version`. Manage persisted decisions with `zdeck plugins trust list` and `zdeck plugins trust forget`.
+- **Trust-prompted repository plugins (`.zdeck/plugins/*.mr`)**: when a Git repository ships completers, `zdeck` never runs them automatically and never pops a modal that could steal typeahead `Enter`. Instead, a status badge (`1 repo plugin [Alt-P]`) lets you review each file's capabilities, declared `READS`, commands, and source SHA-256 hash, then choose `Deny`, `Allow this session`, or `Always allow this version`. When a previously trusted plugin changes, `Alt-P` highlights its static capability diff (`diff +caps ...` or `diff caps unchanged`). Manage persisted decisions with `zdeck plugins trust list` and `zdeck plugins trust forget`.
 
 See [docs/plugins.md](docs/plugins.md) for the full authoring guide, host interface, and security model.
 
@@ -272,7 +272,8 @@ Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](h
 | `zdeck doctor [--shell ...] [--json]` | Check active shell, Bash version/tier, optional tools, Omarchy theme, and config health |
 | `zdeck plugins new <name> [--commands a,b]` | Scaffold a typed Morrow `.mr` completer with built-in mocked tests |
 | `zdeck plugins check <file> [--json]` | Typecheck and statically audit a `.mr` plugin's capabilities |
-| `zdeck plugins test <file> [--json]` | Run a `.mr` plugin's sandboxed `test` / `mock` suite |
+| `zdeck plugins test <file> [--fuzz] [--json]` | Run a `.mr` plugin's sandboxed `test`, `mock`, and shrinking property fuzz suite |
+| `zdeck plugins diff <old> <new> [--fail-on-added] [--json]` | Diff static host capability reachability between two plugin versions or reach snapshots |
 | `zdeck plugins list [--json]` | List loaded user plugins and any load errors |
 | `zdeck plugins trust [list\|forget <filter\|--all>]` | Inspect or clear persisted `.zdeck/plugins/*.mr` trust decisions |
 | `zdeck plugins iface` | Print the embedded `zdeck.mr` host interface module |
@@ -353,7 +354,7 @@ Three verification suites guard every change across 14 formal invariants (I1–I
 | `zdeck-shell` | Zsh `ZDOTDIR` and tiered Bash `--rcfile` bootstraps, close-on-exec FIFO RPC (`vars`, live `$PATH`), and wire codec |
 | `zdeck-pty` | Unix PTY host, idempotent raw-mode `TerminalGuard`, FIFOs, and OS signals |
 | `zdeck-tui` | Custom `DeckBackend`, inline presenter, 17 presets, Omarchy parser, contrast derivation, icons, and widgets |
-| `zdeck-providers` | Bounded worker pool, Morrow `v0.7.0` plugins, local command knowledge (`whatis`/`tldr`/provenance), X-Ray glob preview, Carapace, Cobra, Atuin, Zoxide, and Git |
+| `zdeck-providers` | Bounded worker pool, Morrow `v0.8.0` plugins, local command knowledge (`whatis`/`tldr`/provenance), X-Ray glob preview, Carapace, Cobra, Atuin, Zoxide, and Git |
 | `zdeck-sim` | Deterministic simulation harness (I1–I14), virtual terminal oracle, delta minimizer, soak, and benchmarks |
 | `zdeck-e2e` | Real-Zsh and real-Bash outer-PTY integration suite driving the compiled `zdeck` binary |
 | `zdeck-cli` | The `zdeck` binary: CLI flags, config loader, `toml_edit` writer, Omarchy & plugin watchers, `zdeck settings`, `zdeck plugins`, `zdeck doctor`, and reactor |

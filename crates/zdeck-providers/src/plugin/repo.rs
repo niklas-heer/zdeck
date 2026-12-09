@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use morrow::sha256::sha256_hex;
+use morrow::{ReachSnapshot, reach_diff};
 use rustix::fs::{Dir, Mode, OFlags, openat};
 use zdeck_core::{PendingTrustPlugin, PluginStatus, TrustDecision};
 
@@ -698,7 +699,16 @@ impl RepoPluginManager {
                     // Do not write bytecode caches for unapproved plugins.
                     match self.compile(&repo, &file, false) {
                         Ok(plugin) => {
-                            let summary = pending_summary(&id, &repo, &file, &plugin);
+                            let prev_snap =
+                                self.store.latest_approved_snapshot(&common, &file.rel_path);
+                            let permission_diff = prev_snap
+                                .as_deref()
+                                .and_then(|json| ReachSnapshot::from_json(json).ok())
+                                .map(|old_snap| {
+                                    format_permission_diff(&old_snap, &plugin.reach_snapshot())
+                                });
+                            let summary =
+                                pending_summary(&id, &repo, &file, &plugin, permission_diff);
                             pending.insert(
                                 id,
                                 PendingRepoPlugin {
@@ -739,7 +749,14 @@ impl RepoPluginManager {
             .pending
             .remove(id)
             .ok_or_else(|| ResolveTrustError::UnknownPlugin(id.to_owned()))?;
-        let persisted = self.store.record(&entry.key, decision);
+        let snapshot_json = matches!(
+            decision,
+            TrustDecision::AllowSession | TrustDecision::AllowAlways
+        )
+        .then(|| entry.plugin.reach_snapshot().to_json());
+        let persisted = self
+            .store
+            .record_with_snapshot(&entry.key, decision, snapshot_json);
         if matches!(
             decision,
             TrustDecision::AllowSession | TrustDecision::AllowAlways
@@ -845,11 +862,49 @@ fn short_hash(sha: &str) -> &str {
     sha.get(..SHORT_HASH_LEN).unwrap_or(sha)
 }
 
+fn format_permission_diff(old: &ReachSnapshot, new: &ReachSnapshot) -> String {
+    let diff = reach_diff(old, new, Some(super::iface::COMPLETE_EXPORT));
+    let mut parts = Vec::new();
+    if !diff.added_edges.is_empty() {
+        let added: Vec<&str> = diff
+            .added_edges
+            .iter()
+            .map(|edge| {
+                edge.extern_name
+                    .strip_prefix("zdeck.")
+                    .unwrap_or(&edge.extern_name)
+            })
+            .collect();
+        parts.push(format!("+caps {}", added.join(",")));
+    }
+    if !diff.removed_edges.is_empty() {
+        let removed: Vec<&str> = diff
+            .removed_edges
+            .iter()
+            .map(|edge| {
+                edge.extern_name
+                    .strip_prefix("zdeck.")
+                    .unwrap_or(&edge.extern_name)
+            })
+            .collect();
+        parts.push(format!("-caps {}", removed.join(",")));
+    }
+    if !diff.signature_changes.is_empty() {
+        parts.push(String::from("sig changed"));
+    }
+    if parts.is_empty() {
+        String::from("caps unchanged")
+    } else {
+        sanitize_display(&parts.join(" "))
+    }
+}
+
 fn pending_summary(
     id: &str,
     repo: &RepoLocation,
     file: &RepoPluginSource,
     plugin: &LoadedPlugin,
+    permission_diff: Option<String>,
 ) -> PendingTrustPlugin {
     let audit = plugin.audit();
     PendingTrustPlugin {
@@ -876,5 +931,6 @@ fn pending_summary(
             .iter()
             .map(|read| sanitize_display(read))
             .collect(),
+        permission_diff,
     }
 }

@@ -29,8 +29,8 @@ Usage:
   zdeck [options]             Start an interactive session wrapping a persistent Zsh
   zdeck doctor [--json] [--shell <auto|zsh|bash|path>]
                               Check the environment and optional integrations
-  zdeck plugins <check|test|list|trust|iface> [options]
-                              Check, test, list, or manage trust for Morrow plugins
+  zdeck plugins <check|test|diff|list|trust|iface> [options]
+                              Check, test/fuzz, diff capabilities, list, or manage plugin trust
   zdeck plugins new <name> [--dir <path>] [--commands <a,b>] [--force]
                               Write a starter completer plugin that passes check and test
   zdeck settings              Change theme, icons, keys, and abbreviations interactively
@@ -254,13 +254,15 @@ fn parse_settings<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command
 fn parse_plugins<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
     let Some(sub) = rest.next() else {
         return Err(
-            "plugins requires a subcommand (new, check, test, list, trust, or iface)".to_owned(),
+            "plugins requires a subcommand (new, check, test, diff, list, trust, or iface)"
+                .to_owned(),
         );
     };
     match sub {
         "iface" => no_more(rest, Command::Plugins(plugins::PluginsCommand::Iface)),
         "new" => parse_plugins_new(rest),
         "trust" => parse_plugins_trust(rest),
+        "diff" => parse_plugins_diff(rest),
         "list" => {
             let mut json = false;
             let mut config_path = None;
@@ -280,47 +282,143 @@ fn parse_plugins<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command,
                 config_path,
             }))
         }
-        "check" | "test" => {
-            let mut json = false;
-            let mut config_path = None;
-            let mut path: Option<PathBuf> = None;
-            while let Some(arg) = rest.next() {
-                if arg == "--json" {
-                    json = true;
-                } else if arg == "--config" {
-                    config_path = Some(path_value("--config", rest.next())?);
-                } else if let Some(value) = arg.strip_prefix("--config=") {
-                    config_path = Some(path_value("--config", Some(value))?);
-                } else if arg.starts_with('-') {
-                    return Err(format!("unknown plugins {sub} option '{arg}'"));
-                } else if path.is_some() {
-                    return Err(format!("unexpected extra argument '{arg}'"));
-                } else {
-                    path = Some(PathBuf::from(arg));
-                }
-            }
-            let Some(path) = path else {
-                return Err(format!("plugins {sub} requires a .mr plugin path"));
-            };
-            let cmd = if sub == "check" {
-                plugins::PluginsCommand::Check {
-                    path,
-                    json,
-                    config_path,
-                }
-            } else {
-                plugins::PluginsCommand::Test {
-                    path,
-                    json,
-                    config_path,
-                }
-            };
-            Ok(Command::Plugins(cmd))
-        }
+        "check" => parse_plugins_check(rest),
+        "test" => parse_plugins_test(rest),
         other => Err(format!(
-            "unknown plugins subcommand '{other}' (expected new, check, test, list, trust, or iface)"
+            "unknown plugins subcommand '{other}' (expected new, check, test, diff, list, trust, or iface)"
         )),
     }
+}
+
+/// Parses `zdeck plugins check <file> [--json] [--config <path>]`.
+fn parse_plugins_check<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
+    let mut json = false;
+    let mut config_path = None;
+    let mut path: Option<PathBuf> = None;
+    while let Some(arg) = rest.next() {
+        if arg == "--json" {
+            json = true;
+        } else if arg == "--config" {
+            config_path = Some(path_value("--config", rest.next())?);
+        } else if let Some(value) = arg.strip_prefix("--config=") {
+            config_path = Some(path_value("--config", Some(value))?);
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown plugins check option '{arg}'"));
+        } else if path.is_some() {
+            return Err(format!("unexpected extra argument '{arg}'"));
+        } else {
+            path = Some(PathBuf::from(arg));
+        }
+    }
+    let Some(path) = path else {
+        return Err("plugins check requires a .mr plugin path".to_owned());
+    };
+    Ok(Command::Plugins(plugins::PluginsCommand::Check {
+        path,
+        json,
+        config_path,
+    }))
+}
+
+/// Parses `zdeck plugins test <file> [--fuzz] [--fuzz-cases <n>] [--fuzz-seed <n>] [--json] [--config <path>]`.
+fn parse_plugins_test<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
+    let mut json = false;
+    let mut config_path = None;
+    let mut path: Option<PathBuf> = None;
+    let mut fuzz_mode = false;
+    let mut cases: Option<u64> = None;
+    let mut seed: Option<u64> = None;
+    while let Some(arg) = rest.next() {
+        if arg == "--json" {
+            json = true;
+        } else if arg == "--fuzz" {
+            fuzz_mode = true;
+        } else if arg == "--fuzz-cases" {
+            cases = Some(parse_u64_flag("--fuzz-cases", rest.next())?);
+        } else if let Some(value) = arg.strip_prefix("--fuzz-cases=") {
+            cases = Some(parse_u64_flag("--fuzz-cases", Some(value))?);
+        } else if arg == "--fuzz-seed" {
+            seed = Some(parse_u64_flag("--fuzz-seed", rest.next())?);
+        } else if let Some(value) = arg.strip_prefix("--fuzz-seed=") {
+            seed = Some(parse_u64_flag("--fuzz-seed", Some(value))?);
+        } else if arg == "--config" {
+            config_path = Some(path_value("--config", rest.next())?);
+        } else if let Some(value) = arg.strip_prefix("--config=") {
+            config_path = Some(path_value("--config", Some(value))?);
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown plugins test option '{arg}'"));
+        } else if path.is_some() {
+            return Err(format!("unexpected extra argument '{arg}'"));
+        } else {
+            path = Some(PathBuf::from(arg));
+        }
+    }
+    let Some(path) = path else {
+        return Err("plugins test requires a .mr plugin path".to_owned());
+    };
+    let mut fuzz = if fuzz_mode {
+        zdeck_providers::plugin::FuzzOptions::fuzz()
+    } else {
+        zdeck_providers::plugin::FuzzOptions::sample()
+    };
+    if let Some(n) = cases {
+        fuzz.cases = n;
+    }
+    if let Some(s) = seed {
+        fuzz.seed = s;
+    }
+    Ok(Command::Plugins(plugins::PluginsCommand::Test {
+        path,
+        json,
+        config_path,
+        fuzz,
+    }))
+}
+
+/// Parses `zdeck plugins diff <old> <new> [--fail-on-added] [--json] [--config <path>]`.
+fn parse_plugins_diff<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
+    let mut fail_on_added = false;
+    let mut json = false;
+    let mut config_path = None;
+    let mut old: Option<PathBuf> = None;
+    let mut new: Option<PathBuf> = None;
+    while let Some(arg) = rest.next() {
+        if arg == "--fail-on-added" || arg == "--fail-on=added" {
+            fail_on_added = true;
+        } else if arg == "--json" {
+            json = true;
+        } else if arg == "--config" {
+            config_path = Some(path_value("--config", rest.next())?);
+        } else if let Some(value) = arg.strip_prefix("--config=") {
+            config_path = Some(path_value("--config", Some(value))?);
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown plugins diff option '{arg}'"));
+        } else if old.is_none() {
+            old = Some(PathBuf::from(arg));
+        } else if new.is_none() {
+            new = Some(PathBuf::from(arg));
+        } else {
+            return Err(format!("unexpected extra argument '{arg}'"));
+        }
+    }
+    let (Some(old), Some(new)) = (old, new) else {
+        return Err(
+            "plugins diff requires <old> and <new> plugin or reach-snapshot paths".to_owned(),
+        );
+    };
+    Ok(Command::Plugins(plugins::PluginsCommand::Diff {
+        old,
+        new,
+        fail_on_added,
+        json,
+        config_path,
+    }))
+}
+
+fn parse_u64_flag(flag: &str, value: Option<&str>) -> Result<u64, String> {
+    value
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .ok_or_else(|| format!("{flag} requires a non-negative integer"))
 }
 
 /// Parses `zdeck plugins trust [list [--json] | forget <filter|--all>]`.
@@ -796,5 +894,52 @@ mod tests {
         let plain = listing(true, true);
         assert!(!plain.contains('\x1b'), "{plain}");
         assert!(plain.contains("NO_COLOR is set"), "{plain}");
+    }
+
+    #[test]
+    fn plugins_diff_and_fuzz_flags_parse() {
+        assert_eq!(
+            parse(&[
+                "plugins",
+                "diff",
+                "old.mr",
+                "new.mr",
+                "--fail-on-added",
+                "--json"
+            ]),
+            Ok(Command::Plugins(plugins::PluginsCommand::Diff {
+                old: PathBuf::from("old.mr"),
+                new: PathBuf::from("new.mr"),
+                fail_on_added: true,
+                json: true,
+                config_path: None,
+            }))
+        );
+        assert!(parse(&["plugins", "diff", "only-one.mr"]).is_err());
+
+        // Order of `--fuzz` relative to `--fuzz-cases` and `--fuzz-seed` must not matter.
+        let expected_fuzz = zdeck_providers::plugin::FuzzOptions {
+            cases: 32,
+            seed: 99,
+            ..zdeck_providers::plugin::FuzzOptions::fuzz()
+        };
+        assert_eq!(
+            parse(&[
+                "plugins",
+                "test",
+                "foo.mr",
+                "--fuzz-cases=32",
+                "--fuzz",
+                "--fuzz-seed",
+                "99"
+            ]),
+            Ok(Command::Plugins(plugins::PluginsCommand::Test {
+                path: PathBuf::from("foo.mr"),
+                json: false,
+                config_path: None,
+                fuzz: expected_fuzz,
+            }))
+        );
+        assert!(parse(&["plugins", "test", "foo.mr", "--fuzz-cases", "nope"]).is_err());
     }
 }

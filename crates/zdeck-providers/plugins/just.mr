@@ -210,3 +210,9 @@ test "only the first recipe position completes" {
     assert_eq(complete(at(["just", "-f", "other.just"], "b")) |> values, ["build", "b"])
     assert_eq(complete(at(["make"], "")), [])
 }
+
+test "property: arbitrary prefix always matches returned recipes"(cur: String) {
+    mock zdeck.read_project_file = |name| if name == "justfile" { Some(JUSTFILE) } else { None }
+    let rows = complete(at(["just"], cur))
+    assert(rows.all(|row| row.value.starts_with(cur) && !row.value.is_empty()))
+}

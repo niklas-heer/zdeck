@@ -384,3 +384,188 @@ fn plugins_new_rejects_invalid_names() {
         "nothing is written for rejected names"
     );
 }
+
+#[test]
+fn plugins_diff_detects_added_capabilities_and_supports_fail_on_added() {
+    let dir = TempDir::new().expect("temp dir");
+    let old_path = dir.path().join("v1.mr");
+    let new_path = dir.path().join("v2.mr");
+
+    fs::write(
+        &old_path,
+        r#"
+import zdeck
+pub const COMMANDS: List<String> = ["deploy"]
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> { [] }
+"#,
+    )
+    .expect("write v1");
+
+    fs::write(
+        &new_path,
+        r#"
+import zdeck
+pub const COMMANDS: List<String> = ["deploy"]
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    let _ = zdeck.git_branches(ctx.cwd)
+    []
+}
+"#,
+    )
+    .expect("write v2");
+
+    // Identical plugin passes with --fail-on-added.
+    let same = Command::new(zdeck_bin())
+        .args(["plugins", "diff", "--fail-on-added", "--json"])
+        .arg(&old_path)
+        .arg(&old_path)
+        .output()
+        .expect("run diff same");
+    assert!(
+        same.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&same.stderr)
+    );
+    let same_json: serde_json::Value = serde_json::from_slice(&same.stdout).expect("same json");
+    assert_eq!(same_json["widened"], false, "same json: {same_json}");
+    assert_eq!(
+        same_json["added_edges"]
+            .as_array()
+            .expect("added_edges")
+            .len(),
+        0
+    );
+
+    // Upgraded plugin that adds `zdeck.git_branches` fails when `--fail-on-added` is set.
+    let escalated = Command::new(zdeck_bin())
+        .args(["plugins", "diff", "--fail-on-added", "--json"])
+        .arg(&old_path)
+        .arg(&new_path)
+        .output()
+        .expect("run diff escalated");
+    assert!(!escalated.status.success());
+    let esc_json: serde_json::Value =
+        serde_json::from_slice(&escalated.stdout).expect("escalated json");
+    assert_eq!(esc_json["widened"], true, "escalated json: {esc_json}");
+    let added = esc_json["added_edges"].as_array().expect("added_edges");
+    assert!(
+        added.iter().any(|edge| {
+            edge["export"].as_str() == Some("complete")
+                && (edge["extern"].as_str() == Some("zdeck.git_branches")
+                    || edge["extern_name"].as_str() == Some("zdeck.git_branches"))
+        }),
+        "expected complete -> zdeck.git_branches in {esc_json}"
+    );
+
+    // Human output reports `+ complete -> zdeck.git_branches` cleanly.
+    let human = Command::new(zdeck_bin())
+        .args(["plugins", "diff"])
+        .arg(&old_path)
+        .arg(&new_path)
+        .output()
+        .expect("run diff human");
+    assert!(human.status.success());
+    let text = String::from_utf8(human.stdout).expect("utf8");
+    assert!(
+        text.contains("+ complete -> zdeck.git_branches"),
+        "human diff: {text}"
+    );
+    assert!(text.contains("widened: yes"), "human diff: {text}");
+}
+
+#[test]
+fn plugins_test_fuzz_runs_property_tests_and_reports_shrunk_counterexamples() {
+    let dir = TempDir::new().expect("temp dir");
+
+    // 1. Passing property test with `--fuzz --fuzz-cases 16 --fuzz-seed 7`.
+    let pass_path = dir.path().join("prop_pass.mr");
+    fs::write(
+        &pass_path,
+        r#"
+import zdeck
+pub const COMMANDS: List<String> = ["tool"]
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    if ctx.current.starts_with("--") {
+        [zdeck.Candidate(value: "--help", description: Some("help"), kind: zdeck.Kind::Flag)]
+    } else {
+        []
+    }
+}
+test "prefix invariant" (cur: String) {
+    let out = complete(zdeck.Context(words: ["tool"], current: cur, cwd: "/"))
+    assert(out.len() <= 1)
+}
+"#,
+    )
+    .expect("write prop_pass");
+
+    let pass = Command::new(zdeck_bin())
+        .args([
+            "plugins",
+            "test",
+            "--fuzz",
+            "--fuzz-cases",
+            "16",
+            "--fuzz-seed",
+            "7",
+            "--json",
+        ])
+        .arg(&pass_path)
+        .output()
+        .expect("run fuzz pass");
+    assert!(
+        pass.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&pass.stdout),
+        String::from_utf8_lossy(&pass.stderr)
+    );
+    let pass_json: serde_json::Value = serde_json::from_slice(&pass.stdout).expect("pass json");
+    assert_eq!(pass_json["ok"], true, "pass json: {pass_json}");
+    assert_eq!(pass_json["passed"], 1, "pass json: {pass_json}");
+    assert_eq!(
+        pass_json["tests"][0]["fuzz"]["cases_run"], 16,
+        "pass json: {pass_json}"
+    );
+    assert_eq!(
+        pass_json["tests"][0]["fuzz"]["seed"], "7",
+        "pass json: {pass_json}"
+    );
+
+    // 2. Failing property test reports a shrunk counterexample and seed.
+    let fail_path = dir.path().join("prop_fail.mr");
+    fs::write(
+        &fail_path,
+        r#"
+import zdeck
+pub const COMMANDS: List<String> = ["tool"]
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> { [] }
+test "bad invariant" (n: Int) {
+    assert(n < 5)
+}
+"#,
+    )
+    .expect("write prop_fail");
+
+    let fail = Command::new(zdeck_bin())
+        .args([
+            "plugins",
+            "test",
+            "--fuzz",
+            "--fuzz-cases",
+            "64",
+            "--fuzz-seed",
+            "42",
+        ])
+        .arg(&fail_path)
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run fuzz fail");
+    assert!(!fail.status.success());
+    let stdout = String::from_utf8(fail.stdout).expect("utf8");
+    assert!(stdout.contains("[FAIL] bad invariant"), "stdout: {stdout}");
+    assert!(stdout.contains("counterexample (case"), "stdout: {stdout}");
+    assert!(
+        stdout.contains(": [5]"),
+        "expected minimal shrunk counterexample [5] in: {stdout}"
+    );
+}

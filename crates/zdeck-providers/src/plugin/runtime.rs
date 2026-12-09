@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use morrow::{
-    CacheEnvelope, CallError, CompileError, CompileLimits, CompileOptions, ConfigError, Instance,
-    Limits, LinkError, Program, RenderOptions, RunStats, SourceSet, Step, TestReport, Trap, Vm,
-    compile_with_sources, eval_pure_value, export_output_type, load_program, run_tests,
-    source_fingerprint, value_to_typed_json,
+    CacheEnvelope, CallError, CompileError, CompileLimits, CompileOptions, ConfigError,
+    FuzzOptions, Instance, Limits, LinkError, Program, ReachDiff, ReachSnapshot, RenderOptions,
+    RunStats, SourceSet, Step, TestReport, Trap, Vm, compile_with_sources, eval_pure_value,
+    export_output_type, load_program, reach_diff, run_tests_with, source_fingerprint,
+    value_to_typed_json,
 };
 use zdeck_core::{Candidate, CursorContext};
 
@@ -426,6 +427,12 @@ impl LoadedPlugin {
         &self.audit
     }
 
+    /// Returns a serializable Morrow `v0.8` [`ReachSnapshot`] of this compiled plugin.
+    #[must_use]
+    pub fn reach_snapshot(&self) -> ReachSnapshot {
+        ReachSnapshot::from_program(self.instance.program())
+    }
+
     /// Static `pub const COMMANDS: List<String>` routing list, if declared by this plugin.
     #[must_use]
     pub fn commands(&self) -> Option<&[String]> {
@@ -670,9 +677,84 @@ pub fn test_plugin_source_with_origin(
     origin: Option<&Path>,
     limits: &PluginLimits,
 ) -> Result<PluginTestRun, PluginLoadError> {
+    test_plugin_source_with_options(name, source, origin, limits, &FuzzOptions::sample())
+}
+
+/// Compiles a `.mr` plugin with `include_tests: true` and runs all sandboxed
+/// unit and property tests under `fuzz` options via `morrow::run_tests_with`.
+///
+/// # Errors
+///
+/// Returns [`PluginLoadError`] if compilation fails.
+pub fn test_plugin_source_with_options(
+    name: &str,
+    source: &str,
+    origin: Option<&Path>,
+    limits: &PluginLimits,
+    fuzz: &FuzzOptions,
+) -> Result<PluginTestRun, PluginLoadError> {
     let (program, sources) = compile_plugin_source(name, source, origin, &limits.compile, true)?;
-    let report = run_tests(&program, limits.vm);
+    let report = run_tests_with(&program, limits.vm, fuzz);
     Ok(PluginTestRun { report, sources })
+}
+
+/// Builds a static [`ReachSnapshot`] from a `.mr` source file, a `.mrb`
+/// bytecode image, or a saved `morrow reach --json` snapshot file.
+///
+/// # Errors
+///
+/// Returns [`PluginLoadError`] if reading, compiling, or parsing fails.
+pub fn snapshot_plugin_file(
+    path: &Path,
+    limits: &PluginLimits,
+) -> Result<ReachSnapshot, PluginLoadError> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if ext == "json" {
+        let text = fs::read_to_string(path).map_err(|err| PluginLoadError::Io {
+            path: path.to_path_buf(),
+            message: err.to_string(),
+        })?;
+        return ReachSnapshot::from_json(&text).map_err(PluginLoadError::Decode);
+    }
+    if ext == "mrb" {
+        let bytes = fs::read(path).map_err(|err| PluginLoadError::Io {
+            path: path.to_path_buf(),
+            message: err.to_string(),
+        })?;
+        let program =
+            load_program(&bytes).map_err(|err| PluginLoadError::Decode(err.to_string()))?;
+        return Ok(ReachSnapshot::from_program(&program));
+    }
+    let source = fs::read_to_string(path).map_err(|err| PluginLoadError::Io {
+        path: path.to_path_buf(),
+        message: err.to_string(),
+    })?;
+    let name = plugin_module_name(path);
+    let (program, _) = compile_plugin_source(&name, &source, Some(path), &limits.compile, false)?;
+    Ok(ReachSnapshot::from_program(&program))
+}
+
+/// Compares static capability reachability of `complete` between `old` and `new`
+/// (each may be `.mr`, `.mrb`, or a `morrow reach --json` snapshot).
+///
+/// # Errors
+///
+/// Returns [`PluginLoadError`] if either side cannot be loaded or compiled.
+pub fn diff_plugin_files(
+    old: &Path,
+    new: &Path,
+    limits: &PluginLimits,
+) -> Result<ReachDiff, PluginLoadError> {
+    let old_snap = snapshot_plugin_file(old, limits)?;
+    let new_snap = snapshot_plugin_file(new, limits)?;
+    Ok(reach_diff(
+        &old_snap,
+        &new_snap,
+        Some(super::iface::COMPLETE_EXPORT),
+    ))
 }
 
 fn build_plugin_sources(

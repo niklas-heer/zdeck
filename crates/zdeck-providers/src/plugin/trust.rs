@@ -146,6 +146,8 @@ struct TrustRecord {
     rel_path: String,
     source_sha256: String,
     decision: PersistedDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reach_snapshot_json: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +163,7 @@ struct TrustFile {
 pub struct TrustStore {
     path: Option<PathBuf>,
     session: HashMap<TrustKey, TrustDecision>,
+    session_snapshots: HashMap<(String, String), String>,
 }
 
 impl TrustStore {
@@ -170,6 +173,7 @@ impl TrustStore {
         Self {
             path: Some(path.into()),
             session: HashMap::new(),
+            session_snapshots: HashMap::new(),
         }
     }
 
@@ -180,6 +184,7 @@ impl TrustStore {
         Self {
             path: default_trust_path(),
             session: HashMap::new(),
+            session_snapshots: HashMap::new(),
         }
     }
 
@@ -252,7 +257,34 @@ impl TrustStore {
         key: &TrustKey,
         decision: TrustDecision,
     ) -> Result<(), TrustStoreError> {
+        self.record_with_snapshot(key, decision, None)
+    }
+
+    /// Records `decision` for `key`, optionally storing a serialized
+    /// `morrow::ReachSnapshot` JSON so future edits to `(git_common_dir, rel_path)`
+    /// can display a static permission diff in `Alt-P`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrustStoreError`] when persisting fails. The session decision
+    /// still applies, so a read-only state directory never blocks a session.
+    pub fn record_with_snapshot(
+        &mut self,
+        key: &TrustKey,
+        decision: TrustDecision,
+        reach_snapshot_json: Option<String>,
+    ) -> Result<(), TrustStoreError> {
         self.session.insert(key.clone(), decision);
+        if matches!(
+            decision,
+            TrustDecision::AllowSession | TrustDecision::AllowAlways
+        ) && let Some(snapshot) = &reach_snapshot_json
+        {
+            self.session_snapshots.insert(
+                (key.git_common_dir.clone(), key.rel_path.clone()),
+                snapshot.clone(),
+            );
+        }
         let persisted = match decision {
             TrustDecision::AllowSession => return Ok(()),
             TrustDecision::AllowAlways => PersistedDecision::AllowAlways,
@@ -266,8 +298,34 @@ impl TrustStore {
                 rel_path: key.rel_path.clone(),
                 source_sha256: key.source_sha256.clone(),
                 decision: persisted,
+                reach_snapshot_json: if decision == TrustDecision::AllowAlways {
+                    reach_snapshot_json
+                } else {
+                    None
+                },
             },
         )
+    }
+
+    /// Returns the most recently approved `ReachSnapshot` JSON for
+    /// `(git_common_dir, rel_path)`, if any exists in session or persisted storage.
+    #[must_use]
+    pub fn latest_approved_snapshot(&self, git_common_dir: &str, rel_path: &str) -> Option<String> {
+        if let Some(snap) = self
+            .session_snapshots
+            .get(&(git_common_dir.to_owned(), rel_path.to_owned()))
+        {
+            return Some(snap.clone());
+        }
+        let path = self.path.as_deref()?;
+        let file = read_trust_file(path)?;
+        file.records.into_iter().rev().find_map(|rec| {
+            (rec.decision == PersistedDecision::AllowAlways
+                && rec.git_common_dir == git_common_dir
+                && rec.rel_path == rel_path)
+                .then_some(rec.reach_snapshot_json)
+                .flatten()
+        })
     }
 
     /// Lists every persisted decision in deterministic sorted order.

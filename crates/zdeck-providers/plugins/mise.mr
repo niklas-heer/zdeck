@@ -259,3 +259,14 @@ test "missing config yields nothing" {
     mock zdeck.read_project_file = |name| None
     assert_eq(complete(at(["mise", "run"], "")), [])
 }
+
+test "property: arbitrary prefix always matches returned tasks"(cur: String) {
+    mock zdeck.read_project_file = |name| if name == "mise.toml" { Some(MISE_TOML) } else { None }
+    let rows = complete(at(["mise", "run"], cur))
+    assert(rows.all(|row| row.value.starts_with(cur) && !row.value.is_empty()))
+}
+
+test "property: arbitrary mise.toml text never traps"(src: String) {
+    let tasks = tasks_in(src)
+    assert(tasks.all(|task| !task.name.is_empty()))
+}

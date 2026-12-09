@@ -1,6 +1,6 @@
 # Plugins
 
-`zdeck` embeds the [Morrow](https://github.com/morrow-lang/morrow) bytecode VM (`v0.7.0`) to run typed completion plugins and optional pure config files. Every plugin is typechecked and statically capability-audited before a single instruction runs, and executes in fuel-bounded slices so new keystrokes interrupt it immediately.
+`zdeck` embeds the [Morrow](https://github.com/morrow-lang/morrow) bytecode VM (`v0.8.0`) to run typed completion plugins and optional pure config files. Every plugin is typechecked and statically capability-audited before a single instruction runs, and executes in fuel-bounded slices so new keystrokes interrupt it immediately.
 
 ## Three plugin layers
 
@@ -46,13 +46,19 @@ Scaffold a starter plugin in `$XDG_CONFIG_HOME/zdeck/plugins/`:
 zdeck plugins new deploy --commands deploy,ship
 ```
 
-This creates `deploy.mr` with a working `complete` function and a `test` block that mocks host calls. Verify it with:
+This creates `deploy.mr` with a working `complete` function, mocked `test` blocks, and a starter parameterized property test. Verify and fuzz it with:
 
 ```sh
 zdeck plugins check ~/.config/zdeck/plugins/deploy.mr
 zdeck plugins test ~/.config/zdeck/plugins/deploy.mr
+zdeck plugins test --fuzz --fuzz-cases 100 ~/.config/zdeck/plugins/deploy.mr
+zdeck plugins diff old.mr new.mr --fail-on-added
 zdeck plugins list
 ```
+
+Parameterized `test "name"(arg: Type)` blocks run one deterministic sample by default and expand to shrinking property fuzzing when you pass `--fuzz` (tunable with `--fuzz-cases <n>` and `--fuzz-seed <n>`). On failure, `zdeck` prints the minimized counterexample, shrink step count, and seed so you can reproduce it locally.
+
+`zdeck plugins diff <old> <new>` computes a static capability reachability diff between two `.mr` sources, compiled `.mrb` artifacts, or `morrow reach --json` snapshots. Pass `--fail-on-added` in CI to exit non-zero whenever an updated plugin widens its reachable host functions or changes an extern signature.
 
 ### Host interface (`zdeck.mr`)
 
@@ -105,7 +111,7 @@ A Git repository can ship project-specific completers in `.zdeck/plugins/*.mr`.
    - **Allow this session**: loads the plugin for the current `zdeck` session only.
    - **Always allow this version**: loads the plugin and saves the approval pinned to the repository, relative path, and exact SHA-256 hash.
 
-If the file changes in a later `git pull` or branch switch, its hash no longer matches and `zdeck` asks for review again before running the new version. Approved repository plugins are also bound to their repository root, so they never execute in another directory.
+If the file changes in a later `git pull` or branch switch, its hash no longer matches and `zdeck` asks for review again before running the new version. Because `zdeck` saves each approved plugin's static reachability snapshot alongside its trust decision, the `Alt-P` review row highlights what changed compared to the previously trusted version (`diff +caps ...`, `diff -caps ...`, `diff sig changed`, or `diff caps unchanged`). Approved repository plugins are also bound to their repository root, so they never execute in another directory.
 
 ### Managing persisted trust decisions
 

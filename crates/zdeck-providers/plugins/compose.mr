@@ -243,3 +243,9 @@ test "anchors fall back to line scanning" {
     mock zdeck.read_project_file = |name| if name == "compose.yml" { Some(ANCHORED_YAML) } else { None }
     assert_eq(complete(at(["docker", "compose", "restart"], "")) |> values, ["api", "queue"])
 }
+
+test "property: arbitrary prefix always matches compose services"(cur: String) {
+    mock zdeck.read_project_file = |name| if name == "docker-compose.yml" { Some(COMPOSE_YAML) } else { None }
+    let rows = complete(at(["docker", "compose", "up"], cur))
+    assert(rows.all(|row| row.value.starts_with(cur) && !row.value.is_empty()))
+}
