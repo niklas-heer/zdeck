@@ -361,9 +361,11 @@ mod tests {
         );
         assert_eq!(
             deck.view().status.plugin_badge.as_deref(),
-            Some("2 plugin notices")
+            Some("2 plugin notices [Alt-P]")
         );
         assert!(!deck.config().plugins_enabled);
+        keys(&mut deck, b"\x1bp");
+        assert_eq!(deck.overlay().expect("opens").empty_hint(), Some("a · b"));
     }
 
     #[test]

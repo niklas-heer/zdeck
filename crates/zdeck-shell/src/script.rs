@@ -561,7 +561,7 @@ mod tests {
     #[test]
     fn rpc_handles_history_requests() {
         let rc = render_zshrc(&config());
-        assert!(rc.contains("__zdeck_history \"${reply[1]-}\""));
+        assert!(rc.contains("__zdeck_history \"${__zdeck_req_fields[1]-}\""));
         assert!(rc.contains(r#"__zdeck_send history 0 "${(pj:\0:)out}""#));
     }
 
@@ -578,7 +578,8 @@ mod tests {
     #[test]
     fn vars_reports_existence_without_values() {
         let rc = render_zshrc(&config());
-        assert!(rc.contains(r#"__zdeck_vars "${reply[1]-}""#));
+        assert!(rc.contains(r#"__zdeck_vars "${__zdeck_req_fields[1]-}""#));
+        assert!(rc.contains("setopt localoptions noxtrace extended_glob"));
         assert!(rc.contains("[[ $__zdeck_vn == [A-Za-z_][A-Za-z0-9_]# ]] || continue"));
         assert!(rc.contains("(( ! ${+parameters[$__zdeck_vn]} ))"));
         assert!(rc.contains("[[ -z ${(P)__zdeck_vn} ]]"));
