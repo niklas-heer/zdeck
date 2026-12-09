@@ -69,6 +69,8 @@ Bracketed paste always inserts text literally and never submits, even when it co
 | `Down`, `Ctrl-N` | Step newer in History Recall, enter completion menu, or move down in multiline buffer. |
 | `Ctrl-R` | Open multi-token fuzzy history search overlay. |
 | `Ctrl-T` | Open streaming fuzzy file picker overlay. |
+| `Alt-O`, `Ctrl-O` | Open last-command output token picker overlay (`Alt-o` or `Ctrl-O`, safe on macOS where Option-o types `ø`). |
+| `Alt-P` | Open repository plugin trust review overlay (or inspect plugin notices). |
 | `Alt-C` | Open Zoxide directory jump overlay. |
 | `F1` | Toggle contextual command info panel. |
 | `F2` | Open live theme switcher overlay. |
@@ -89,19 +91,19 @@ With `up_key_mode = "search"` (the default), pressing `Up` on a single-line prom
 
 Late Atuin replies enrich row metadata and append older entries below the selection without ever changing the text in the editor (invariant I14). Set `up_key_mode = "cycle"` in `config.toml` for drawer-free inline cycling.
 
-## Overlays (`Ctrl-R`, `Ctrl-T`, `Alt-C`, `F2`)
+## Overlays (`Ctrl-R`, `Ctrl-T`, `Alt-O` / `Ctrl-O`, `Alt-C`, `Alt-P`, `F2`)
 
-All four overlays share one multi-token fuzzy matcher (`nucleo-matcher` with smart case, whitespace AND, `'exact`, `^prefix`, `suffix$`, `!not`).
+The search overlays share one multi-token fuzzy matcher (`nucleo-matcher` with smart case, whitespace AND, `'exact`, `^prefix`, `suffix$`, `!not`).
 
 | Key | Action |
 | --- | --- |
-| Printable characters | Filter the overlay list live. |
+| Printable characters | Filter the overlay list live (ignored inside `Alt-P` trust review so choices stay in safest-first order). |
 | `Backspace` / `Ctrl-U` | Edit or clear the filter query. |
 | `Up`, `Ctrl-P` / `Down`, `Ctrl-N` | Move selection (`F2` previews the highlighted theme live). |
 | `PageUp` / `PageDown` | Page through results. |
-| `Tab` | In `Ctrl-T` (`Files`): toggle multi-select mark on the highlighted path and advance. |
-| `Enter` | `Ctrl-R`: load into editor. `Ctrl-T`: insert Zsh-quoted path(s) at cursor (never submits). `Alt-C`: `cd` to directory. `F2`: apply and save theme to `config.toml`. |
-| `Esc`, `Ctrl-C` | Close overlay without editing the buffer (`F2` reverts the previewed theme; `Ctrl-T` cancels any running walk). |
+| `Tab` | In `Ctrl-T` (`Files`) and `Alt-O` / `Ctrl-O` (`Output`): toggle multi-select mark on the highlighted row and advance. |
+| `Enter` | `Ctrl-R`: load into editor. `Ctrl-T`: insert Zsh-quoted path(s) at cursor (never submits). `Alt-O`/`Ctrl-O`: insert literally quoted output token(s) in source order (never submits). `Alt-C`: `cd` to directory. `Alt-P`: apply the selected trust decision (`Deny` is selected by default; never submits). `F2`: apply and save theme to `config.toml`. |
+| `Esc`, `Ctrl-C` | Close overlay without editing the buffer (`F2` reverts the previewed theme; `Ctrl-T` cancels any running walk; `Alt-P` dismisses without deciding). |
 
 ## While a command runs
 

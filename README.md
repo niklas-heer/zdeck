@@ -5,7 +5,7 @@
 <p align="center">
   <strong>A fast inline IDE interface for your real Zsh or Bash session.</strong><br>
   Keep your <code>.zshrc</code> or <code>.bashrc</code>, aliases, functions, hooks, and full-screen terminal apps.<br>
-  Get live completions, Up-key history recall, fuzzy file search, Omarchy themes, and a terminal settings UI.
+  Get live completions, zero-config project task completers, <code>Alt-O</code> output picking, live command X-Ray guardrails, Up-key history recall, fuzzy file search, sandboxed Morrow plugins, and Omarchy themes.
 </p>
 
 <p align="center">
@@ -79,6 +79,45 @@ Press `Up` to open History Recall right under the prompt (`up_key_mode = "search
   <img src="docs/assets/screenshot-recall.png" alt="zdeck Up-key History Recall drawer pinned below the prompt with duration, cwd, and exit badges" width="90%">
 </p>
 
+### Pick tokens from the last command's output (`Alt-O` / `Ctrl-O`)
+
+Because `zdeck` sits cleanly between you and the shell's PTY, it keeps a bounded in-memory snapshot of the last foreground command's output (skipped automatically for full-screen apps like `vim`, `btop`, and `less`). Press **`Alt-O`** (or **`Ctrl-O`** on macOS) to open a fuzzy picker over extracted tokens:
+
+- File paths and `file:line` compiler locations
+- Git commit SHAs and hex IDs
+- URLs, IP addresses, and UUIDs
+
+Press `Tab` to mark multiple tokens in source order and `Enter` to insert them as shell-quoted literal words at your cursor. Output capture strips ANSI escapes, skips secret-looking tokens (such as AWS keys, GitHub tokens, JWTs, PEM blocks, and `SECRET=...` assignments), and never writes to disk.
+
+### Zero-config project task completers (built-in Morrow plugins)
+
+`zdeck` embeds [Morrow](https://github.com/morrow-lang/morrow) (`v0.7.0`), a tiny zero-dependency bytecode VM, and ships seven built-in project completers that compile lazily on first use with zero startup overhead:
+
+- **`mise`**: completes tasks from `mise.toml` / `.mise.toml` with descriptions
+- **`just`** and **`make`**: completes recipes and targets from `justfile` / `Makefile`
+- **`npm`**, **`pnpm`**, **`bun`**, and **`yarn`**: completes `package.json` scripts with the actual script command shown in the description
+- **`cargo`**: completes `--bin`, `-p`/`--package`, and `--features` from `Cargo.toml`
+- **`docker compose`** / **`podman compose`**: completes services from `compose.yaml` / `docker-compose.yml`
+- **`ssh`**, **`scp`**, **`sftp`**: completes literal `Host` aliases parsed safely from `~/.ssh/config` (never exposing keys, users, or `ProxyCommand`)
+
+Project file reads are strictly read-only, confined between your working directory and the enclosing Git repository root, open without following symlinks (`O_NOFOLLOW`), and deny secret files (`.env*`, `.git/**`, `.npmrc`, `.netrc`, keys, and shell history). Disable built-ins at any time with `[plugins] builtins = false`.
+
+### Live Command X-Ray and advisory footgun guardrails
+
+While you type, `zdeck` runs a pure local analyzer over the entire command buffer (expanding aliases and unwrapping `sudo`/`doas`/`env`) and surfaces pre-flight checks in the info panel and status bar:
+
+- **Advisory safety badges (`CAUTION` / `DANGER`)**: flags destructive patterns such as `rm -rf` on broad or unquoted paths, `git push --force` on `main`/`master`, `git reset --hard`, `kubectl delete` in production contexts, `chmod -R 777`, `dd of=/dev/...`, `mkfs`, and `curl ... | sh`. Warnings appear in the status bar even when `F1` hides the info panel, and they never block or delay `Enter`.
+- **Approximate glob previews**: shows a bounded sample and count (`~14 files: build/a.tmp, ...`) for unquoted globs without invoking a shell or following symlinks.
+- **Live variable existence checks**: queries the active Zsh or Bash session to report whether `$VAR` is `set`, `empty`, or `unset` without ever evaluating expressions or transmitting values.
+
+### Sandboxed user and repository plugins (`zdeck plugins`)
+
+Write custom completers in typed `.mr` files (or configure `zdeck` with a pure `config.mr` file). Every plugin is typechecked, contract-verified, and statically capability-audited via `export_reaches` before executing a single instruction, and runs in cooperative fuel-bounded slices so new keystrokes preempt running scripts immediately:
+
+- **Scaffold and test in seconds**: run `zdeck plugins new mytool`, then verify with `zdeck plugins check` and `zdeck plugins test` (including built-in mocked `test` blocks).
+- **Prompt-boundary hot reload**: edits to `$XDG_CONFIG_HOME/zdeck/plugins/*.mr` reload automatically on the next prompt; broken edits keep the previous working plugin alive and surface a notice.
+- **Trust-prompted repository plugins (`.zdeck/plugins/*.mr`)**: when a Git repository ships completers, `zdeck` never runs them automatically and never pops a modal that could steal typeahead `Enter`. Instead, a status badge (`1 repo plugin [Alt-P]`) lets you review each file's capabilities, declared `READS`, commands, and source SHA-256 hash, then choose `Deny`, `Allow this session`, or `Always allow this version`. Manage persisted decisions with `zdeck plugins trust list` and `zdeck plugins trust forget`.
+
 ### Ctrl-T fuzzy file picker and multi-token fuzzy search
 
 Press `Ctrl-T` to open a streaming fuzzy file picker (`git ls-files` inside repos, bounded BFS outside, skipping `.git`, `node_modules`, `target`, and directory symlinks). Press `Tab` to mark multiple paths, and `Enter` to insert them at the cursor with Zsh-safe quoting (including `./` prefixes for hyphen-leading filenames).
@@ -145,7 +184,13 @@ Run `zdeck doctor --shell bash` to inspect your installed Bash version, active t
 
 ## Install and quickstart
 
-`zdeck` ships prebuilt binaries for Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`), a Nix flake, and an Arch Linux package.
+`zdeck` ships prebuilt binaries for Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`), a Homebrew tap, a Nix flake, and an Arch Linux package.
+
+### macOS and Linux (Homebrew)
+
+```sh
+brew install niklas-heer/tap/zdeck
+```
 
 ### Arch Linux and Omarchy (`[nheer]`)
 
@@ -205,6 +250,12 @@ Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](h
 | `zdeck settings` | Open the interactive terminal settings UI with live preview |
 | `zdeck themes` | List built-in color themes (with swatches on color TTYs, plain names when piped) |
 | `zdeck doctor [--shell ...] [--json]` | Check active shell, Bash version/tier, optional tools, Omarchy theme, and config health |
+| `zdeck plugins new <name> [--commands a,b]` | Scaffold a typed Morrow `.mr` completer with built-in mocked tests |
+| `zdeck plugins check <file> [--json]` | Typecheck and statically audit a `.mr` plugin's capabilities |
+| `zdeck plugins test <file> [--json]` | Run a `.mr` plugin's sandboxed `test` / `mock` suite |
+| `zdeck plugins list [--json]` | List loaded user plugins and any load errors |
+| `zdeck plugins trust [list\|forget <filter\|--all>]` | Inspect or clear persisted `.zdeck/plugins/*.mr` trust decisions |
+| `zdeck plugins iface` | Print the embedded `zdeck.mr` host interface module |
 | `zdeck version` | Print the installed version |
 
 ## Everyday keys
@@ -218,6 +269,8 @@ Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](h
 | `Up` / `Down` | Open and browse History Recall mode (or cycle history / move completion selection) |
 | `Ctrl-R` | Open multi-token fuzzy history search |
 | `Ctrl-T` | Open streaming fuzzy file picker (`Tab` marks multiple paths, `Enter` inserts quoted) |
+| `Alt-O`, `Ctrl-O` | Open last-command output token picker (`Tab` marks multiple tokens, `Enter` inserts quoted) |
+| `Alt-P` | Open non-modal repository plugin trust review (or view plugin notices) |
 | `Alt-C` | Open interactive directory jump (preserves your draft line) |
 | `Alt-.` | Insert the last argument from recent history (press repeatedly to cycle older commands) |
 | `F1` | Show or hide the contextual info panel |
@@ -242,9 +295,16 @@ up_key_mode = "search"    # "search" (History Recall drawer) or "cycle" (inline 
 icons = true              # true = Nerd Font glyphs, false = portable Unicode
 cobra_complete = "explicit" # "explicit" (Tab only, binary-inspected) or "off"
 show_info_panel = true
+output_capture = true
+guardrails = true
+xray_preview = true
 max_menu_rows = 8
 max_editor_lines = 8
 duration_threshold_ms = 2000
+
+[plugins]
+enabled = true
+builtins = true
 
 [abbr]
 gs = "git status -s"

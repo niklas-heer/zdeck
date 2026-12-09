@@ -33,6 +33,10 @@ Pass `--config <path>` to load a different file for one session.
 | `cobra_complete` | string | `"explicit"` | `"explicit"`, `"off"`, or `"allowlist"` | Probe binary-inspected Cobra CLIs on explicit `Tab`, disable probing, or restrict to `cobra_allowlist`. |
 | `cobra_allowlist` | array of strings | `[]` | Command names (no `/`) | Commands permitted when `cobra_complete = "allowlist"`. |
 | `show_info_panel` | boolean | `true` | `true` or `false` | Show the contextual info panel next to completions at startup (`F1` toggles per session). |
+| `output_capture` | boolean | `true` | `true` or `false` | Capture bounded output of the last foreground command in memory for the `Alt-O` / `Ctrl-O` token picker. |
+| `output_capture_bytes` | integer | `131072` | `4096` to `4194304` | Maximum raw bytes retained in the output capture ring buffer (default 128 KiB). |
+| `guardrails` | boolean | `true` | `true` or `false` | Enable pure advisory X-Ray safety badges (`CAUTION` / `DANGER`) in the info panel and status bar. |
+| `xray_preview` | boolean | `true` | `true` or `false` | Enable live approximate glob previews and shell variable existence checks (`set` / `empty` / `unset`). |
 | `max_menu_rows` | integer | `8` | `1` to `30` | Maximum visible completion, recall, or overlay rows. |
 | `max_editor_lines` | integer | `8` | `1` to `24` | Maximum visible editor lines before vertical scrolling. |
 | `duration_threshold_ms` | integer | `2000` | `0` or greater | Minimum command duration in milliseconds before showing the status bar duration badge. |
@@ -40,6 +44,16 @@ Pass `--config <path>` to load a different file for one session.
 | `cursor_query_timeout_ms` | integer | `800` | `100` to `5000` | Timeout waiting for the terminal's `CSI 6n` cursor position reply. |
 | `completion_debounce_ms` | integer | `40` | `0` to `1000` | Debounce delay after a keystroke before requesting passive completions. |
 | `[abbr]` | table of strings | `{}` | `alias = "expansion"` pairs | Fish-style abbreviations expanded on `Space` at command position (never on `Enter`). |
+| `[plugins] enabled` | boolean | `true` | `true` or `false` | Enable sandboxed Morrow completer plugins (built-ins, user plugins, and trust-gated repo plugins). |
+| `[plugins] builtins` | boolean | `true` | `true` or `false` | Enable the seven zero-config built-in project completers (`mise`, `just`, `make`, `npm`/`pnpm`/`bun`/`yarn`, `cargo`, `docker compose`, `ssh`). |
+| `[plugins] dir` | path | `$XDG_CONFIG_HOME/zdeck/plugins` | Directory path (`~` allowed) | Directory scanned (and hot-reloaded on prompt boundaries) for user `.mr` and `.mrb` plugins. |
+| `[plugins] allow_capabilities` | array of strings | `["git_branches", "git_remotes", "env"]` | Capability short or full names | Host capabilities permitted for user plugins (`read_project_file` and `ssh_hosts` are opt-in for user plugins). |
+| `[plugins] allow_env` | array of strings | `["GIT_DEFAULT_BRANCH"]` | Environment variable names | Exact environment variables exposed to user plugins via `zdeck.env`. |
+| `[plugins] fuel_limit` | integer | `50000` | `1000` to `5000000` | Per-call VM instruction fuel cap for user plugins. |
+| `[plugins] memory_limit_bytes` | integer | `1048576` | `65536` to `33554432` | Per-call peak VM memory cap in bytes for user plugins. |
+| `[plugins] slice_fuel` | integer | `200` | `50` to `50000` | VM fuel executed per cooperative preemption slice. |
+
+`zdeck` also supports pure Morrow config files (`$XDG_CONFIG_HOME/zdeck/config.mr` or `--config path/to/config.mr`) that export `pub fn config()` returning the same settings structure. Pure config files are statically rejected before execution if they attempt any host call.
 
 ### Example
 
@@ -139,15 +153,15 @@ Each table supports `fg`, `bg`, `bold`, `dim`, `italic`, `underlined`, and `reve
 | Syntax highlighting | `syntax_command`, `syntax_command_invalid`, `syntax_subcommand`, `syntax_flag`, `syntax_string`, `syntax_variable`, `syntax_operator`, `syntax_path`, `syntax_comment` |
 | Ghost text | `ghost_text` |
 | Menus and overlays | `menu_border`, `menu_header`, `menu_item`, `menu_item_selected`, `menu_description`, `menu_match_highlight`, `menu_tag_system`, `menu_tag_user`, `menu_tag_alias`, `menu_tag_builtin`, `menu_tag_function`, `menu_tag_muted`, `selection_accent`, `overlay_prompt`, `overlay_mark` |
-| Info panel | `info_title`, `info_body`, `info_example` |
+| Info panel | `info_title`, `info_body`, `info_example`, `risk_caution`, `risk_danger` |
 
 ## Environment variables
 
 | Variable | Use |
 | --- | --- |
 | `XDG_CONFIG_HOME` | Base directory for `zdeck/config.toml`. |
-| `XDG_STATE_HOME` | Base directory for Omarchy's `omarchy/current/theme/colors.toml`. |
-| `XDG_CACHE_HOME` | Cache directory for Cobra binary inspection verdicts (`zdeck/cobra-verdicts.json`, mode `0600`). |
+| `XDG_STATE_HOME` | Base directory for Omarchy's `omarchy/current/theme/colors.toml` and `zdeck/trusted-plugins.json` (mode `0600`). |
+| `XDG_CACHE_HOME` | Cache directory for Cobra verdicts (`zdeck/cobra-verdicts.json`, mode `0600`) and compiled plugin bytecode (`zdeck/plugins/`). |
 | `XDG_RUNTIME_DIR` | Private directory for the shell control FIFOs (falls back to `/tmp`). |
 | `SHELL` | Shell to host when `shell = "auto"` or `--shell auto`. |
 | `NO_COLOR` | Disables all colors when non-empty. |
