@@ -17,7 +17,9 @@ pub mod bindings;
 pub mod capabilities;
 pub mod host;
 pub mod iface;
+pub mod repo;
 pub mod runtime;
+pub mod trust;
 pub mod watch;
 
 use std::collections::BTreeMap;
@@ -40,6 +42,11 @@ pub use self::host::{
     PluginHost, READ_PROJECT_FILE_FUEL, SSH_HOSTS_FUEL, SystemPluginHost,
 };
 pub use self::iface::{COMPLETE_EXPORT, ZDECK_INTERFACE, ZDECK_MODULE, escape_shell_word};
+pub use self::repo::{
+    MAX_REPO_PLUGIN_BYTES, MAX_REPO_PLUGINS, REPO_PLUGIN_DIR, RepoLayer, RepoLocation,
+    RepoPluginManager, RepoPluginSource, RepoScan, RepoScanIssue, ResolveTrustError, discover_repo,
+    scan_repo_plugins,
+};
 pub use self::runtime::{
     CONFIG_EXPORT, DEFAULT_CALL_DEPTH, DEFAULT_FUEL_LIMIT, DEFAULT_MAX_CANDIDATES,
     DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_SLICE_FUEL, LoadedPlugin, PluginLimits, PluginLoadError,
@@ -47,6 +54,7 @@ pub use self::runtime::{
     check_plugin_source_with_origin, eval_config_json, plugin_module_name, test_plugin_source,
     test_plugin_source_with_origin,
 };
+pub use self::trust::{TRUST_FILE_NAME, TrustKey, TrustStore, TrustStoreError, default_trust_path};
 pub use self::watch::{PluginDirSnapshot, PluginFileStamp, UserPluginWatcher, UserReloadOutcome};
 
 /// Report of a plugin file that failed to load while scanning a directory.
@@ -129,6 +137,8 @@ pub struct PluginProvider {
     host: Arc<dyn PluginHost>,
     policy: CapabilityPolicy,
     limits: PluginLimits,
+    /// Approved repository plugins, run under [`CapabilityPolicy::repo_ceiling`].
+    repo: Option<Arc<RepoLayer>>,
 }
 
 impl std::fmt::Debug for PluginProvider {
@@ -140,6 +150,7 @@ impl std::fmt::Debug for PluginProvider {
             .field("failures", &self.failures.len())
             .field("policy", &self.policy)
             .field("limits", &self.limits)
+            .field("repo_plugins", &self.repo.as_ref().map(|layer| layer.len()))
             .finish_non_exhaustive()
     }
 }
@@ -258,7 +269,19 @@ impl PluginProvider {
             host,
             policy,
             limits,
+            repo: None,
         }
+    }
+
+    /// Attaches the shared layer of user-approved repository plugins.
+    ///
+    /// Repository plugins only run for commands listed in their `COMMANDS`,
+    /// after every user plugin, and always under the layer's policy (at most
+    /// [`CapabilityPolicy::repo_ceiling`]).
+    #[must_use]
+    pub fn with_repo_layer(mut self, layer: Arc<RepoLayer>) -> Self {
+        self.repo = Some(layer);
+        self
     }
 
     /// Returns `true` when no plugins are loaded.
@@ -290,12 +313,7 @@ impl PluginProvider {
     /// Uses `pub const COMMANDS` routing so plugins targeting other commands are
     /// skipped in `O(1)` without launching the VM.
     fn routed_indices(&self, context: &CursorContext) -> Vec<usize> {
-        let active_cmd = context
-            .words
-            .get(..context.word_index)
-            .and_then(|preceding| preceding.first())
-            .map(String::as_str)
-            .or(context.command.as_deref());
+        let active_cmd = active_command(context);
         let mut indices = self.wildcard_plugins.clone();
         if let Some(cmd) = active_cmd
             && let Some(routed) = self.by_command.get(cmd)
@@ -318,34 +336,57 @@ impl PluginProvider {
         cwd: &str,
         cancel: &CancelToken,
     ) -> Result<Vec<Candidate>, QueryError> {
-        if self.plugins.is_empty() {
+        let repo_plugins = self
+            .repo
+            .as_ref()
+            .map(|layer| (layer.snapshot(), layer.policy()));
+        if self.plugins.is_empty() && repo_plugins.as_ref().is_none_or(|(set, _)| set.is_empty()) {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
         for idx in self.routed_indices(context) {
-            if cancel.is_cancelled() {
-                return Err(QueryError::Cancelled);
+            if let Some(plugin) = self.plugins.get(idx) {
+                self.run_one(plugin, &self.policy, context, cwd, cancel, &mut out)?;
             }
-            let Some(plugin) = self.plugins.get(idx) else {
-                continue;
-            };
-            match plugin.run_complete(
-                context,
-                cwd,
-                self.host.as_ref(),
-                &self.policy,
-                &self.limits,
-                cancel,
-            ) {
-                Ok(outcome) => out.extend(outcome.candidates),
-                Err(PluginRunError::Cancelled) => return Err(QueryError::Cancelled),
-                // Isolate individual plugin traps/errors so other plugins still answer.
-                Err(
-                    PluginRunError::Trap(_) | PluginRunError::Call(_) | PluginRunError::Decode(_),
-                ) => {}
+        }
+        let active_cmd = active_command(context);
+        if let Some((set, policy)) = repo_plugins {
+            for plugin in set.iter() {
+                // Repo plugins always declare `COMMANDS`; never run them as wildcards.
+                if plugin.commands().is_some() && plugin.matches_command(active_cmd) {
+                    self.run_one(plugin, policy, context, cwd, cancel, &mut out)?;
+                }
             }
         }
         Ok(out)
+    }
+
+    fn run_one(
+        &self,
+        plugin: &LoadedPlugin,
+        policy: &CapabilityPolicy,
+        context: &CursorContext,
+        cwd: &str,
+        cancel: &CancelToken,
+        out: &mut Vec<Candidate>,
+    ) -> Result<(), QueryError> {
+        if cancel.is_cancelled() {
+            return Err(QueryError::Cancelled);
+        }
+        match plugin.run_complete(
+            context,
+            cwd,
+            self.host.as_ref(),
+            policy,
+            &self.limits,
+            cancel,
+        ) {
+            Ok(outcome) => out.extend(outcome.candidates),
+            Err(PluginRunError::Cancelled) => return Err(QueryError::Cancelled),
+            // Isolate individual plugin traps/errors so other plugins still answer.
+            Err(PluginRunError::Trap(_) | PluginRunError::Call(_) | PluginRunError::Decode(_)) => {}
+        }
+        Ok(())
     }
 }
 
@@ -367,6 +408,16 @@ impl Provider for PluginProvider {
             outcome,
         }
     }
+}
+
+/// Command whose arguments are being completed (the first preceding word).
+fn active_command(context: &CursorContext) -> Option<&str> {
+    context
+        .words
+        .get(..context.word_index)
+        .and_then(|preceding| preceding.first())
+        .map(String::as_str)
+        .or(context.command.as_deref())
 }
 
 /// Discovers `.mr` and `.mrb` files in `dir`, sorted lexicographically for determinism.

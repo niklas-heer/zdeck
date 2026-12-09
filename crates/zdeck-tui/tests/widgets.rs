@@ -527,3 +527,18 @@ fn every_small_viewport_renders_without_panicking() {
         }
     }
 }
+
+#[test]
+fn plugin_badge_renders_on_the_status_line() {
+    let model = ViewModel {
+        status: StatusView {
+            plugin_badge: Some("1 repo plugin [Alt-P]".to_owned()),
+            ..status()
+        },
+        ..view(DrawerView::None)
+    };
+    let terminal = draw(80, 4, &model);
+    let lines = rows(&terminal);
+    assert!(lines[0].contains("1 repo plugin [Alt-P]"), "{:?}", lines[0]);
+    assert!(lines[0].contains("✘ 130 INT"), "{:?}", lines[0]);
+}

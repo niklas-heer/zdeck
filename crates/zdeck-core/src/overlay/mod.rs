@@ -24,6 +24,7 @@ use std::collections::BTreeSet;
 use crate::output::quote_literal_word;
 use crate::proto::{
     ByteSpan, DirectoryEntry, FileEntry, Generation, HistoryEntry, OutputToken, OverlayKind,
+    PendingTrustPlugin, TrustDecision,
 };
 use matcher::OverlayMatcher;
 
@@ -47,6 +48,34 @@ pub enum OverlayAccept {
     },
     /// Apply and persist the named theme.
     CommitTheme(String),
+    /// Apply a trust decision to a pending repository plugin (never submits).
+    ResolveTrust {
+        /// Pending plugin identifier.
+        id: String,
+        /// Chosen decision.
+        decision: TrustDecision,
+    },
+}
+
+/// Choices offered for each pending repository plugin, safest first so the
+/// default selection is always `Deny`.
+pub const TRUST_CHOICES: [TrustDecision; 3] = [
+    TrustDecision::Deny,
+    TrustDecision::AllowSession,
+    TrustDecision::AllowAlways,
+];
+
+/// One selectable decision row of the `Trust` overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustRow {
+    /// Pending plugin identifier.
+    pub id: String,
+    /// Decision applied when this row is accepted.
+    pub decision: TrustDecision,
+    /// Decision label and plugin path.
+    pub primary: String,
+    /// Short hash, commands, capabilities, and declared reads.
+    pub details: String,
 }
 
 /// Pure state for an active interactive search overlay.
@@ -62,6 +91,8 @@ pub struct OverlayState {
     themes: Vec<(String, String)>,
     /// Tokens from the last command's output, in source order.
     output: Vec<OutputToken>,
+    /// Selectable decision rows for pending repository plugins.
+    trust: Vec<TrustRow>,
     /// Indices into the raw entry list for `kind`, best match first.
     visible: Vec<usize>,
     selected: usize,
@@ -97,6 +128,7 @@ impl OverlayState {
             files: Vec::new(),
             themes: Vec::new(),
             output: Vec::new(),
+            trust: Vec::new(),
             visible: Vec::new(),
             selected: 0,
             scroll_offset: 0,
@@ -185,6 +217,52 @@ impl OverlayState {
         overlay
     }
 
+    /// Creates a `Trust` overlay offering [`TRUST_CHOICES`] for each pending
+    /// plugin, with the first plugin's `Deny` row selected.
+    ///
+    /// ```
+    /// use zdeck_core::overlay::{OverlayAccept, OverlayState};
+    /// use zdeck_core::{PendingTrustPlugin, TrustDecision};
+    ///
+    /// let pending = PendingTrustPlugin {
+    ///     id: "repo::.zdeck/plugins/a.mr::00".into(),
+    ///     repo_root: "/repo".into(),
+    ///     rel_path: ".zdeck/plugins/a.mr".into(),
+    ///     source_sha256: "00".into(),
+    ///     commands: vec!["a".into()],
+    ///     capabilities: Vec::new(),
+    ///     reads: Vec::new(),
+    /// };
+    /// let overlay = OverlayState::trust(&[pending]);
+    /// assert!(matches!(
+    ///     overlay.accept(),
+    ///     Some(OverlayAccept::ResolveTrust { decision: TrustDecision::Deny, .. })
+    /// ));
+    /// ```
+    #[must_use]
+    pub fn trust(pending: &[PendingTrustPlugin]) -> Self {
+        let mut overlay = Self::new(OverlayKind::Trust);
+        overlay.trust = pending
+            .iter()
+            .flat_map(|plugin| {
+                let details = trust_details(plugin);
+                TRUST_CHOICES.iter().map(move |&decision| TrustRow {
+                    id: plugin.id.clone(),
+                    decision,
+                    primary: format!("{} · {}", trust_label(decision), plugin.rel_path),
+                    details: details.clone(),
+                })
+            })
+            .collect();
+        overlay.refresh();
+        overlay
+    }
+
+    /// Returns the `Trust` overlay's decision rows.
+    #[must_use]
+    pub fn trust_rows(&self) -> &[TrustRow] {
+        &self.trust
+    }
     /// Returns the overlay kind.
     #[must_use]
     pub const fn kind(&self) -> OverlayKind {
@@ -501,7 +579,11 @@ impl OverlayState {
                 .themes
                 .get(raw)
                 .map(|(name, _)| OverlayAccept::CommitTheme(name.clone())),
-            OverlayKind::Files | OverlayKind::Output | OverlayKind::Trust => None,
+            OverlayKind::Trust => self.trust.get(raw).map(|row| OverlayAccept::ResolveTrust {
+                id: row.id.clone(),
+                decision: row.decision,
+            }),
+            OverlayKind::Files | OverlayKind::Output => None,
         }
     }
 
@@ -603,7 +685,8 @@ impl OverlayState {
                 self.output.iter().map(|token| token.value.as_str()),
                 |_, _| Ordering::Equal,
             ),
-            OverlayKind::Trust => Vec::new(),
+            // Trust rows keep their safest-first order and ignore the query.
+            OverlayKind::Trust => (0..self.trust.len()).collect(),
         }
     }
 
@@ -659,4 +742,38 @@ impl OverlayState {
             max_visible,
         );
     }
+}
+
+/// Human label of a trust decision row.
+#[must_use]
+pub const fn trust_label(decision: TrustDecision) -> &'static str {
+    match decision {
+        TrustDecision::Deny => "Deny",
+        TrustDecision::AllowSession => "Allow this session",
+        TrustDecision::AllowAlways => "Always allow this version",
+    }
+}
+
+/// Number of leading hex digits shown for a plugin's source hash.
+const TRUST_SHORT_HASH: usize = 12;
+
+/// One-line audit summary: short hash, commands, capabilities, and reads.
+fn trust_details(plugin: &PendingTrustPlugin) -> String {
+    let list = |items: &[String]| {
+        if items.is_empty() {
+            String::from("none")
+        } else {
+            items.join(",")
+        }
+    };
+    let hash = plugin
+        .source_sha256
+        .get(..TRUST_SHORT_HASH)
+        .unwrap_or(&plugin.source_sha256);
+    format!(
+        "sha {hash} · cmds {} · caps {} · reads {}",
+        list(&plugin.commands),
+        list(&plugin.capabilities),
+        list(&plugin.reads)
+    )
 }

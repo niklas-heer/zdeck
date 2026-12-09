@@ -15,6 +15,7 @@
 mod completion;
 mod lifecycle;
 mod overlay;
+mod plugins;
 mod prompt;
 mod query;
 mod recall;
@@ -29,8 +30,8 @@ use crate::output::OutputCapture;
 use crate::overlay::OverlayState;
 use crate::proto::{
     Candidate, CommandInfoData, CursorContext, CursorPos, DeckConfig, Effect, Event, Generation,
-    GitStatusInfo, InputEvent, Mode, Seq, ShellMeta, ShellNames, Size, StyledLine, TerminalModes,
-    TimerId, ViewModel,
+    GitStatusInfo, InputEvent, Mode, PendingTrustPlugin, Seq, ShellMeta, ShellNames, Size,
+    StyledLine, TerminalModes, TimerId, ViewModel,
 };
 use crate::recall::RecallState;
 use crate::session::{ColumnTracker, LocalHistory, Session};
@@ -104,6 +105,12 @@ pub struct Deck {
     overlay_empty_hint: Option<String>,
     /// Raw output of the last foreground command, for the `Alt-O` picker.
     output: OutputCapture,
+    /// Repository plugins awaiting review via `Alt-P` (never auto-opened).
+    pending_trust: Vec<PendingTrustPlugin>,
+    /// Sanitized plugin reload or discovery notices from the host.
+    plugin_notices: Vec<String>,
+    /// Working directory of the last [`Effect::SyncPlugins`].
+    plugins_synced_cwd: Option<String>,
 }
 
 impl Deck {
@@ -151,6 +158,9 @@ impl Deck {
             last_zsh_complete_gen: None,
             overlay_empty_hint: None,
             output,
+            pending_trust: Vec::new(),
+            plugin_notices: Vec::new(),
+            plugins_synced_cwd: None,
         }
     }
 
@@ -287,6 +297,12 @@ impl Deck {
         self.viewport_height
     }
 
+    /// Returns repository plugins awaiting review via `Alt-P`.
+    #[must_use]
+    pub fn pending_trust(&self) -> &[PendingTrustPlugin] {
+        &self.pending_trust
+    }
+
     /// Returns the current render-ready [`ViewModel`] snapshot.
     #[must_use]
     pub const fn view(&self) -> &ViewModel {
@@ -310,9 +326,7 @@ impl Deck {
             Event::Timer(id) => self.on_timer(id, effects),
             Event::Signal(signal) => self.on_signal(signal, effects),
             Event::PtyClosed { exit_code } => self.on_pty_closed(exit_code, effects),
-            Event::Plugins(status) => {
-                self.config.plugins_enabled = status.active;
-            }
+            Event::Plugins(status) => self.on_plugins(status, effects),
         }
         if self.session.mode() == Mode::Prompt {
             self.drain_pending(effects);

@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use zdeck_core::term::PtyScanner;
 use zdeck_core::{
     Deck, Effect, Event, Mode, PresentOp, QueryReply, ShellRequest, SignalKind, Size, TimerId,
+    TrustDecision,
 };
 use zdeck_providers::atuin::AtuinProvider;
 use zdeck_providers::carapace::CarapaceProvider;
@@ -32,7 +33,7 @@ use zdeck_providers::cobra::{CobraConfig, CobraProvider};
 use zdeck_providers::files::FileWalkProvider;
 use zdeck_providers::fs::{FilesystemProvider, PathCommandsProvider};
 use zdeck_providers::git::GitProvider;
-use zdeck_providers::plugin::PluginProvider;
+use zdeck_providers::plugin::{PluginProvider, RepoPluginManager, TrustStore};
 use zdeck_providers::pool::ProviderPool;
 use zdeck_providers::zoxide::ZoxideProvider;
 use zdeck_pty::fifo::{create_fifo, open_fifo_rdwr};
@@ -217,7 +218,7 @@ fn run(options: &Options) -> io::Result<i32> {
     let (req_tx, req_rx) = mpsc::sync_channel::<Vec<u8>>(REQUEST_QUEUE);
     spawn_writer("zdeck-req-fifo", req_fifo, req_rx)?;
 
-    let plugin_provider = PluginProvider::from_config(&file_cfg.plugin_config());
+    let (plugin_provider, repo_plugins) = build_plugins(&file_cfg, &tx)?;
     deck_config.plugins_enabled = !plugin_provider.is_empty();
 
     let (provider_tx, provider_rx) = mpsc::channel::<QueryReply>();
@@ -236,6 +237,7 @@ fn run(options: &Options) -> io::Result<i32> {
         shell_kind: shell.kind,
         req_tx,
         pool,
+        repo_plugins,
         timers: Timers::default(),
         exit: ExitWatch::new(Instant::now()),
         theme: ThemeState {
@@ -260,6 +262,30 @@ fn run(options: &Options) -> io::Result<i32> {
     let code = result?;
     cleanup?;
     Ok(code)
+}
+
+/// Loads user plugins and, unless plugins are disabled, starts the repository
+/// plugin thread whose approved plugins join the provider's repo layer.
+fn build_plugins(
+    file_cfg: &FileConfig,
+    tx: &SyncSender<ReactorMsg>,
+) -> io::Result<(PluginProvider, Option<Sender<PluginCmd>>)> {
+    let plugin_config = file_cfg.plugin_config();
+    let plugin_provider = PluginProvider::from_config(&plugin_config);
+    if !plugin_config.enabled {
+        return Ok((plugin_provider, None));
+    }
+    let base_active = !plugin_provider.is_empty();
+    let base_loaded = plugin_provider.len();
+    let manager = RepoPluginManager::new(
+        TrustStore::open_default(),
+        plugin_config.cache_dir.clone(),
+        plugin_config.limits,
+    )
+    .with_user_policy(&plugin_config.policy);
+    let plugin_provider = plugin_provider.with_repo_layer(manager.layer());
+    let repo_plugins = spawn_repo_plugins(manager, base_active, base_loaded, tx.clone())?;
+    Ok((plugin_provider, Some(repo_plugins)))
 }
 
 /// Creates the async provider worker pool and registers every built-in and plugin provider.
@@ -651,6 +677,8 @@ struct Reactor {
     shell_kind: ShellKind,
     req_tx: SyncSender<Vec<u8>>,
     pool: ProviderPool,
+    /// Commands for the repository plugin thread (`None` when plugins are disabled).
+    repo_plugins: Option<Sender<PluginCmd>>,
     timers: Timers,
     exit: ExitWatch,
     theme: ThemeState,
@@ -780,10 +808,21 @@ impl Reactor {
                     .set(id, Instant::now(), Duration::from_micros(after.0));
             }
             Effect::CancelTimer(id) => self.timers.cancel(id),
-            Effect::SyncPlugins { .. } | Effect::ResolvePluginTrust { .. } => {}
+            Effect::SyncPlugins { cwd } => self.send_plugin_cmd(PluginCmd::Sync(cwd)),
+            Effect::ResolvePluginTrust { id, decision } => {
+                self.send_plugin_cmd(PluginCmd::Resolve { id, decision });
+            }
             Effect::Exit { code } => return Ok(Some(code)),
         }
         Ok(None)
+    }
+
+    /// Hands a plugin command to the repository plugin thread, if it runs.
+    fn send_plugin_cmd(&self, cmd: PluginCmd) {
+        if let Some(tx) = &self.repo_plugins {
+            // A stopped thread only means repo plugins stay as they are.
+            let _ = tx.send(cmd);
+        }
     }
 
     fn present(&mut self, op: &PresentOp) -> io::Result<()> {
@@ -956,6 +995,50 @@ where
         .name(name.to_owned())
         .spawn(body)
         .map(drop)
+}
+
+/// Command for the repository plugin thread.
+#[derive(Debug)]
+enum PluginCmd {
+    /// Rediscover repository plugins for this working directory.
+    Sync(String),
+    /// Apply the user's trust decision to a pending plugin.
+    Resolve {
+        /// Pending plugin identifier.
+        id: String,
+        /// Chosen decision.
+        decision: TrustDecision,
+    },
+}
+
+/// Runs repository plugin discovery, compilation, and trust decisions off the
+/// main thread, reporting each resulting status to the deck.
+///
+/// `base_active` and `base_loaded` describe the user plugin layer so the
+/// status covers every plugin source.
+fn spawn_repo_plugins(
+    mut manager: RepoPluginManager,
+    base_active: bool,
+    base_loaded: usize,
+    tx: SyncSender<ReactorMsg>,
+) -> io::Result<Sender<PluginCmd>> {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<PluginCmd>();
+    spawn_named("zdeck-repo-plugins", move || {
+        for cmd in cmd_rx {
+            match cmd {
+                PluginCmd::Sync(cwd) => manager.sync(Path::new(&cwd)),
+                PluginCmd::Resolve { id, decision } => {
+                    // Failures surface as sanitized notices in the status.
+                    let _ = manager.resolve_trust(&id, decision);
+                }
+            }
+            let status = manager.status(base_active, base_loaded);
+            if tx.send(ReactorMsg::Event(Event::Plugins(status))).is_err() {
+                break;
+            }
+        }
+    })?;
+    Ok(cmd_tx)
 }
 
 /// Forwards every message from `rx` into the reactor channel, wrapped by `wrap`.

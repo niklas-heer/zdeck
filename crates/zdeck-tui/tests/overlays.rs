@@ -346,3 +346,36 @@ fn zero_sized_area_draws_nothing() {
         }
     }
 }
+
+#[test]
+fn trust_overlay_shows_decision_path_and_audit_inline() {
+    let details = "sha abcdef012345 · cmds deploy · caps git_branches · reads none";
+    let overlay = OverlayView {
+        kind: OverlayKind::Trust,
+        footer_hint: Some("Enter decide · Up/Down select · Esc dismiss".to_owned()),
+        ..history(
+            "",
+            vec![
+                row("Deny · .zdeck/plugins/deploy.mr", Some(details), true),
+                row(
+                    "Allow this session · .zdeck/plugins/deploy.mr",
+                    Some(details),
+                    false,
+                ),
+            ],
+            0,
+            2,
+        )
+    };
+    let (buf, _) = draw(&overlay, 120, 6);
+    let lines = inner_lines(&buf);
+    let first = lines.get(1).unwrap();
+    assert!(
+        first.contains("Deny · .zdeck/plugins/deploy.mr"),
+        "{first:?}"
+    );
+    assert!(first.contains("sha abcdef012345"), "{first:?}");
+    assert!(first.contains("caps git_branches"), "{first:?}");
+    let title = cells(&buf, 0, 0, 120);
+    assert!(title.contains("Repo Plugins"), "{title:?}");
+}

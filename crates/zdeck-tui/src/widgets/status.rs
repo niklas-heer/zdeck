@@ -76,7 +76,8 @@ fn push_git(git: &GitStatusInfo, branch_glyph: &str, out: &mut Vec<StyledSpan>) 
     }
 }
 
-/// Badges in priority order: the failing exit code matters most, then duration, then jobs.
+/// Badges in priority order: the failing exit code matters most, then the
+/// plugin badge (pending repo plugin reviews), then duration, then jobs.
 fn right_badges(status: &StatusView) -> Vec<StyledSpan> {
     let mut badges = Vec::new();
     if status.last_exit != 0 {
@@ -86,6 +87,13 @@ fn right_badges(status: &StatusView) -> Vec<StyledSpan> {
             text.push_str(signal);
         }
         badges.push(span(text, Role::StatusExitError));
+    }
+    if let Some(plugin) = status
+        .plugin_badge
+        .as_deref()
+        .filter(|text| !text.is_empty())
+    {
+        badges.push(span(plugin.to_owned(), Role::StatusBadge));
     }
     if let Some(duration) = &status.duration_label {
         badges.push(span(duration.clone(), Role::StatusDuration));

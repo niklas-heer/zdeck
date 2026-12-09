@@ -1,6 +1,6 @@
 //! Render-ready overlay rows and scroll-window arithmetic.
 
-use super::OverlayState;
+use super::{OverlayState, TrustRow};
 use crate::proto::{
     DirectoryEntry, FileEntry, HistoryEntry, OutputToken, OverlayKind, OverlayRowView, OverlayView,
     RowMeta,
@@ -117,8 +117,20 @@ impl OverlayState {
             OverlayKind::Output => self.output.get(raw).map(|token| {
                 output_row(token, selected, self.marked.contains(token.value.as_str()))
             }),
-            OverlayKind::Trust => None,
+            OverlayKind::Trust => self.trust.get(raw).map(|row| trust_row(row, selected)),
         }
+    }
+}
+
+fn trust_row(row: &TrustRow, selected: bool) -> OverlayRowView {
+    OverlayRowView {
+        primary: single_line(&row.primary),
+        secondary: Some(single_line(&row.details)),
+        selected,
+        match_indices: Vec::new(),
+        meta: RowMeta::default(),
+        marked: false,
+        is_dir: false,
     }
 }
 

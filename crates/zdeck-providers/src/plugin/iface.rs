@@ -97,7 +97,7 @@ fn has_unsafe_chars(text: &str) -> bool {
 }
 
 /// Strips unsafe control/bidi characters and trims whitespace for human descriptions.
-fn sanitize_display(text: &str) -> String {
+pub(crate) fn sanitize_display(text: &str) -> String {
     text.chars()
         .filter(|&ch| !is_unsafe_char(ch))
         .collect::<String>()

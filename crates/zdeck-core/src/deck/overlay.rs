@@ -23,6 +23,19 @@ impl Deck {
             return;
         };
         let previewed = overlay.selected_theme().map(str::to_owned);
+        // The trust review has no filter: typed keys must never reach it.
+        if overlay.kind() == OverlayKind::Trust
+            && matches!(
+                action,
+                Action::InsertChar(_)
+                    | Action::Paste(_)
+                    | Action::DeleteBackward
+                    | Action::KillToStart
+                    | Action::OverlayToggleMark
+            )
+        {
+            return;
+        }
         match action {
             Action::InsertChar(ch) => {
                 overlay.insert_char(ch);
@@ -100,6 +113,9 @@ impl Deck {
             Some(OverlayAccept::CommitTheme(name)) => {
                 self.config.active_theme.clone_from(&name);
                 effects.push(Effect::CommitTheme(name));
+            }
+            Some(OverlayAccept::ResolveTrust { id, decision }) => {
+                self.resolve_trust(id, decision, effects);
             }
             None => {}
         }
@@ -380,7 +396,7 @@ impl Deck {
     /// Closes the completion menu and any open overlay before opening a new one.
     ///
     /// Returns `false` when the terminal is too short to show a drawer.
-    fn prepare_overlay(&mut self, effects: &mut Vec<Effect>) -> bool {
+    pub(super) fn prepare_overlay(&mut self, effects: &mut Vec<Effect>) -> bool {
         if self.size.rows < view::MIN_ROWS_FOR_DRAWER {
             return false;
         }

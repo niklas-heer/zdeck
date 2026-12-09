@@ -437,6 +437,7 @@ impl Deck {
         }
         effects.push(Effect::Present(PresentOp::Draw));
         self.maybe_refresh_git(effects);
+        self.maybe_sync_plugins(effects);
     }
 
     // ------------------------------------------------------------------
@@ -457,6 +458,7 @@ impl Deck {
                 }
                 self.maybe_emit_osc7(effects);
                 self.maybe_refresh_git(effects);
+                self.maybe_sync_plugins(effects);
                 self.redraw_if_prompt(effects);
             }
             ShellFrame::Sync { typeahead } if self.session.mode() == Mode::Syncing => {

@@ -30,8 +30,14 @@ fn render_row(
         Role::MenuItem
     };
     let (lead, text, base) = match overlay.kind {
-        OverlayKind::History | OverlayKind::Directory | OverlayKind::Trust => {
-            (Vec::new(), row.primary.clone(), base)
+        OverlayKind::History | OverlayKind::Directory => (Vec::new(), row.primary.clone(), base),
+        // Audit details stay inline so a narrow drawer never hides them as a dropped pill.
+        OverlayKind::Trust => {
+            let text = match row.secondary.as_deref() {
+                Some(details) if !details.is_empty() => format!("{}  {details}", row.primary),
+                _ => row.primary.clone(),
+            };
+            (Vec::new(), text, base)
         }
         OverlayKind::Files => file_parts(overlay, row, base, theme),
         OverlayKind::Output => {
@@ -64,7 +70,11 @@ fn render_row(
         text: &text,
         match_indices: &row.match_indices,
         base,
-        pills: row_pills(&row.meta, row.secondary.as_deref(), theme),
+        pills: if overlay.kind == OverlayKind::Trust {
+            Vec::new()
+        } else {
+            row_pills(&row.meta, row.secondary.as_deref(), theme)
+        },
         selected: row.selected,
     };
     paint_row(buf, area.x, y, area.width, &spec, theme);

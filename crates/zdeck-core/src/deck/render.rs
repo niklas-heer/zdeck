@@ -71,7 +71,7 @@ impl Deck {
             venv: self.last_meta.venv.clone(),
             is_ssh: self.config.is_ssh,
             risk: None,
-            plugin_badge: None,
+            plugin_badge: self.plugin_badge(),
         }
     }
 

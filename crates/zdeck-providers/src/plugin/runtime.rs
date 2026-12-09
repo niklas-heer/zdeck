@@ -285,45 +285,68 @@ impl LoadedPlugin {
                 path: path.to_path_buf(),
                 message: err.to_string(),
             })?;
-            let sources = build_plugin_sources(&name, &source, Some(path))?;
-            let fingerprint = source_fingerprint(&sources, &name);
             let cache_path = cache_dir.map(|dir| dir.join(format!("{name}.mrbc")));
-
-            if let Some(cached_file) = cache_path.as_deref()
-                && let Ok(bytes) = fs::read(cached_file)
-                && let Ok(program) = CacheEnvelope::decode(&bytes, fingerprint)
-            {
-                Self::from_program(
-                    name,
-                    Some(path.to_path_buf()),
-                    Some(sources),
-                    true,
-                    &program,
-                    policy,
-                )?
-            } else {
-                let options = CompileOptions {
-                    limits: limits.compile,
-                    include_tests: false,
-                };
-                let (program, compiled_sources) = compile_with_sources(&sources, &name, &options)
-                    .map_err(PluginLoadError::Compile)?;
-                let loaded = Self::from_program(
-                    name,
-                    Some(path.to_path_buf()),
-                    Some(compiled_sources),
-                    false,
-                    &program,
-                    policy,
-                )?;
-                if let Some(cached_file) = cache_path.as_deref() {
-                    let encoded = CacheEnvelope::encode(&program, fingerprint);
-                    write_cache_atomic(cached_file, &encoded);
-                }
-                loaded
-            }
+            Self::from_source_cached(
+                name,
+                &source,
+                Some(path),
+                cache_path.as_deref(),
+                policy,
+                limits,
+            )?
         };
         loaded.path = Some(path.to_path_buf());
+        Ok(loaded)
+    }
+
+    /// Compiles, audits, and links already-read `.mr` source text, reusing and
+    /// populating a `CacheEnvelope` bytecode cache at the explicit `cache_file`.
+    ///
+    /// `origin` is only a display path for diagnostics: the file is never
+    /// reopened, so callers that hashed `source` can rely on the compiled
+    /// program matching exactly those bytes. A stale or corrupt cache entry
+    /// silently falls back to recompiling, because the envelope fingerprint
+    /// covers the Morrow version, the `zdeck.mr` interface, and the source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginLoadError`] on syntax, type, contract/capability audit, or linking failure.
+    pub fn from_source_cached(
+        name: impl Into<String>,
+        source: &str,
+        origin: Option<&Path>,
+        cache_file: Option<&Path>,
+        policy: &CapabilityPolicy,
+        limits: &PluginLimits,
+    ) -> Result<Self, PluginLoadError> {
+        let name = name.into();
+        let sources = build_plugin_sources(&name, source, origin)?;
+        let fingerprint = source_fingerprint(&sources, &name);
+        let origin = origin.map(Path::to_path_buf);
+        if let Some(cached_file) = cache_file
+            && let Ok(bytes) = fs::read(cached_file)
+            && let Ok(program) = CacheEnvelope::decode(&bytes, fingerprint)
+        {
+            return Self::from_program(name, origin, Some(sources), true, &program, policy);
+        }
+        let options = CompileOptions {
+            limits: limits.compile,
+            include_tests: false,
+        };
+        let (program, compiled_sources) =
+            compile_with_sources(&sources, &name, &options).map_err(PluginLoadError::Compile)?;
+        let loaded = Self::from_program(
+            name,
+            origin,
+            Some(compiled_sources),
+            false,
+            &program,
+            policy,
+        )?;
+        if let Some(cached_file) = cache_file {
+            let encoded = CacheEnvelope::encode(&program, fingerprint);
+            write_cache_atomic(cached_file, &encoded);
+        }
         Ok(loaded)
     }
 
