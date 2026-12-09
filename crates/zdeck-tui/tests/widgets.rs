@@ -10,8 +10,9 @@ use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthStr;
 use zdeck_core::{
-    CandidateKind, DrawerView, EditorView, GitStatusInfo, InfoView, MenuRowView, MenuView, Role,
-    StatusView, StyledLine, StyledSpan, ViewModel,
+    CandidateKind, DrawerView, EditorView, GitStatusInfo, GlobPreview, InfoView, MenuRowView,
+    MenuView, RiskDiagnostic, RiskSeverity, Role, StatusView, StyledLine, StyledSpan, VarPreview,
+    VarStatus, ViewModel,
 };
 use zdeck_tui::Theme;
 use zdeck_tui::widgets::{render_deck, render_editor};
@@ -541,4 +542,178 @@ fn plugin_badge_renders_on_the_status_line() {
     let lines = rows(&terminal);
     assert!(lines[0].contains("1 repo plugin [Alt-P]"), "{:?}", lines[0]);
     assert!(lines[0].contains("✘ 130 INT"), "{:?}", lines[0]);
+}
+
+fn risk(severity: RiskSeverity, title: &str, reason: &str) -> RiskDiagnostic {
+    RiskDiagnostic {
+        severity,
+        title: title.to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+/// Draws `view` with an explicit theme.
+fn draw_with(width: u16, height: u16, view: &ViewModel, theme: &Theme) -> Terminal<TestBackend> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            render_deck(frame, area, view, theme);
+        })
+        .unwrap();
+    terminal
+}
+
+fn xray_info() -> InfoView {
+    InfoView {
+        title: "rm".to_owned(),
+        summary: "Remove files or directories.".to_owned(),
+        active_flag: None,
+        expected_arg: None,
+        examples: vec!["rm -i file".to_owned()],
+        risk: vec![risk(
+            RiskSeverity::Danger,
+            "Recursive force delete",
+            "rm -rf on / wipes the whole filesystem",
+        )],
+        globs: vec![GlobPreview {
+            pattern: "*.log".to_owned(),
+            sample: vec!["a.log".to_owned(), "b.log".to_owned()],
+            total: 12,
+            truncated: false,
+        }],
+        vars: vec![
+            VarPreview {
+                name: "FOO".to_owned(),
+                status: VarStatus::Unset,
+            },
+            VarPreview {
+                name: "BAR".to_owned(),
+                status: VarStatus::Set,
+            },
+        ],
+    }
+}
+
+#[test]
+fn info_panel_renders_risk_first_then_previews() {
+    let terminal = draw(70, 14, &view(DrawerView::InfoOnly(xray_info())));
+    let lines = rows(&terminal);
+    let find = |needle: &str| {
+        lines
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("{needle:?} missing in {lines:#?}"))
+    };
+    let danger = find("DANGER: Recursive force delete · rm -rf on / wipes");
+    let summary = find("Remove files or directories.");
+    let glob = find("*.log ~12 files: a.log, b.log, …");
+    let vars = find("$FOO=unset $BAR=set");
+    let example = find("$ rm -i file");
+    assert!(danger < summary && summary < glob && glob < vars && vars < example);
+}
+
+#[test]
+fn tight_info_panel_keeps_risk_and_drops_examples() {
+    // 1 status + 1 editor + 2 borders leaves two inner rows.
+    let terminal = draw(70, 6, &view(DrawerView::InfoOnly(xray_info())));
+    let lines = rows(&terminal);
+    assert!(
+        lines.iter().any(|line| line.contains("DANGER:")),
+        "{lines:#?}"
+    );
+    assert!(!lines.iter().any(|line| line.contains("$ rm -i file")));
+}
+
+#[test]
+fn risk_labels_survive_no_color() {
+    let mut deck = view(DrawerView::InfoOnly(InfoView {
+        title: "X-Ray".to_owned(),
+        risk: vec![risk(
+            RiskSeverity::Caution,
+            "Hard reset",
+            "git reset --hard discards uncommitted changes",
+        )],
+        ..InfoView::default()
+    }));
+    deck.status.risk = Some(RiskSeverity::Caution);
+    let terminal = draw_with(80, 10, &deck, &Theme::no_color());
+    let lines = rows(&terminal);
+    assert!(lines[0].contains("[CAUTION]"), "{:?}", lines[0]);
+    assert!(lines.iter().any(|line| line.contains(" X-Ray ")));
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("CAUTION: Hard reset · git reset --hard")),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn glob_preview_marks_caps_and_empty_results() {
+    let info = InfoView {
+        title: "X-Ray".to_owned(),
+        globs: vec![
+            GlobPreview {
+                pattern: "src/*.rs".to_owned(),
+                sample: vec!["src/a.rs".to_owned()],
+                total: 500,
+                truncated: true,
+            },
+            GlobPreview {
+                pattern: "*.nope".to_owned(),
+                sample: Vec::new(),
+                total: 0,
+                truncated: false,
+            },
+            GlobPreview {
+                pattern: "one*".to_owned(),
+                sample: vec!["one.txt".to_owned()],
+                total: 1,
+                truncated: false,
+            },
+        ],
+        ..InfoView::default()
+    };
+    let terminal = draw(70, 12, &view(DrawerView::InfoOnly(info)));
+    let lines = rows(&terminal);
+    let has = |needle: &str| lines.iter().any(|line| line.contains(needle));
+    assert!(has("src/*.rs ~500+ files: src/a.rs, …"), "{lines:#?}");
+    assert!(has("*.nope no matches"), "{lines:#?}");
+    assert!(has("one* ~1 file: one.txt"), "{lines:#?}");
+    assert!(!has("one.txt, …"));
+}
+
+#[test]
+fn status_risk_pill_outranks_other_badges_when_narrow() {
+    let mut deck = view(DrawerView::None);
+    deck.status.risk = Some(RiskSeverity::Danger);
+    let wide = rows(&draw(80, 4, &deck));
+    assert!(
+        wide[0].ends_with("[DANGER] ✘ 130 INT 12.4s ⚙ 1"),
+        "{:?}",
+        wide[0]
+    );
+    // Too narrow for every badge: the risk pill is kept first.
+    let narrow = rows(&draw(20, 4, &deck));
+    assert!(narrow[0].contains("[DANGER]"), "{:?}", narrow[0]);
+    for line in &narrow {
+        assert!(line.chars().count() <= 20, "{line:?}");
+    }
+    // Danger uses its own role.
+    let terminal = draw(80, 4, &deck);
+    let buffer = terminal.backend().buffer();
+    let x = wide[0].chars().count() - "[DANGER] ✘ 130 INT 12.4s ⚙ 1".chars().count();
+    let cell = &buffer[(u16::try_from(x).unwrap(), 0)];
+    assert_eq!(cell.symbol(), "[");
+    assert_eq!(
+        cell.style().fg,
+        Theme::default_ansi().style(Role::RiskDanger).fg
+    );
+}
+
+#[test]
+fn status_without_risk_has_no_pill() {
+    let lines = rows(&draw(80, 4, &view(DrawerView::None)));
+    assert!(!lines[0].contains("DANGER") && !lines[0].contains("CAUTION"));
 }

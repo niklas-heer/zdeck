@@ -474,6 +474,7 @@ impl Deck {
             }
             ShellFrame::Names(names) => {
                 self.names = names;
+                self.xray.invalidate_risk();
                 if self.session.mode() == Mode::Prompt
                     && self.overlay.is_none()
                     && self
@@ -492,7 +493,10 @@ impl Deck {
                 self.history.seed(entries);
                 self.on_history_seeded(effects);
             }
-            ShellFrame::Vars { .. } | ShellFrame::Sync { .. } => {}
+            ShellFrame::Vars { generation, states } => {
+                self.on_var_states(generation, states, effects);
+            }
+            ShellFrame::Sync { .. } => {}
         }
     }
 
@@ -534,6 +538,7 @@ impl Deck {
             {
                 self.start_completion(false, effects);
                 self.start_info_query(effects);
+                self.start_xray_preview(effects);
             }
             _ => {}
         }

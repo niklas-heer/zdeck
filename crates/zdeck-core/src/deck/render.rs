@@ -36,6 +36,7 @@ impl Deck {
     }
 
     pub(super) fn refresh_view(&mut self) {
+        self.refresh_risk();
         let status = self.status_view();
         let text = self.editor.text();
         let spans = syntax::highlight_with_names_at(text, self.editor.cursor(), &self.names);
@@ -70,7 +71,7 @@ impl Deck {
             jobs: self.last_meta.jobs,
             venv: self.last_meta.venv.clone(),
             is_ssh: self.config.is_ssh,
-            risk: None,
+            risk: crate::xray::highest_severity(self.xray.risk()),
             plugin_badge: self.plugin_badge(),
         }
     }
@@ -93,11 +94,11 @@ impl Deck {
                 .menu
                 .selected_candidate()
                 .map(|ranked: &RankedCandidate| &ranked.candidate);
-            info::build_info_view(
+            self.with_xray(info::build_info_view(
                 &ctx,
                 selected,
                 self.info_data.as_ref().map(|(_, data)| data),
-            )
+            ))
         } else {
             None
         };

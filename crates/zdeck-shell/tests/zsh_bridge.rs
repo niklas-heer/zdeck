@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use zdeck_core::{Generation, Seq, ShellFrame, ShellMeta, ShellNames, ShellRequest};
+use zdeck_core::{Generation, Seq, ShellFrame, ShellMeta, ShellNames, ShellRequest, VarStatus};
 use zdeck_shell::RPC_TRIGGER;
 use zdeck_shell::codec::{CodecError, decode_frame, encode_request};
 use zdeck_shell::runtime::RuntimeDir;
@@ -749,4 +749,101 @@ fn history_is_empty_without_events() {
     assert_eq!(history(&mut shell, 500), vec!["echo second"]);
     let (mut shell, _) = Shell::boot(no_user_files);
     assert_eq!(history(&mut shell, 500), Vec::<String>::new());
+}
+
+/// Secret value planted in the shell; it must never cross the wire.
+const SECRET: &str = "hunter2-do-not-leak";
+
+fn vars(shell: &mut Shell, generation: u64, names: &[&str]) -> Vec<(String, VarStatus)> {
+    shell.request(&ShellRequest::Vars {
+        generation: Generation(generation),
+        names: names.iter().map(|name| (*name).to_owned()).collect(),
+    });
+    match shell.frame() {
+        ShellFrame::Vars {
+            generation: echoed,
+            states,
+        } => {
+            assert_eq!(echoed, Generation(generation));
+            states.into_iter().map(|v| (v.name, v.status)).collect()
+        }
+        other => panic!("expected vars frame, got {other:?}"),
+    }
+}
+
+#[test]
+fn vars_reports_set_empty_and_unset_without_values() {
+    let (mut shell, _) = Shell::boot(|home| {
+        fs::write(
+            home.join(".zshrc"),
+            format!(
+                "ZDECK_T_SET='{SECRET}'\nZDECK_T_EMPTY=\ntypeset -a ZDECK_T_ARR=(one)\n\
+                 unset ZDECK_T_UNSET\n"
+            ),
+        )
+        .unwrap();
+        None
+    });
+    let pwned = shell.home().join("pwned");
+    let states = vars(
+        &mut shell,
+        41,
+        &[
+            "ZDECK_T_SET",
+            "ZDECK_T_EMPTY",
+            "ZDECK_T_UNSET",
+            "ZDECK_T_ARR",
+            "bad-name",
+            "$(touch",
+            &format!("{})", pwned.display()),
+            "x;touch",
+            "HOME",
+        ],
+    );
+    assert_eq!(
+        states,
+        vec![
+            ("ZDECK_T_SET".to_owned(), VarStatus::Set),
+            ("ZDECK_T_EMPTY".to_owned(), VarStatus::Empty),
+            ("ZDECK_T_UNSET".to_owned(), VarStatus::Unset),
+            ("ZDECK_T_ARR".to_owned(), VarStatus::Set),
+            ("HOME".to_owned(), VarStatus::Set),
+        ]
+    );
+    // No value, and nothing evaluated.
+    let wire = shell.rsp_in.lock().unwrap().clone();
+    assert!(
+        !String::from_utf8_lossy(&wire).contains(SECRET),
+        "secret leaked over the wire"
+    );
+    assert!(!String::from_utf8_lossy(&shell.output()).contains(SECRET));
+    assert!(!pwned.exists());
+
+    // Bridge locals never shadow user variables, and state follows commands.
+    shell.run("ZDECK_T_UNSET=now");
+    let states = vars(&mut shell, 42, &["ZDECK_T_UNSET", "v", "tb", "out"]);
+    assert_eq!(
+        states,
+        vec![
+            ("ZDECK_T_UNSET".to_owned(), VarStatus::Set),
+            ("v".to_owned(), VarStatus::Unset),
+            ("tb".to_owned(), VarStatus::Unset),
+            ("out".to_owned(), VarStatus::Unset),
+        ]
+    );
+    // The editor buffer is untouched and the prompt keeps working.
+    assert_eq!(shell.sync(), b"");
+    let (_, end, _) = shell.run("true");
+    assert_eq!(end.args[1], "0");
+}
+
+#[test]
+fn vars_caps_names_and_answers_an_empty_request() {
+    let (mut shell, _) = Shell::boot(no_user_files);
+    assert_eq!(vars(&mut shell, 1, &[]), Vec::new());
+    let many: Vec<String> = (0..20).map(|i| format!("ZDECK_T_{i}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let states = vars(&mut shell, 2, &many);
+    assert_eq!(states.len(), zdeck_shell::script::MAX_VARS);
+    assert!(states.iter().all(|(_, status)| *status == VarStatus::Unset));
 }

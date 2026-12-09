@@ -332,6 +332,7 @@ impl Deck {
         self.raw_candidates.clear();
         self.info_data = None;
         self.overlay_empty_hint = None;
+        self.xray.clear_previews();
     }
 
     pub(super) fn cancel_line(&mut self, effects: &mut Vec<Effect>) {

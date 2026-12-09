@@ -120,6 +120,7 @@ pub fn render_bashrc(config: &ScriptConfig, login: bool) -> String {
         .replace("@SUBMIT_LINE@", &bash_quote(SUBMIT_LINE))
         .replace("@T1_SUBMIT_MACRO@", &tier1_submit_macro())
         .replace("@MAX_CANDIDATES@", &MAX_CANDIDATES.to_string())
+        .replace("@MAX_VARS@", &crate::script::MAX_VARS.to_string())
 }
 
 /// Readline macro text that types [`SUBMIT_LINE`] on tier 1.
@@ -737,21 +738,57 @@ __zdeck_names() {
   __zdeck_av=()
 }
 
+# Reports whether each requested variable is set, empty, or unset, at most
+# @MAX_VARS@ names. Names are validated as identifiers first; nothing is
+# evaluated and no value ever leaves the shell. Bash 3.2 has neither
+# `[[ -v ]]` nor namerefs, so indirect expansion does the work: `${!n+x}` is
+# non-empty only when the variable is set, and `${!n}` is empty only when its
+# value is. The letter lists avoid locale-dependent ranges, and the locals
+# carry the __zdeck_ prefix so they cannot shadow the user's variables.
+__zdeck_vars() {
+  local __zdeck_vrest=$1 __zdeck_vn __zdeck_vout= __zdeck_vc=0
+  while [[ -n $__zdeck_vrest ]]; do
+    __zdeck_vn=${__zdeck_vrest%% *}
+    if [[ $__zdeck_vn == "$__zdeck_vrest" ]]; then
+      __zdeck_vrest=
+    else
+      __zdeck_vrest=${__zdeck_vrest#* }
+    fi
+    case $__zdeck_vn in
+      '' | [!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_]* | *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*)
+        continue
+        ;;
+    esac
+    if (( __zdeck_vc >= @MAX_VARS@ )); then
+      break
+    fi
+    __zdeck_vc=$(( __zdeck_vc + 1 ))
+    if [[ -z ${!__zdeck_vn+x} ]]; then
+      __zdeck_vout+=$__zdeck_vn=unset$'\n'
+    elif [[ -z ${!__zdeck_vn} ]]; then
+      __zdeck_vout+=$__zdeck_vn=empty$'\n'
+    else
+      __zdeck_vout+=$__zdeck_vn=set$'\n'
+    fi
+  done
+  __zdeck_send vars "$__zdeck_rid" "${__zdeck_vout%$'\n'}"
+}
+
 # bind -x handler for the RPC trigger. The request FIFO is open only while
 # __zdeck_read_req runs, so nothing started below inherits it.
 __zdeck_rpc() {
   { __zdeck_o=$-; set +xeua; builtin export -n __zdeck_o; } 2>/dev/null
-  local tb
+  local __zdeck_tb
   __zdeck_read_req 0<> "$__zdeck_req_path"
   case $__zdeck_rkind in
     sync)
-      tb=
+      __zdeck_tb=
       if (( __zdeck_tier >= 2 )); then
-        tb=$READLINE_LINE
+        __zdeck_tb=$READLINE_LINE
         READLINE_LINE=
         READLINE_POINT=0
       fi
-      __zdeck_send sync "$__zdeck_rid" "$tb"
+      __zdeck_send sync "$__zdeck_rid" "$__zdeck_tb"
       ;;
     submit)
       __zdeck_stage "${__zdeck_rf[0]-}"
@@ -774,6 +811,9 @@ __zdeck_rpc() {
       ;;
     history)
       __zdeck_history "${__zdeck_rf[0]-}"
+      ;;
+    vars)
+      __zdeck_vars "${__zdeck_rf[0]-}"
       ;;
     *)
       # A failed or unknown request must never let a pending submit macro
@@ -842,6 +882,7 @@ mod tests {
             "@SUBMIT_LINE@",
             "@T1_SUBMIT_MACRO@",
             "@MAX_CANDIDATES@",
+            "@MAX_VARS@",
         ] {
             assert!(!rc.contains(placeholder), "{placeholder} left in shim");
         }
@@ -884,6 +925,22 @@ mod tests {
             macro_text.matches(r"\C-_q").count(),
             SUBMIT_LINE.chars().count()
         );
+    }
+
+    #[test]
+    fn vars_uses_portable_indirect_expansion() {
+        let rc = render_bashrc(&config(), false);
+        assert!(rc.contains(r#"__zdeck_vars "${__zdeck_rf[0]-}""#));
+        assert!(rc.contains("[[ -z ${!__zdeck_vn+x} ]]"));
+        assert!(rc.contains("[[ -z ${!__zdeck_vn} ]]"));
+        let start = rc.find("__zdeck_vars() {").expect("vars handler");
+        let body = rc
+            .get(start..)
+            .and_then(|tail| tail.find("\n}\n").and_then(|end| tail.get(..end)))
+            .expect("body");
+        // Bash 3.2 lacks `[[ -v ]]`, and nothing may be evaluated.
+        assert!(!body.contains("eval"), "{body}");
+        assert!(!body.contains("-v "), "{body}");
     }
 
     #[test]

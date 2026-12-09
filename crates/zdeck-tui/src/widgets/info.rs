@@ -1,10 +1,17 @@
-//! Contextual info panel: command summary, active flag, expected argument, and examples.
+//! Contextual info panel: X-Ray risk warnings, command summary, glob and
+//! variable previews, active flag, expected argument, and examples.
+//!
+//! Risk warnings come first and carry explicit `DANGER:` / `CAUTION:` text,
+//! so they keep their meaning under `NO_COLOR`. Examples come last and are
+//! the first lines clipped when the panel is short.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph, Wrap};
-use zdeck_core::{InfoView, Role};
+use zdeck_core::{
+    GlobPreview, InfoView, RiskDiagnostic, RiskSeverity, Role, VarPreview, VarStatus,
+};
 
 use crate::theme::Theme;
 
@@ -41,9 +48,17 @@ pub fn render_info(frame: &mut Frame<'_>, area: Rect, info: &InfoView, theme: &T
 }
 
 fn info_lines(info: &InfoView, theme: &Theme) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
+    let mut lines: Vec<Line<'static>> = info
+        .risk
+        .iter()
+        .map(|risk| risk_line(risk, theme))
+        .collect();
     if !info.summary.is_empty() {
         lines.push(styled_line(&info.summary, Role::InfoBody, theme));
+    }
+    lines.extend(info.globs.iter().map(|glob| glob_line(glob, theme)));
+    if !info.vars.is_empty() {
+        lines.push(vars_line(&info.vars, theme));
     }
     if let Some(flag) = &info.active_flag {
         lines.push(styled_line(&format!("Flag: {flag}"), Role::InfoBody, theme));
@@ -66,4 +81,64 @@ fn info_lines(info: &InfoView, theme: &Theme) -> Vec<Line<'static>> {
 
 fn styled_line(text: &str, role: Role, theme: &Theme) -> Line<'static> {
     Line::from(Span::styled(text.to_owned(), theme.style(role)))
+}
+
+/// Style role for a risk severity.
+const fn risk_role(severity: RiskSeverity) -> Role {
+    match severity {
+        RiskSeverity::Caution => Role::RiskCaution,
+        RiskSeverity::Danger => Role::RiskDanger,
+    }
+}
+
+/// `DANGER: <title> · <reason>` with the label in the severity's role.
+fn risk_line(risk: &RiskDiagnostic, theme: &Theme) -> Line<'static> {
+    let role = risk_role(risk.severity);
+    Line::from(vec![
+        Span::styled(format!("{}:", risk.severity.badge()), theme.style(role)),
+        Span::styled(format!(" {}", risk.title), theme.style(role)),
+        Span::styled(format!(" · {}", risk.reason), theme.style(Role::InfoBody)),
+    ])
+}
+
+/// `<pattern> ~N files: a, b, c` (approximate, `+` when a cap was hit).
+fn glob_line(glob: &GlobPreview, theme: &Theme) -> Line<'static> {
+    let summary = if glob.total == 0 && !glob.truncated {
+        "no matches".to_owned()
+    } else {
+        let plus = if glob.truncated { "+" } else { "" };
+        let noun = if glob.total == 1 { "file" } else { "files" };
+        let mut text = format!("~{}{plus} {noun}", glob.total);
+        if !glob.sample.is_empty() {
+            text.push_str(": ");
+            text.push_str(&glob.sample.join(", "));
+            if glob.total > glob.sample.len() || glob.truncated {
+                text.push_str(", …");
+            }
+        }
+        text
+    };
+    Line::from(vec![
+        Span::styled(glob.pattern.clone(), theme.style(Role::InfoExample)),
+        Span::styled(format!(" {summary}"), theme.style(Role::InfoBody)),
+    ])
+}
+
+/// Variable pills such as `$FOO=unset $BAR=set`; unset and empty stand out.
+fn vars_line(vars: &[VarPreview], theme: &Theme) -> Line<'static> {
+    let mut spans = Vec::with_capacity(vars.len().saturating_mul(2));
+    for (index, var) in vars.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw(" "));
+        }
+        let role = match var.status {
+            VarStatus::Set => Role::InfoBody,
+            VarStatus::Empty | VarStatus::Unset => Role::RiskCaution,
+        };
+        spans.push(Span::styled(
+            format!("${}={}", var.name, var.status.label()),
+            theme.style(role),
+        ));
+    }
+    Line::from(spans)
 }

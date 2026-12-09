@@ -10,7 +10,9 @@ pub use labels::{format_duration, shorten_cwd, signal_name};
 pub use transcript::format_committed_lines;
 pub use wrap::{PROMPT_PREFIX_CELLS, wrap_editor_view};
 
-use crate::proto::{DeckConfig, DrawerView, EditorView, Mode, Size, StatusView, ViewModel};
+use crate::proto::{
+    DeckConfig, DrawerView, EditorView, InfoView, Mode, Size, StatusView, ViewModel,
+};
 
 /// Terminals shorter than this lose their drawer so the editor stays usable.
 pub const MIN_ROWS_FOR_DRAWER: u16 = 6;
@@ -18,6 +20,8 @@ pub const MIN_ROWS_FOR_DRAWER: u16 = 6;
 const DRAWER_BORDER_ROWS: u16 = 2;
 /// Inner content rows reserved for the contextual info panel when shown on its own.
 const INFO_PANEL_ROWS: u16 = 3;
+/// Extra inner rows an info panel may take for X-Ray warnings and previews.
+const MAX_XRAY_EXTRA_ROWS: u16 = 2;
 /// Inner row reserved for the search input line above an overlay's results.
 const OVERLAY_HEADER_ROWS: u16 = 1;
 
@@ -69,7 +73,7 @@ pub fn drawer_rows(drawer: &DrawerView, config: &DeckConfig) -> u16 {
                 .saturating_add(candidates)
                 .saturating_add(headers)
         }
-        DrawerView::InfoOnly(_) => DRAWER_BORDER_ROWS.saturating_add(INFO_PANEL_ROWS),
+        DrawerView::InfoOnly(info) => DRAWER_BORDER_ROWS.saturating_add(info_rows(info)),
         DrawerView::Overlay(overlay) => {
             let entries = capped_rows(overlay.rows.len(), config.max_menu_rows).max(1);
             DRAWER_BORDER_ROWS
@@ -81,6 +85,34 @@ pub fn drawer_rows(drawer: &DrawerView, config: &DeckConfig) -> u16 {
             DRAWER_BORDER_ROWS.saturating_add(entries)
         }
     }
+}
+
+/// Inner rows for an info panel shown on its own.
+///
+/// Panels without X-Ray content keep the fixed [`INFO_PANEL_ROWS`]. Risk
+/// warnings and previews may grow it by up to [`MAX_XRAY_EXTRA_ROWS`].
+fn info_rows(info: &InfoView) -> u16 {
+    let xray = info
+        .risk
+        .len()
+        .saturating_add(info.globs.len())
+        .saturating_add(usize::from(!info.vars.is_empty()));
+    if xray == 0 {
+        return INFO_PANEL_ROWS;
+    }
+    let examples = if info.examples.is_empty() {
+        0
+    } else {
+        info.examples.len().saturating_add(1)
+    };
+    let base = usize::from(!info.summary.is_empty())
+        .saturating_add(usize::from(info.active_flag.is_some()))
+        .saturating_add(usize::from(info.expected_arg.is_some()))
+        .saturating_add(examples);
+    let max = INFO_PANEL_ROWS.saturating_add(MAX_XRAY_EXTRA_ROWS);
+    u16::try_from(base.saturating_add(xray))
+        .unwrap_or(max)
+        .clamp(INFO_PANEL_ROWS, max)
 }
 
 fn count_group_headers(rows: &[crate::proto::MenuRowView], limit: usize) -> u16 {

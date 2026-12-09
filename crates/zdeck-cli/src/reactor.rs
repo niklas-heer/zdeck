@@ -35,6 +35,7 @@ use zdeck_providers::fs::{FilesystemProvider, PathCommandsProvider};
 use zdeck_providers::git::GitProvider;
 use zdeck_providers::plugin::{PluginProvider, RepoPluginManager, TrustStore};
 use zdeck_providers::pool::ProviderPool;
+use zdeck_providers::xray::XRayProvider;
 use zdeck_providers::zoxide::ZoxideProvider;
 use zdeck_pty::fifo::{create_fifo, open_fifo_rdwr};
 use zdeck_pty::guard::TerminalGuard;
@@ -306,6 +307,7 @@ fn build_provider_pool(
         mode: file_cfg.cobra_mode(),
         ..CobraConfig::default()
     })));
+    pool.register(Arc::new(XRayProvider::new()));
     pool.register(Arc::new(plugin_provider));
     pool
 }

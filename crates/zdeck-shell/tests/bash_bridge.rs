@@ -24,7 +24,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use zdeck_core::{Generation, Seq, ShellFrame, ShellMeta, ShellNames, ShellRequest, Suffix};
+use zdeck_core::{
+    Generation, Seq, ShellFrame, ShellMeta, ShellNames, ShellRequest, Suffix, VarStatus,
+};
 use zdeck_shell::codec::{CodecError, decode_frame, encode_bash_request};
 use zdeck_shell::runtime::{RuntimeDir, mkfifo_command};
 use zdeck_shell::{BASH_RPC_TRIGGER, BASH_SUBMIT_TRIGGER, ShellKind};
@@ -1027,4 +1029,104 @@ fn login_shim_sources_profile_files() {
     });
     let (out, _) = shell.run_output("echo \"login=$ZLOGIN\"");
     assert!(out.contains("login=profile"), "{out:?}");
+}
+
+/// Secret value planted in the shell; it must never cross the wire.
+const SECRET: &str = "hunter2-do-not-leak";
+
+fn vars(shell: &mut Shell, generation: u64, names: &[&str]) -> Vec<(String, VarStatus)> {
+    shell.request(&ShellRequest::Vars {
+        generation: Generation(generation),
+        names: names.iter().map(|name| (*name).to_owned()).collect(),
+    });
+    match shell.frame() {
+        ShellFrame::Vars {
+            generation: echoed,
+            states,
+        } => {
+            assert_eq!(echoed, Generation(generation), "tier {}", shell.tier);
+            states.into_iter().map(|v| (v.name, v.status)).collect()
+        }
+        other => panic!("expected vars frame, got {other:?}"),
+    }
+}
+
+#[test]
+fn vars_reports_set_empty_and_unset_without_values() {
+    for tier in TIERS {
+        let (mut shell, _) = Shell::boot(tier, |home| {
+            write_bashrc(
+                home,
+                &format!(
+                    "ZDECK_T_SET='{SECRET}'\nZDECK_T_EMPTY=\nZDECK_T_ARR=(one)\n\
+                     unset ZDECK_T_UNSET\n"
+                ),
+            );
+        });
+        let pwned = shell.home().join("pwned");
+        let states = vars(
+            &mut shell,
+            41,
+            &[
+                "ZDECK_T_SET",
+                "ZDECK_T_EMPTY",
+                "ZDECK_T_UNSET",
+                "ZDECK_T_ARR",
+                "bad-name",
+                "$(touch",
+                &format!("{})", pwned.display()),
+                "x;touch",
+                "HOME",
+            ],
+        );
+        assert_eq!(
+            states,
+            vec![
+                ("ZDECK_T_SET".to_owned(), VarStatus::Set),
+                ("ZDECK_T_EMPTY".to_owned(), VarStatus::Empty),
+                ("ZDECK_T_UNSET".to_owned(), VarStatus::Unset),
+                ("ZDECK_T_ARR".to_owned(), VarStatus::Set),
+                ("HOME".to_owned(), VarStatus::Set),
+            ],
+            "tier {}",
+            shell.tier
+        );
+        let wire = shell.rsp_in.lock().unwrap().clone();
+        assert!(
+            !String::from_utf8_lossy(&wire).contains(SECRET),
+            "tier {}: secret leaked over the wire",
+            shell.tier
+        );
+        assert!(!String::from_utf8_lossy(&shell.output()).contains(SECRET));
+        assert!(!pwned.exists(), "tier {}", shell.tier);
+
+        // Bridge locals never shadow user variables, and state follows commands.
+        shell.run("ZDECK_T_UNSET=now");
+        let states = vars(&mut shell, 42, &["ZDECK_T_UNSET", "v", "tb", "out"]);
+        assert_eq!(
+            states,
+            vec![
+                ("ZDECK_T_UNSET".to_owned(), VarStatus::Set),
+                ("v".to_owned(), VarStatus::Unset),
+                ("tb".to_owned(), VarStatus::Unset),
+                ("out".to_owned(), VarStatus::Unset),
+            ],
+            "tier {}",
+            shell.tier
+        );
+        // The prompt keeps working afterwards.
+        let (out, _) = shell.run_output("echo still-alive");
+        assert!(out.contains("still-alive"), "tier {}: {out:?}", shell.tier);
+    }
+}
+
+#[test]
+fn vars_caps_names_and_answers_an_empty_request() {
+    let (mut shell, _) = Shell::boot(None, no_user_files);
+    assert_eq!(vars(&mut shell, 1, &[]), Vec::new());
+    let many: Vec<String> = (0..20).map(|i| format!("ZDECK_T_{i}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let states = vars(&mut shell, 2, &many);
+    assert_eq!(states.len(), zdeck_shell::script::MAX_VARS);
+    assert!(states.iter().all(|(_, status)| *status == VarStatus::Unset));
 }

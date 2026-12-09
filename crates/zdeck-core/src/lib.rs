@@ -21,6 +21,7 @@ pub mod session;
 pub mod syntax;
 pub mod term;
 pub mod view;
+pub mod xray;
 
 pub use deck::Deck;
 pub use proto::*;

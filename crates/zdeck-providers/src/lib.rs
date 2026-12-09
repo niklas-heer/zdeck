@@ -9,6 +9,7 @@ pub mod fs;
 pub mod git;
 pub mod plugin;
 pub mod pool;
+pub mod xray;
 pub mod zoxide;
 
 use std::sync::Arc;

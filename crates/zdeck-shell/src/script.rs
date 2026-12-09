@@ -51,6 +51,11 @@ pub const USER_ZDOTDIR_ENV: &str = "ZDECK_USER_ZDOTDIR";
 /// [`crate::codec::MAX_FRAME_BYTES`].
 pub const MAX_COMMANDS: usize = 8192;
 
+/// Maximum number of names answered by one `vars` request.
+///
+/// Matches the host-side cap, [`zdeck_core::xray::MAX_VARS`].
+pub const MAX_VARS: usize = zdeck_core::xray::MAX_VARS;
+
 /// Configuration used to template the Zsh integration script.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptConfig {
@@ -160,7 +165,8 @@ fi
             .replace("@NONCE@", &zsh_quote(&config.nonce))
             .replace("@REQ_FIFO@", &zsh_quote(&config.req_fifo))
             .replace("@RSP_FIFO@", &zsh_quote(&config.rsp_fifo))
-            .replace("@MAX_COMMANDS@", &MAX_COMMANDS.to_string()),
+            .replace("@MAX_COMMANDS@", &MAX_COMMANDS.to_string())
+            .replace("@MAX_VARS@", &MAX_VARS.to_string()),
     );
     out
 }
@@ -412,17 +418,40 @@ __zdeck_history() {
   __zdeck_send history 0 "${(pj:\0:)out}"
 }
 
+# Reports whether each requested variable is set, empty, or unset, at most
+# @MAX_VARS@ names. Names are validated as identifiers first; nothing is
+# evaluated and no value ever leaves the shell. Locals carry the __zdeck_
+# prefix so they cannot shadow the user's variables.
+__zdeck_vars() {
+  emulate -L zsh
+  setopt extended_glob
+  local __zdeck_vn
+  local -a __zdeck_vout
+  for __zdeck_vn in ${(s: :)1}; do
+    (( $#__zdeck_vout >= @MAX_VARS@ )) && break
+    [[ $__zdeck_vn == [A-Za-z_][A-Za-z0-9_]# ]] || continue
+    if (( ! ${+parameters[$__zdeck_vn]} )); then
+      __zdeck_vout+=("$__zdeck_vn=unset")
+    elif [[ -z ${(P)__zdeck_vn} ]]; then
+      __zdeck_vout+=("$__zdeck_vn=empty")
+    else
+      __zdeck_vout+=("$__zdeck_vn=set")
+    fi
+  done
+  __zdeck_send vars $__zdeck_rid "${(pj:\n:)__zdeck_vout}"
+}
+
 __zdeck_rpc() {
   emulate -L zsh
-  local REPLY tb
+  local REPLY __zdeck_tb
   local -a reply
   __zdeck_read_req || return 0
   case $REPLY in
     sync)
-      tb=$BUFFER
+      __zdeck_tb=$BUFFER
       BUFFER=
       CURSOR=0
-      __zdeck_send sync $__zdeck_rid "$tb"
+      __zdeck_send sync $__zdeck_rid "$__zdeck_tb"
       ;;
     submit)
       BUFFER=${reply[1]-}
@@ -443,6 +472,9 @@ __zdeck_rpc() {
       ;;
     abort)
       zle send-break
+      ;;
+    vars)
+      __zdeck_vars "${reply[1]-}"
       ;;
   esac
   return 0
@@ -534,6 +566,27 @@ mod tests {
         assert!(rc.contains(r#""${(pj:\0:)av}" "${(pj:\0:)cm}""#));
         assert!(rc.contains("|${#commands}|$PATH\""));
         assert!(!rc.contains("@MAX_COMMANDS@"));
+    }
+
+    #[test]
+    fn vars_reports_existence_without_values() {
+        let rc = render_zshrc(&config());
+        assert!(rc.contains(r#"__zdeck_vars "${reply[1]-}""#));
+        assert!(rc.contains("[[ $__zdeck_vn == [A-Za-z_][A-Za-z0-9_]# ]] || continue"));
+        assert!(rc.contains("(( ! ${+parameters[$__zdeck_vn]} ))"));
+        assert!(rc.contains("[[ -z ${(P)__zdeck_vn} ]]"));
+        assert!(!rc.contains("@MAX_VARS@"));
+        // The handler never evaluates input.
+        let start = rc.find("__zdeck_vars() {").expect("vars handler");
+        let end = rc
+            .get(start..)
+            .and_then(|tail| tail.find("\n}\n"))
+            .expect("end");
+        let body = rc
+            .get(start..)
+            .and_then(|tail| tail.get(..end))
+            .expect("body");
+        assert!(!body.contains("eval"), "{body}");
     }
 
     #[test]

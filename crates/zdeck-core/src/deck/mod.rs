@@ -20,6 +20,7 @@ mod prompt;
 mod query;
 mod recall;
 mod render;
+mod xray;
 
 use std::collections::VecDeque;
 
@@ -37,6 +38,7 @@ use crate::recall::RecallState;
 use crate::session::{ColumnTracker, LocalHistory, Session};
 use crate::term::{PromptTextFilter, PtyScanner};
 use crate::view;
+use xray::XRayState;
 
 /// Query the outer terminal for the cursor position.
 const CURSOR_POSITION_REQUEST: &[u8] = b"\x1b[6n";
@@ -111,6 +113,8 @@ pub struct Deck {
     plugin_notices: Vec<String>,
     /// Working directory of the last [`Effect::SyncPlugins`].
     plugins_synced_cwd: Option<String>,
+    /// Advisory X-Ray risk diagnostics and live glob/variable previews.
+    xray: XRayState,
 }
 
 impl Deck {
@@ -161,6 +165,7 @@ impl Deck {
             pending_trust: Vec::new(),
             plugin_notices: Vec::new(),
             plugins_synced_cwd: None,
+            xray: XRayState::default(),
         }
     }
 

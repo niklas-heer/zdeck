@@ -1,8 +1,9 @@
-//! One-row status line: working directory and Git on the left, exit, duration and job badges on the right.
+//! One-row status line: working directory and Git on the left; risk, exit,
+//! duration, and job badges on the right.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use zdeck_core::{GitStatusInfo, Role, StatusView, StyledSpan};
+use zdeck_core::{GitStatusInfo, RiskSeverity, Role, StatusView, StyledSpan};
 
 use super::text::{draw_spans, fit_spans, span, spans_width};
 use crate::icons::Glyph;
@@ -76,10 +77,20 @@ fn push_git(git: &GitStatusInfo, branch_glyph: &str, out: &mut Vec<StyledSpan>) 
     }
 }
 
-/// Badges in priority order: the failing exit code matters most, then the
-/// plugin badge (pending repo plugin reviews), then duration, then jobs.
+/// Badges in priority order: an X-Ray risk pill, then the failing exit code,
+/// then the plugin badge (pending repo plugin reviews), then duration, then jobs.
+///
+/// The risk pill comes first so it survives narrow terminals and stays
+/// visible while `F1` hides the info panel.
 fn right_badges(status: &StatusView) -> Vec<StyledSpan> {
     let mut badges = Vec::new();
+    if let Some(severity) = status.risk {
+        let role = match severity {
+            RiskSeverity::Caution => Role::RiskCaution,
+            RiskSeverity::Danger => Role::RiskDanger,
+        };
+        badges.push(span(format!("[{}]", severity.badge()), role));
+    }
     if status.last_exit != 0 {
         let mut text = format!("✘ {}", status.last_exit);
         if let Some(signal) = &status.last_signal {

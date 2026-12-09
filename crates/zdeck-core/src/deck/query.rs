@@ -91,7 +91,10 @@ impl Deck {
                 self.info_data = key.zip(data);
                 self.redraw(effects);
             }
-            QueryData::GitStatus(_) | QueryData::Files { .. } | QueryData::Preview(_) => {}
+            QueryData::Preview(previews) => {
+                self.on_glob_previews(reply.generation, previews, effects);
+            }
+            QueryData::GitStatus(_) | QueryData::Files { .. } => {}
         }
     }
 
