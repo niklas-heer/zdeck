@@ -12,6 +12,7 @@
   <a href="#install-and-quickstart">Quickstart</a> ·
   <a href="#measured-performance">Performance</a> ·
   <a href="#what-you-get">Features</a> ·
+  <a href="docs/plugins.md">Plugins</a> ·
   <a href="#everyday-keys">Keys</a> ·
   <a href="#themes-and-settings">Themes &amp; Settings</a> ·
   <a href="docs/architecture.md">Architecture</a>
@@ -20,7 +21,7 @@
 ---
 
 <p align="center">
-  <img src="docs/assets/demo.gif" alt="Live zdeck v0.2 session showing command tags, grouped completions with the contextual info panel, Up-key history recall, Ctrl-T fuzzy file picker, F2 live theme switching, and Ctrl-R history search" width="90%">
+  <img src="docs/assets/demo.gif" alt="Live zdeck v0.4 session showing command tags, zero-config mise task completions, Alt-O output token picking, live Command X-Ray guardrails, grouped git completions with the info panel, Up-key history recall, Ctrl-T fuzzy file picker, F2 live theme switching, and Ctrl-R history search" width="90%">
 </p>
 
 ## Why zdeck
@@ -33,16 +34,16 @@ Most modern shells ask you to leave Zsh behind and rewrite your setup. Plain Zsh
 
 Every hot path runs in compiled Rust with zero async runtime overhead and lazy Zsh `compinit` (deferred until the first `compadd` completion). Measured on Linux `x86_64` with the stripped release binary:
 
-| Metric | zdeck v0.3 | Notes |
+| Metric | zdeck v0.4 | Notes |
 | --- | ---: | --- |
-| Cold boot to first prompt (Zsh) | **6.9 ms** | Median of 10 runs (6.4 ms min) with clean `.zshrc` |
-| Cold boot to first prompt (Bash 5.3) | **36.9 ms** | Median of 10 runs (35.0 ms min) with `--shell bash` |
-| Stripped binary size | **2.86 MiB** | 8× smaller than IRIS (22.72 MiB) |
-| Idle memory (RSS) | **5.40 MiB** | 4.4× less RAM than IRIS (23.59 MiB) |
-| Keystroke to ANSI frame | **64.4 µs** | 67.9 µs p95 (~15,000 FPS) |
-| Live command-validity highlight | **15.2 µs** | 15.6 µs p95 across 5,000 commands in `$PATH` |
-| History recall ranking (500 rows) | **86.5 µs** | 91.4 µs p95 (`Up` history mode) |
-| Fuzzy file search (20,000 files) | **1.95 ms** | 2.55 ms p95 multi-token `nucleo-matcher` refilter |
+| Cold boot to first prompt (Zsh) | **6.5 ms** | Median of 10 runs (6.1 ms min) with clean `.zshrc` |
+| Cold boot to first prompt (Bash 5.3) | **20.4 ms** | Median of 10 runs (19.8 ms min) with `--shell bash` |
+| Stripped binary size | **5.04 MiB** | Includes embedded Morrow v0.7.0 VM and 7 built-in completers |
+| Idle memory (RSS) | **6.30 MiB** | Measured after first Zsh prompt settles |
+| Keystroke to ANSI frame | **66.7 µs** | 86.0 µs p95 (~15,000 FPS) |
+| Live command-validity highlight | **15.1 µs** | 16.1 µs p95 across 5,000 commands in `$PATH` |
+| History recall ranking (500 rows) | **86.3 µs** | 101.2 µs p95 (`Up` history mode) |
+| Fuzzy file search (20,000 files) | **1.99 ms** | 2.31 ms p95 multi-token `nucleo-matcher` refilter |
 
 Run `mise run bench-check` to reproduce the microbenchmarks locally with automatic p95 budget checks.
 
@@ -89,6 +90,10 @@ Because `zdeck` sits cleanly between you and the shell's PTY, it keeps a bounded
 
 Press `Tab` to mark multiple tokens in source order and `Enter` to insert them as shell-quoted literal words at your cursor. Output capture strips ANSI escapes, skips secret-looking tokens (such as AWS keys, GitHub tokens, JWTs, PEM blocks, and `SECRET=...` assignments), and never writes to disk.
 
+<p align="center">
+  <img src="docs/assets/screenshot-output.png" alt="zdeck Alt-O output token picker showing extracted file locations, hex SHAs, IPs, and URLs with multi-select marks while filtering out secret tokens" width="90%">
+</p>
+
 ### Zero-config project task completers (built-in Morrow plugins)
 
 `zdeck` embeds [Morrow](https://github.com/morrow-lang/morrow) (`v0.7.0`), a tiny zero-dependency bytecode VM, and ships seven built-in project completers that compile lazily on first use with zero startup overhead:
@@ -102,6 +107,10 @@ Press `Tab` to mark multiple tokens in source order and `Enter` to insert them a
 
 Project file reads are strictly read-only, confined between your working directory and the enclosing Git repository root, open without following symlinks (`O_NOFOLLOW`), and deny secret files (`.env*`, `.git/**`, `.npmrc`, `.netrc`, keys, and shell history). Disable built-ins at any time with `[plugins] builtins = false`.
 
+<p align="center">
+  <img src="docs/assets/screenshot-project-tasks.png" alt="zdeck built-in mise completer showing project tasks and descriptions from mise.toml alongside the contextual info panel" width="90%">
+</p>
+
 ### Live Command X-Ray and advisory footgun guardrails
 
 While you type, `zdeck` runs a pure local analyzer over the entire command buffer (expanding aliases and unwrapping `sudo`/`doas`/`env`) and surfaces pre-flight checks in the info panel and status bar:
@@ -110,6 +119,10 @@ While you type, `zdeck` runs a pure local analyzer over the entire command buffe
 - **Approximate glob previews**: shows a bounded sample and count (`~14 files: build/a.tmp, ...`) for unquoted globs without invoking a shell or following symlinks.
 - **Live variable existence checks**: queries the active Zsh or Bash session to report whether `$VAR` is `set`, `empty`, or `unset` without ever evaluating expressions or transmitting values.
 
+<p align="center">
+  <img src="docs/assets/screenshot-xray.png" alt="zdeck Live Command X-Ray showing a DANGER badge, warning explanation, approximate glob preview, and unset variable pill for rm -rf" width="90%">
+</p>
+
 ### Sandboxed user and repository plugins (`zdeck plugins`)
 
 Write custom completers in typed `.mr` files (or configure `zdeck` with a pure `config.mr` file). Every plugin is typechecked, contract-verified, and statically capability-audited via `export_reaches` before executing a single instruction, and runs in cooperative fuel-bounded slices so new keystrokes preempt running scripts immediately:
@@ -117,6 +130,12 @@ Write custom completers in typed `.mr` files (or configure `zdeck` with a pure `
 - **Scaffold and test in seconds**: run `zdeck plugins new mytool`, then verify with `zdeck plugins check` and `zdeck plugins test` (including built-in mocked `test` blocks).
 - **Prompt-boundary hot reload**: edits to `$XDG_CONFIG_HOME/zdeck/plugins/*.mr` reload automatically on the next prompt; broken edits keep the previous working plugin alive and surface a notice.
 - **Trust-prompted repository plugins (`.zdeck/plugins/*.mr`)**: when a Git repository ships completers, `zdeck` never runs them automatically and never pops a modal that could steal typeahead `Enter`. Instead, a status badge (`1 repo plugin [Alt-P]`) lets you review each file's capabilities, declared `READS`, commands, and source SHA-256 hash, then choose `Deny`, `Allow this session`, or `Always allow this version`. Manage persisted decisions with `zdeck plugins trust list` and `zdeck plugins trust forget`.
+
+See [docs/plugins.md](docs/plugins.md) for the full authoring guide, host interface, and security model.
+
+<p align="center">
+  <img src="docs/assets/screenshot-repo-trust.png" alt="zdeck Alt-P non-modal repository plugin trust review showing declared capabilities, READS, commands, and SHA-256 hash with Deny selected by default" width="90%">
+</p>
 
 ### Ctrl-T fuzzy file picker and multi-token fuzzy search
 
@@ -328,17 +347,18 @@ Three verification suites guard every change across 14 formal invariants (I1–I
 
 | Crate | Role |
 | --- | --- |
-| `zdeck-core` | Pure sans-I/O state machine, editor, recall, fuzzy overlays, Zsh lexer/validity, and view model |
-| `zdeck-shell` | Headless ZLE `ZDOTDIR` bootstrap, close-on-exec FIFO RPC, `${(ko)commands}` bridge, and wire codec |
+| `zdeck-core` | Pure sans-I/O state machine, editor, recall, fuzzy overlays, output token capture, live X-Ray analyzer, lexer, and view model |
+| `zdeck-shell` | Zsh `ZDOTDIR` and tiered Bash `--rcfile` bootstraps, close-on-exec FIFO RPC (including `vars`), and wire codec |
 | `zdeck-pty` | Unix PTY host, idempotent raw-mode `TerminalGuard`, FIFOs, and OS signals |
 | `zdeck-tui` | Custom `DeckBackend`, inline presenter, 17 presets, Omarchy parser, contrast derivation, icons, and widgets |
-| `zdeck-providers` | Bounded streaming worker pool, Carapace, Cobra `__complete`, file walker, filesystem/`PATH`, Atuin, Zoxide, and Git |
+| `zdeck-providers` | Bounded worker pool, Morrow `v0.7.0` plugin runtime (built-ins, user, repo trust), X-Ray glob preview, Carapace, Cobra, Atuin, Zoxide, and Git |
 | `zdeck-sim` | Deterministic simulation harness (I1–I14), virtual terminal oracle, delta minimizer, soak, and benchmarks |
-| `zdeck-e2e` | Real-Zsh outer-PTY integration suite driving the compiled `zdeck` binary |
-| `zdeck-cli` | The `zdeck` binary: CLI flags, config loader, `toml_edit` writer, Omarchy watcher, `zdeck settings`, `zdeck doctor`, and reactor |
+| `zdeck-e2e` | Real-Zsh and real-Bash outer-PTY integration suite driving the compiled `zdeck` binary |
+| `zdeck-cli` | The `zdeck` binary: CLI flags, config loader, `toml_edit` writer, Omarchy & plugin watchers, `zdeck settings`, `zdeck plugins`, `zdeck doctor`, and reactor |
 
 ### Documentation
 
+- [docs/plugins.md](docs/plugins.md): built-in completers, authoring `.mr` plugins, hot reload, and `.zdeck/plugins` trust model
 - [docs/bash.md](docs/bash.md): tiered Bash 3.2–5.3+ support, macOS `/bin/bash`, and compatibility notes
 - [docs/architecture.md](docs/architecture.md): crate boundaries, Zsh/Bash bridge protocols, and rendering model
 - [docs/keybindings.md](docs/keybindings.md): complete key reference

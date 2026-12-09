@@ -14,11 +14,11 @@ The workspace has eight crates. The `zdeck-core` crate uses no other workspace c
 
 | Crate | Role | Depends on |
 | --- | --- | --- |
-| `zdeck-core` | Pure state machine: keymap, editor, completion ranking, syntax analysis, info panel, and the OSC 7734 parser. It never reads the clock, a PTY, or a process. | Nothing in the workspace |
+| `zdeck-core` | Pure state machine: keymap, editor, completion ranking, syntax and X-Ray analysis, bounded output capture, info panel, and the OSC 7734 parser. It never reads the clock, a PTY, or a process. | Nothing in the workspace |
 | `zdeck-shell` | Shell bootstrap: picks Zsh or Bash, writes the Zsh `ZDOTDIR` shim or the Bash `--rcfile` shim, creates the private runtime directory and FIFOs, encodes the request and response frames, and indexes `$PATH` for Bash. | `zdeck-core` |
 | `zdeck-pty` | OS primitives: spawns Zsh or Bash on a PTY, sets raw mode with an RAII guard, opens FIFOs, and handles signals. | `zdeck-core` |
 | `zdeck-tui` | Rendering: a Ratatui backend that writes bytes to any `Write`, an inline presenter, widgets, and color themes. | `zdeck-core` |
-| `zdeck-providers` | Bounded worker pool with cancellation, and adapters for Carapace, Atuin, Zoxide, Git, and the file system. | `zdeck-core` |
+| `zdeck-providers` | Bounded worker pool with cancellation, Morrow `v0.7.0` plugin runtime (built-ins, user, and trust-gated repo plugins), X-Ray glob preview, and adapters for Carapace, Cobra, Atuin, Zoxide, Git, and the file system. | `zdeck-core` |
 | `zdeck-sim` | Deterministic simulation testing (DST) harness. It also uses the `vt100` and `vte` parsers as oracles. | `zdeck-core`, `zdeck-tui` |
 | `zdeck-e2e` | End-to-end test kit. It starts the compiled `zdeck` binary and a real Zsh on an outer PTY. | Nothing in the workspace |
 | `zdeck-cli` | The `zdeck` binary: entrypoint, config file loader, `zdeck doctor`, and the runtime reactor. | All of the above except `zdeck-sim` and `zdeck-e2e` |
@@ -77,6 +77,8 @@ The request types are:
 | `Submit` | Put a command line into the buffer and run `accept-line`. |
 | `Complete` | Ask Zsh's `compadd` machinery for completions at a cursor position. |
 | `Names` | Fetch aliases, functions, builtins, and named directories. |
+| `History` | Seed recent history entries from the active shell. |
+| `Vars` | Check whether named shell variables are `set`, `empty`, or `unset` without sending values. |
 | `Abort` | Leave a secondary `PS2` continuation prompt. |
 
 Before each `end` marker, Zsh sends a shell state snapshot. It holds the prompt sequence number, the working directory, the last exit status, the pipeline statuses, the job count, and the virtual environment name. It also holds a stamp that changes when aliases or functions change.
@@ -171,11 +173,11 @@ Blocking reads stay on their own threads, so a slow provider or a slow PTY read 
 
 Each crate has unit and integration tests. Three suites go further:
 
-- **Deterministic simulation (`zdeck-sim`).** The harness runs the production `Deck` and presenter. It uses a virtual terminal, a fake Zsh actor, fake providers, and a seeded scheduler. One `u64` seed fixes every random choice: byte chunking, latency, and the workload. A failing seed can be replayed exactly. `minimize_steps` reduces a failing event sequence to a smaller one that still fails. The harness runs thirteen checks, labeled I1 through I13, over terminal state and keybinding behavior.
+- **Deterministic simulation (`zdeck-sim`).** The harness runs the production `Deck` and presenter. It uses a virtual terminal, a fake Zsh actor, fake providers, and a seeded scheduler. One `u64` seed fixes every random choice: byte chunking, latency, and the workload. A failing seed can be replayed exactly. `minimize_steps` reduces a failing event sequence to a smaller one that still fails. The harness runs fourteen checks, labeled I1 through I14, over terminal state and keybinding behavior.
 - **Virtual terminal oracle.** Every byte that `zdeck` writes goes through two independent parsers, `vt100` and `vte`. The oracle checks that the screen state matches the model.
 - **End-to-end (`zdeck-e2e`).** These tests start a real Zsh on an outer PTY and drive the `zdeck` binary with real keys.
 
-Run them with the commands in the [README](../README.md#verification).
+Run them with the commands in the [README](../README.md#development).
 
 ## Decisions
 
@@ -187,7 +189,10 @@ The `decisions/` directory holds the accepted architecture and tooling decisions
 - Rendering the inline UI through a custom `DeckBackend`.
 - Using dedicated OS threads without an async runtime.
 - Supporting tiered Bash 3.2 to 5.3 through one unified `eval` submit path.
+- Shipping zero-config built-in project completers as embedded Morrow plugins with confined file reads.
+- Keeping live command X-Ray strictly advisory so `Enter` is never blocked.
+- Gating `.zdeck/plugins/*.mr` repository plugins behind hash-pinned, non-modal trust review.
 
 ## Status
 
-The crates in the table above are implemented. The reactor in `zdeck-cli` connects the terminal, the PTY, and the state machine, so `zdeck` runs an interactive session. The end-to-end suite runs that session against a real Zsh. Known gap: `Ctrl-D` on an empty line does nothing. See [keybindings](keybindings.md#editing-text).
+All eight crates in the workspace are implemented and verified in CI on Linux (`x86_64`) and macOS (`arm64`) across unit, simulation, and real-shell end-to-end suites.

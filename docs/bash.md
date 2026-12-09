@@ -36,7 +36,7 @@ You can also switch the `Shell` setting in the Behavior section of `zdeck settin
 
 | Tier | Bash versions | What you get |
 | --- | --- | --- |
-| 1 | 3.2 to 4.2, including stock macOS `/bin/bash` | The full inline editor. Live command validity checks against an index of `$PATH` built by `zdeck`. Command tags and alias expansions. Live `COMPREPLY` completions from your Bash completion functions. Carapace, Cobra, Atuin, and Zoxide providers. `Up` History Recall. `Ctrl-T` fuzzy file picker, `Ctrl-R`, `Alt-C`, `F2`, `[abbr]` abbreviations, and `Alt-.`. No control file descriptors leak into child processes. Keys you type while a command runs are dropped safely. |
+| 1 | 3.2 to 4.2, including stock macOS `/bin/bash` | The full inline editor. Live command validity checks against an index of `$PATH` built by `zdeck`. Command tags and alias expansions. Live `COMPREPLY` completions from your Bash completion functions. Built-in Morrow project completers, user plugins, and trust-gated `.zdeck/plugins/*.mr` (`Alt-P`). Live Command X-Ray guardrails, glob previews, and shell variable existence checks. `Alt-O` / `Ctrl-O` output token picker. Carapace, Cobra, Atuin, and Zoxide providers. `Up` History Recall, `Ctrl-T` fuzzy file picker, `Ctrl-R`, `Alt-C`, `F2`, `[abbr]`, and `Alt-.`. No control file descriptors leak into child processes. Keys you type while a command runs are dropped safely. |
 | 2 | 4.3 and later | Typeahead recovery. Keys you type while a command runs come back into the editor, read through `READLINE_LINE`. |
 | 3 | 5.0 and later | Command durations with microsecond accuracy from `$EPOCHREALTIME`. Tiers 1 and 2 measure whole seconds. |
 | 4 | 5.1 and later | Native `PROMPT_COMMAND` array chaining. |

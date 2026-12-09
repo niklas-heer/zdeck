@@ -1,0 +1,123 @@
+# Plugins
+
+`zdeck` embeds the [Morrow](https://github.com/morrow-lang/morrow) bytecode VM (`v0.7.0`) to run typed completion plugins and optional pure config files. Every plugin is typechecked and statically capability-audited before a single instruction runs, and executes in fuel-bounded slices so new keystrokes interrupt it immediately.
+
+## Three plugin layers
+
+`zdeck` resolves completer plugins in three isolated layers, each with its own security policy:
+
+| Layer | Location | Enabled by default | How it loads |
+| --- | --- | --- | --- |
+| Built-ins | Embedded in the `zdeck` binary | Yes (`[plugins] builtins = true`) | Compiles lazily on first matching command |
+| User plugins | `$XDG_CONFIG_HOME/zdeck/plugins/*.mr` | Yes (`[plugins] enabled = true`) | Loads at startup and hot-reloads at prompt boundaries |
+| Repository plugins | `<repo>/.zdeck/plugins/*.mr` | Trust-gated per file hash | Discovers on `cd`; runs only after you approve it in `Alt-P` |
+
+Disable all plugins with `[plugins] enabled = false`, or disable only the built-ins with `[plugins] builtins = false`. See [Configuration](configuration.md#options) for fuel, memory, and capability settings.
+
+## Built-in project completers
+
+Seven project completers ship inside the `zdeck` binary and compile on demand, so they add zero startup time when unused:
+
+| Command | Reads | Completes |
+| --- | --- | --- |
+| `mise` | `mise.toml`, `.mise.toml` | Tasks and descriptions for `mise run`, `mise r`, `mise tasks run`, and shorthand `mise <task>` |
+| `just` | `justfile`, `Justfile`, `.justfile` | Recipes and doc comments |
+| `make` | `GNUmakefile`, `Makefile`, `makefile` | Non-special targets and `##` descriptions |
+| `npm`, `pnpm`, `bun`, `yarn` | `package.json` | Scripts with the script command shown as the description |
+| `cargo` | `Cargo.toml` | `--bin`, `-p` / `--package`, and `--features` (including workspace members) |
+| `docker compose`, `podman compose` | `compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml` | Service names for `up`, `down`, `logs`, `exec`, `restart`, `ps`, and related subcommands |
+| `ssh`, `scp`, `sftp` | `~/.ssh/config` (via `ssh_hosts`) | Literal `Host` aliases (never exposes private keys, usernames, or `ProxyCommand`) |
+
+### Project file confinement
+
+When a plugin calls `zdeck.read_project_file(name)`, the host enforces all of these rules before opening anything:
+
+- The plugin must declare `name` in `pub const READS: List<String>`.
+- `name` must be a clean relative path with no `..`, no leading `/`, and no hidden dot-directories.
+- The host searches upward from the current working directory and stops at the enclosing Git repository root (or at `$HOME` / current directory outside a repository).
+- Files are opened without following symlinks (`O_NOFOLLOW | O_NONBLOCK`) and capped in size.
+- Secret files (`.git/**`, `.env*`, `.envrc`, `.npmrc`, `.netrc`, `.pypirc`, `.pgpass`, `.vault-token`, `.kube/config`, `.aws/**`, `.ssh/**`, shell history, and private keys) are always denied.
+
+## Writing a user plugin
+
+Scaffold a starter plugin in `$XDG_CONFIG_HOME/zdeck/plugins/`:
+
+```sh
+zdeck plugins new deploy --commands deploy,ship
+```
+
+This creates `deploy.mr` with a working `complete` function and a `test` block that mocks host calls. Verify it with:
+
+```sh
+zdeck plugins check ~/.config/zdeck/plugins/deploy.mr
+zdeck plugins test ~/.config/zdeck/plugins/deploy.mr
+zdeck plugins list
+```
+
+### Host interface (`zdeck.mr`)
+
+Run `zdeck plugins iface` at any time to print the exact interface built into your `zdeck` binary. A completer imports `zdeck` and exports `complete`:
+
+```morrow
+import zdeck
+
+pub const COMMANDS: List<String> = ["deploy"]
+pub const READS: List<String> = ["deploy.toml"]
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    let branches = zdeck.git_branches(ctx.cwd)
+    branches
+        .filter(|b| b.starts_with(ctx.current))
+        .map(|b| zdeck.Candidate(
+            value: b,
+            description: Some("Git branch"),
+            kind: zdeck.Kind::Branch,
+            weight: 60,
+        ))
+}
+```
+
+Available host functions:
+
+- `zdeck.git_branches(cwd)`: local branches in the Git repo at the host query's directory.
+- `zdeck.git_remotes(cwd)`: configured remotes in that Git repo.
+- `zdeck.env(name)`: reads an environment variable only if `name` is listed in `[plugins] allow_env`.
+- `zdeck.read_project_file(name)`: reads a declared project file (opt-in for user plugins: add `"read_project_file"` to `[plugins] allow_capabilities` and list the file in `pub const READS`).
+- `zdeck.ssh_hosts()`: lists literal `Host` aliases from `~/.ssh/config` (opt-in for user plugins via `[plugins] allow_capabilities`).
+
+`zdeck` escapes inserted candidate values cleanly for the shell, so a plugin cannot inject commands or escape sequences into your prompt.
+
+### Hot reload
+
+When you save or edit a `.mr` file in your user plugin directory, `zdeck` detects the change and reloads the user layer at the next prompt boundary. Built-in completers and approved repository plugins stay untouched. If an edited file fails to compile or fails capability checks, `zdeck` keeps the previous working version loaded and reports the error in the status bar (`Alt-P` shows the message).
+
+## Trust-prompted repository plugins
+
+A Git repository can ship project-specific completers in `.zdeck/plugins/*.mr`.
+
+`zdeck` never runs repository plugins automatically and never pops up a modal dialog that could catch a stray `Enter` keystroke. Instead:
+
+1. When you enter a repository containing `.zdeck/plugins/*.mr`, `zdeck` reads each file once, hashes its bytes (SHA-256), typechecks it, and runs static capability analysis.
+2. Unapproved plugins show a passive badge in the status bar, such as `1 repo plugin [Alt-P]`.
+3. Press `Alt-P` to open the trust review overlay. Each entry displays its required capabilities, declared `READS`, routed `COMMANDS`, relative path, and short SHA-256 hash.
+4. Pick a decision (`Deny` is selected by default):
+   - **Deny**: keeps the plugin blocked and saves the denial for this file hash.
+   - **Allow this session**: loads the plugin for the current `zdeck` session only.
+   - **Always allow this version**: loads the plugin and saves the approval pinned to the repository, relative path, and exact SHA-256 hash.
+
+If the file changes in a later `git pull` or branch switch, its hash no longer matches and `zdeck` asks for review again before running the new version. Approved repository plugins are also bound to their repository root, so they never execute in another directory.
+
+### Managing persisted trust decisions
+
+Persisted decisions live in `$XDG_STATE_HOME/zdeck/trusted-plugins.json` (mode `0600`, written atomically under a file lock). Inspect or clear them from the CLI:
+
+```sh
+zdeck plugins trust list
+zdeck plugins trust list --json
+zdeck plugins trust forget deploy.mr
+zdeck plugins trust forget --all
+```
+
+## Pure Morrow configuration (`config.mr`)
+
+Instead of `config.toml`, you can place a pure Morrow config file at `$XDG_CONFIG_HOME/zdeck/config.mr` (or pass `--config path/to/config.mr`) exporting `pub fn config()`. `zdeck` statically verifies that `config.mr` reaches zero host capabilities before running it.
