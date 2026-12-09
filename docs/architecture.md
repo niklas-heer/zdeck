@@ -76,7 +76,7 @@ The request types are:
 | `Sync` | Return any text the user typed while a command ran. |
 | `Submit` | Put a command line into the buffer and run `accept-line`. |
 | `Complete` | Ask Zsh's `compadd` machinery for completions at a cursor position. |
-| `Names` | Fetch aliases, functions, builtins, and named directories. |
+| `Names` | Fetch aliases, functions, builtins, named directories, commands, and live `$PATH`. |
 | `History` | Seed recent history entries from the active shell. |
 | `Vars` | Check whether named shell variables are `set`, `empty`, or `unset` without sending values. |
 | `Abort` | Leave a secondary `PS2` continuation prompt. |
@@ -192,6 +192,7 @@ The `decisions/` directory holds the accepted architecture and tooling decisions
 - Shipping zero-config built-in project completers as embedded Morrow plugins with confined file reads.
 - Keeping live command X-Ray strictly advisory so `Enter` is never blocked.
 - Gating `.zdeck/plugins/*.mr` repository plugins behind hash-pinned, non-modal trust review.
+- Enriching command completions and the info panel from non-executing local sources (`apropos`/`whatis`, local `tldr`, live `$PATH` provenance, and shell builtin summaries).
 
 ## Status
 

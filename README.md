@@ -195,6 +195,7 @@ Run `zdeck doctor --shell bash` to inspect your installed Bash version, active t
 | --- | --- | --- |
 | `zsh` or `bash` | Yes (one) | Persistent shell, `.zshrc`/`.bashrc`, aliases, functions, `$PATH` commands, job control, and live `compadd`/`COMPREPLY` |
 | `carapace` | Optional | Subcommand, flag, and value completions with descriptions and usage info |
+| `apropos` / `tldr` | Optional | Disk-cached OS man-page summaries (`whatis`) and local `tldr`/`tealdeer` examples for thousands of installed commands |
 | Cobra CLIs | Optional | Binary-inspected, trust-checked `__complete` completions on explicit `Tab` |
 | `atuin` | Optional | Cross-session history search (`Ctrl-R`), recall enrichment (`Up`), relative ages, and cwd-aware ghost text |
 | `zoxide` | Optional | Frecency-ranked directory completions for `cd` and the `Alt-C` overlay |
@@ -317,6 +318,7 @@ show_info_panel = true
 output_capture = true
 guardrails = true
 xray_preview = true
+command_knowledge = true
 max_menu_rows = 8
 max_editor_lines = 8
 duration_threshold_ms = 2000
@@ -348,10 +350,10 @@ Three verification suites guard every change across 14 formal invariants (I1–I
 | Crate | Role |
 | --- | --- |
 | `zdeck-core` | Pure sans-I/O state machine, editor, recall, fuzzy overlays, output token capture, live X-Ray analyzer, lexer, and view model |
-| `zdeck-shell` | Zsh `ZDOTDIR` and tiered Bash `--rcfile` bootstraps, close-on-exec FIFO RPC (including `vars`), and wire codec |
+| `zdeck-shell` | Zsh `ZDOTDIR` and tiered Bash `--rcfile` bootstraps, close-on-exec FIFO RPC (`vars`, live `$PATH`), and wire codec |
 | `zdeck-pty` | Unix PTY host, idempotent raw-mode `TerminalGuard`, FIFOs, and OS signals |
 | `zdeck-tui` | Custom `DeckBackend`, inline presenter, 17 presets, Omarchy parser, contrast derivation, icons, and widgets |
-| `zdeck-providers` | Bounded worker pool, Morrow `v0.7.0` plugin runtime (built-ins, user, repo trust), X-Ray glob preview, Carapace, Cobra, Atuin, Zoxide, and Git |
+| `zdeck-providers` | Bounded worker pool, Morrow `v0.7.0` plugins, local command knowledge (`whatis`/`tldr`/provenance), X-Ray glob preview, Carapace, Cobra, Atuin, Zoxide, and Git |
 | `zdeck-sim` | Deterministic simulation harness (I1–I14), virtual terminal oracle, delta minimizer, soak, and benchmarks |
 | `zdeck-e2e` | Real-Zsh and real-Bash outer-PTY integration suite driving the compiled `zdeck` binary |
 | `zdeck-cli` | The `zdeck` binary: CLI flags, config loader, `toml_edit` writer, Omarchy & plugin watchers, `zdeck settings`, `zdeck plugins`, `zdeck doctor`, and reactor |

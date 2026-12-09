@@ -170,6 +170,6 @@ Each table supports `fg`, `bg`, `bold`, `dim`, `italic`, `underlined`, and `reve
 
 ## `zdeck doctor`
 
-Run `zdeck doctor` (or `zdeck doctor --json`) to inspect `zsh`, optional helpers (`carapace`, `atuin`, `zoxide`, `git`), terminal variables, Omarchy theme detection, active config path, and effective settings (`theme`, `up_key_mode`, `icons`, `cobra_complete`, `[abbr]` count).
+Run `zdeck doctor` (or `zdeck doctor --json`) to inspect `zsh`, optional helpers (`carapace`, `atuin`, `zoxide`, `git`), local command knowledge (`apropos` cache and local `tldr` pages), terminal variables, Omarchy theme detection, active config path, and effective settings (`theme`, `up_key_mode`, `icons`, `cobra_complete`, `[abbr]` count).
 
 Run `zdeck doctor --shell bash` (or `--shell <path>`) to inspect a Bash executable instead. The report shows the detected Bash version, its feature tier, and which features a newer Bash would unlock. See [Bash](bash.md#check-your-setup).
