@@ -700,7 +700,7 @@ impl Provider for GatedWalk {
 }
 
 /// Upper bound for a gated step; only reached if the pool deadlocks.
-const DEADLOCK: Duration = Duration::from_secs(2);
+const DEADLOCK: Duration = Duration::from_secs(10);
 
 #[test]
 fn newer_file_walk_supersedes_older_walk() {

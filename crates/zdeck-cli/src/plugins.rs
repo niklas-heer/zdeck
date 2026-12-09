@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde::Serialize;
+use zdeck_core::TrustDecision;
 use zdeck_providers::plugin::{
-    PluginConfig, PluginLoadError, PluginProvider, ZDECK_INTERFACE,
+    PluginConfig, PluginLoadError, PluginProvider, TrustStore, ZDECK_INTERFACE,
     check_plugin_source_with_origin, plugin_module_name, test_plugin_source_with_origin,
 };
 
@@ -65,6 +66,26 @@ pub enum PluginsCommand {
         /// Optional explicit config file path.
         config_path: Option<PathBuf>,
     },
+    /// Inspect or forget persisted repository plugin trust decisions.
+    Trust {
+        /// Action: `List` or `Forget`.
+        action: TrustSubcommand,
+    },
+}
+
+/// Action for `zdeck plugins trust`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustSubcommand {
+    /// Print all persisted trust decisions.
+    List {
+        /// Emit JSON output.
+        json: bool,
+    },
+    /// Remove persisted decisions matching `filter` (`None` removes all).
+    Forget {
+        /// Optional substring or hash prefix filter (`None` for `--all`).
+        filter: Option<String>,
+    },
 }
 
 /// Executes a `zdeck plugins` subcommand and returns the process exit code.
@@ -104,6 +125,72 @@ pub fn run(command: &PluginsCommand) -> ExitCode {
             let cfg = load_plugin_config(config_path.as_deref());
             run_new(name, dir.as_deref(), commands, *force, &cfg)
         }
+        PluginsCommand::Trust { action } => run_trust(action),
+    }
+}
+
+#[derive(Serialize)]
+struct TrustEntryJson {
+    git_common_dir: String,
+    rel_path: String,
+    source_sha256: String,
+    decision: &'static str,
+}
+
+fn run_trust(action: &TrustSubcommand) -> ExitCode {
+    let mut store = TrustStore::open_default();
+    match action {
+        TrustSubcommand::List { json } => {
+            let entries = store.list_persisted();
+            if *json {
+                let rows: Vec<TrustEntryJson> = entries
+                    .into_iter()
+                    .map(|(key, decision)| TrustEntryJson {
+                        git_common_dir: key.git_common_dir,
+                        rel_path: key.rel_path,
+                        source_sha256: key.source_sha256,
+                        decision: match decision {
+                            TrustDecision::AllowAlways => "allow_always",
+                            TrustDecision::AllowSession => "allow_session",
+                            TrustDecision::Deny => "deny",
+                        },
+                    })
+                    .collect();
+                match serde_json::to_string_pretty(&rows) {
+                    Ok(text) => println!("{text}"),
+                    Err(err) => {
+                        eprintln!("zdeck plugins trust: {err}");
+                        return ExitCode::from(CHECK_FAILURE);
+                    }
+                }
+            } else if entries.is_empty() {
+                println!("no persisted repository plugin trust decisions");
+            } else {
+                for (key, decision) in entries {
+                    let label = match decision {
+                        TrustDecision::AllowAlways => "allow",
+                        TrustDecision::AllowSession => "session",
+                        TrustDecision::Deny => "deny",
+                    };
+                    let short = key.source_sha256.get(..12).unwrap_or(&key.source_sha256);
+                    println!(
+                        "{label:<6} {short}  {}  ({})",
+                        key.rel_path, key.git_common_dir
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        TrustSubcommand::Forget { filter } => match store.forget(filter.as_deref()) {
+            Ok(removed) => {
+                println!("forgot {removed} trust decision(s)");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("zdeck plugins trust forget: {err}");
+                ExitCode::from(CHECK_FAILURE)
+            }
+        },
     }
 }
 

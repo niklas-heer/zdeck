@@ -26,12 +26,13 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use morrow::sha256::sha256_hex;
-use rustix::fs::{Mode, OFlags};
+use rustix::fs::{Dir, Mode, OFlags, openat};
 use zdeck_core::{PendingTrustPlugin, PluginStatus, TrustDecision};
 
 use super::capabilities::CapabilityPolicy;
@@ -47,6 +48,18 @@ pub const MAX_REPO_PLUGIN_BYTES: u64 = 65_536;
 
 /// Most repository plugins considered per repository.
 pub const MAX_REPO_PLUGINS: usize = 16;
+
+/// Most directory entries inspected in `<repo>/.zdeck/plugins`.
+const MAX_SCAN_ENTRIES: usize = 64;
+
+/// Most scan issues reported per repository.
+const MAX_SCAN_ISSUES: usize = 16;
+
+/// Most commands declared by a single repository plugin.
+const MAX_REPO_COMMANDS: usize = 16;
+
+/// Longest command name accepted from a repository plugin.
+const MAX_COMMAND_LEN: usize = 64;
 
 /// Largest `.git` or `commondir` pointer file read during discovery.
 const MAX_GIT_POINTER_BYTES: u64 = 4096;
@@ -202,54 +215,109 @@ fn has_extension(name: &str, ext: &str) -> bool {
         .is_some_and(|found| found.eq_ignore_ascii_case(ext))
 }
 
-/// Scans `<root>/.zdeck/plugins` for repository plugins, reading each accepted
-/// file exactly once.
+/// Opens a single owned subdirectory relative to `parent` with `O_DIRECTORY | O_NOFOLLOW`.
+fn open_pinned_subdir(
+    parent: &rustix::fd::OwnedFd,
+    name: &str,
+    label: &str,
+    uid: u32,
+    scan: &mut RepoScan,
+) -> Option<rustix::fd::OwnedFd> {
+    let fd = match openat(
+        parent.as_fd(),
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return None,
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+            scan.issues.push(RepoScanIssue {
+                rel_path: label.to_owned(),
+                reason: String::from("must be a real directory, not a symlink"),
+            });
+            return None;
+        }
+        Err(err) => {
+            scan.issues.push(RepoScanIssue {
+                rel_path: label.to_owned(),
+                reason: io::Error::from(err).to_string(),
+            });
+            return None;
+        }
+    };
+    if rustix::fs::fstat(&fd).map_or(true, |st| st.st_uid != uid) {
+        scan.issues.push(RepoScanIssue {
+            rel_path: label.to_owned(),
+            reason: String::from("not owned by the current user"),
+        });
+        return None;
+    }
+    Some(fd)
+}
+
+/// Scans `<root>/.zdeck/plugins` for repository plugins via pinned descriptors.
+///
+/// Opens `.zdeck` and `.zdeck/plugins` with `O_DIRECTORY | O_NOFOLLOW` and reads
+/// each `.mr` file via `openat` relative to the pinned directory descriptor.
 #[must_use]
 pub fn scan_repo_plugins(root: &Path) -> RepoScan {
     let mut scan = RepoScan::default();
-    let zdeck_dir = root.join(".zdeck");
-    let plugins_dir = root.join(REPO_PLUGIN_DIR);
-    for (dir, label) in [(&zdeck_dir, ".zdeck"), (&plugins_dir, REPO_PLUGIN_DIR)] {
-        match fs::symlink_metadata(dir) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return scan,
-            Err(err) => {
-                scan.issues.push(RepoScanIssue {
-                    rel_path: label.to_owned(),
-                    reason: err.to_string(),
-                });
-                return scan;
-            }
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                scan.issues.push(RepoScanIssue {
-                    rel_path: label.to_owned(),
-                    reason: String::from("must be a real directory, not a symlink"),
-                });
-                return scan;
-            }
-            Ok(_) => {}
-        }
-    }
-    let Ok(entries) = fs::read_dir(&plugins_dir) else {
+    let uid = euid();
+    let Ok(root_fd) = rustix::fs::open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return scan;
+    };
+    let Some(zdeck_fd) = open_pinned_subdir(&root_fd, ".zdeck", ".zdeck", uid, &mut scan) else {
+        return scan;
+    };
+    let Some(plugins_fd) =
+        open_pinned_subdir(&zdeck_fd, "plugins", REPO_PLUGIN_DIR, uid, &mut scan)
+    else {
+        return scan;
+    };
+    let Ok(dir_iter) = Dir::read_from(&plugins_fd) else {
         return scan;
     };
     let mut names: Vec<String> = Vec::new();
-    for entry in entries.filter_map(Result::ok) {
-        let raw = entry.file_name();
-        let Some(name) = raw.to_str() else {
-            scan.issues.push(RepoScanIssue {
-                rel_path: format!(
-                    "{REPO_PLUGIN_DIR}/{}",
-                    sanitize_display(&raw.to_string_lossy())
-                ),
-                reason: String::from("file name is not valid UTF-8"),
-            });
+    let mut seen_entries: usize = 0;
+    for entry in dir_iter.flatten() {
+        let raw_bytes = entry.file_name().to_bytes();
+        if raw_bytes == b"." || raw_bytes == b".." {
+            continue;
+        }
+        seen_entries = seen_entries.saturating_add(1);
+        if seen_entries > MAX_SCAN_ENTRIES {
+            if scan.issues.len() < MAX_SCAN_ISSUES {
+                scan.issues.push(RepoScanIssue {
+                    rel_path: String::from(REPO_PLUGIN_DIR),
+                    reason: format!("directory has more than {MAX_SCAN_ENTRIES} entries"),
+                });
+            }
+            break;
+        }
+        let Ok(name) = std::str::from_utf8(raw_bytes) else {
+            if scan.issues.len() < MAX_SCAN_ISSUES {
+                scan.issues.push(RepoScanIssue {
+                    rel_path: format!(
+                        "{REPO_PLUGIN_DIR}/{}",
+                        sanitize_display(&String::from_utf8_lossy(raw_bytes))
+                    ),
+                    reason: String::from("file name is not valid UTF-8"),
+                });
+            }
             continue;
         };
         if has_extension(name, "mrb") {
-            scan.issues.push(RepoScanIssue {
-                rel_path: format!("{REPO_PLUGIN_DIR}/{}", sanitize_display(name)),
-                reason: String::from("bytecode plugins are not allowed in repositories"),
-            });
+            if scan.issues.len() < MAX_SCAN_ISSUES {
+                scan.issues.push(RepoScanIssue {
+                    rel_path: format!("{REPO_PLUGIN_DIR}/{}", sanitize_display(name)),
+                    reason: String::from("bytecode plugins are not allowed in repositories"),
+                });
+            }
         } else if has_extension(name, "mr") {
             names.push(name.to_owned());
         }
@@ -258,13 +326,15 @@ pub fn scan_repo_plugins(root: &Path) -> RepoScan {
     for (index, name) in names.into_iter().enumerate() {
         let rel_path = format!("{REPO_PLUGIN_DIR}/{name}");
         if index >= MAX_REPO_PLUGINS {
-            scan.issues.push(RepoScanIssue {
-                rel_path: sanitize_display(&rel_path),
-                reason: format!("more than {MAX_REPO_PLUGINS} repository plugins"),
-            });
+            if scan.issues.len() < MAX_SCAN_ISSUES {
+                scan.issues.push(RepoScanIssue {
+                    rel_path: sanitize_display(&rel_path),
+                    reason: format!("more than {MAX_REPO_PLUGINS} repository plugins"),
+                });
+            }
             continue;
         }
-        match read_regular_nofollow(&plugins_dir.join(&name), MAX_REPO_PLUGIN_BYTES, true) {
+        match read_regular_nofollow_at(&plugins_fd, &name, MAX_REPO_PLUGIN_BYTES, true) {
             Ok(bytes) => {
                 let source_sha256 = sha256_hex(&bytes);
                 scan.files.push(RepoPluginSource {
@@ -273,13 +343,103 @@ pub fn scan_repo_plugins(root: &Path) -> RepoScan {
                     source_sha256,
                 });
             }
-            Err(reason) => scan.issues.push(RepoScanIssue {
-                rel_path: sanitize_display(&rel_path),
-                reason,
-            }),
+            Err(reason) => {
+                if scan.issues.len() < MAX_SCAN_ISSUES {
+                    scan.issues.push(RepoScanIssue {
+                        rel_path: sanitize_display(&rel_path),
+                        reason,
+                    });
+                }
+            }
         }
     }
     scan
+}
+
+/// Reads at most `cap` bytes from a regular file opened via `openat` relative
+/// to `dir_fd` with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
+fn read_regular_nofollow_at(
+    dir_fd: &rustix::fd::OwnedFd,
+    name: &str,
+    cap: u64,
+    require_owner: bool,
+) -> Result<Vec<u8>, String> {
+    let fd = openat(
+        dir_fd.as_fd(),
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|err| match err {
+        rustix::io::Errno::LOOP => String::from("symlinks are not allowed"),
+        other => io::Error::from(other).to_string(),
+    })?;
+    let file = File::from(fd);
+    let meta = file.metadata().map_err(|err| err.to_string())?;
+    if !meta.is_file() {
+        return Err(String::from("not a regular file"));
+    }
+    if require_owner && meta.uid() != euid() {
+        return Err(String::from("not owned by the current user"));
+    }
+    if meta.len() > cap {
+        return Err(format!("larger than {cap} bytes"));
+    }
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    if u64::try_from(bytes.len()).map_or(true, |len| len > cap) {
+        return Err(format!("larger than {cap} bytes"));
+    }
+    Ok(bytes)
+}
+
+/// Immutable snapshot of approved repository plugins bound to their repository root.
+#[derive(Debug, Clone)]
+pub struct RepoSnapshot {
+    /// Repository root these plugins belong to (`None` when empty).
+    pub repo_root: Option<PathBuf>,
+    /// Approved plugins for `repo_root`.
+    pub plugins: Arc<[Arc<LoadedPlugin>]>,
+}
+
+impl Default for RepoSnapshot {
+    fn default() -> Self {
+        Self {
+            repo_root: None,
+            plugins: Arc::from(Vec::new()),
+        }
+    }
+}
+
+impl RepoSnapshot {
+    /// Returns `true` when `cwd` lies inside the repository this snapshot belongs to,
+    /// preventing approved plugins from one repository from ever running against
+    /// another repository during an asynchronous directory switch.
+    #[must_use]
+    pub fn matches_cwd(&self, cwd: &str) -> bool {
+        let Some(root) = self.repo_root.as_deref() else {
+            return false;
+        };
+        let path = Path::new(cwd);
+        if path.starts_with(root) {
+            return true;
+        }
+        fs::canonicalize(path).is_ok_and(|canon| canon.starts_with(root))
+    }
+
+    /// Returns `true` when no approved plugins are present.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.plugins.is_empty()
+    }
+
+    /// Number of approved plugins.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.plugins.len()
+    }
 }
 
 /// Lock-protected snapshot of approved repository plugins, shared between the
@@ -288,7 +448,7 @@ pub fn scan_repo_plugins(root: &Path) -> RepoScan {
 #[derive(Debug)]
 pub struct RepoLayer {
     policy: CapabilityPolicy,
-    plugins: RwLock<Arc<[Arc<LoadedPlugin>]>>,
+    state: RwLock<RepoSnapshot>,
 }
 
 impl Default for RepoLayer {
@@ -304,7 +464,7 @@ impl RepoLayer {
     pub fn new(policy: &CapabilityPolicy) -> Self {
         Self {
             policy: clamp_to_ceiling(policy),
-            plugins: RwLock::new(Arc::from(Vec::new())),
+            state: RwLock::new(RepoSnapshot::default()),
         }
     }
 
@@ -314,15 +474,22 @@ impl RepoLayer {
         &self.policy
     }
 
-    /// Returns the current approved plugin set.
+    /// Returns the current approved plugin snapshot bound to its repository root.
     #[must_use]
-    pub fn snapshot(&self) -> Arc<[Arc<LoadedPlugin>]> {
-        Arc::clone(&self.plugins.read().unwrap_or_else(PoisonError::into_inner))
+    pub fn snapshot(&self) -> RepoSnapshot {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
-    /// Atomically replaces the approved plugin set.
-    pub fn replace(&self, plugins: Vec<Arc<LoadedPlugin>>) {
-        *self.plugins.write().unwrap_or_else(PoisonError::into_inner) = plugins.into();
+    /// Atomically replaces the approved plugin set and its owning repository root.
+    pub fn replace(&self, repo_root: Option<PathBuf>, plugins: Vec<Arc<LoadedPlugin>>) {
+        let root = if plugins.is_empty() { None } else { repo_root };
+        *self.state.write().unwrap_or_else(PoisonError::into_inner) = RepoSnapshot {
+            repo_root: root,
+            plugins: plugins.into(),
+        };
     }
 
     /// Number of approved plugins.
@@ -516,7 +683,7 @@ impl RepoPluginManager {
                         active.insert(id, existing);
                         continue;
                     }
-                    match self.compile(&repo, &file) {
+                    match self.compile(&repo, &file, true) {
                         Ok(plugin) => {
                             active.insert(id, Arc::new(plugin));
                         }
@@ -528,7 +695,8 @@ impl RepoPluginManager {
                         pending.insert(id, existing);
                         continue;
                     }
-                    match self.compile(&repo, &file) {
+                    // Do not write bytecode caches for unapproved plugins.
+                    match self.compile(&repo, &file, false) {
                         Ok(plugin) => {
                             let summary = pending_summary(&id, &repo, &file, &plugin);
                             pending.insert(
@@ -576,6 +744,14 @@ impl RepoPluginManager {
             decision,
             TrustDecision::AllowSession | TrustDecision::AllowAlways
         ) {
+            if decision == TrustDecision::AllowAlways
+                && let Some(dir) = self.cache_dir.as_ref()
+            {
+                let cache_file = dir
+                    .join("repo")
+                    .join(format!("{}.mrbc", entry.key.source_sha256));
+                entry.plugin.write_cache(&cache_file);
+            }
             self.active.insert(id.to_owned(), entry.plugin);
         }
         self.publish();
@@ -598,7 +774,12 @@ impl RepoPluginManager {
     }
 
     fn publish(&self) {
-        self.layer.replace(self.active.values().cloned().collect());
+        let root = self
+            .repo
+            .as_ref()
+            .map(|loc| fs::canonicalize(&loc.root).unwrap_or_else(|_| loc.root.clone()));
+        self.layer
+            .replace(root, self.active.values().cloned().collect());
     }
 
     /// Compiles the in-memory source under the repository ceiling.
@@ -606,15 +787,20 @@ impl RepoPluginManager {
         &self,
         repo: &RepoLocation,
         file: &RepoPluginSource,
+        use_cache: bool,
     ) -> Result<LoadedPlugin, String> {
         let source = std::str::from_utf8(&file.bytes)
             .map_err(|_| String::from("source is not valid UTF-8"))?;
         let name = plugin_module_name(Path::new(&file.rel_path));
         let origin = repo.root.join(&file.rel_path);
-        let cache_file = self.cache_dir.as_ref().map(|dir| {
-            dir.join("repo")
-                .join(format!("{}.mrbc", file.source_sha256))
-        });
+        let cache_file = if use_cache {
+            self.cache_dir.as_ref().map(|dir| {
+                dir.join("repo")
+                    .join(format!("{}.mrbc", file.source_sha256))
+            })
+        } else {
+            None
+        };
         let plugin = LoadedPlugin::from_source_cached(
             name,
             source,
@@ -624,13 +810,31 @@ impl RepoPluginManager {
             &self.limits,
         )
         .map_err(|err| first_line(&err.human_message()))?;
-        if plugin.commands().is_none_or(<[_]>::is_empty) {
+        let Some(commands) = plugin.commands() else {
             return Err(String::from(
                 "repository plugins must declare a non-empty `pub const COMMANDS`",
+            ));
+        };
+        if commands.is_empty() || commands.len() > MAX_REPO_COMMANDS {
+            return Err(format!(
+                "repository plugins must declare 1..={MAX_REPO_COMMANDS} `COMMANDS`"
+            ));
+        }
+        if commands.iter().any(|cmd| !is_valid_repo_command(cmd)) {
+            return Err(String::from(
+                "repository `COMMANDS` entries must be ASCII command names ([A-Za-z0-9._+:-])",
             ));
         }
         Ok(plugin)
     }
+}
+
+fn is_valid_repo_command(cmd: &str) -> bool {
+    !cmd.is_empty()
+        && cmd.len() <= MAX_COMMAND_LEN
+        && cmd
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b':' | b'-'))
 }
 
 fn first_line(text: &str) -> String {

@@ -187,6 +187,7 @@ pub struct LoadedPlugin {
     name: String,
     path: Option<PathBuf>,
     sources: Option<SourceSet>,
+    source_fingerprint: Option<[u8; 32]>,
     from_cache: bool,
     audit: PluginAudit,
     instance: Instance<()>,
@@ -220,7 +221,7 @@ impl LoadedPlugin {
         let name = name.into();
         let (program, sources) =
             compile_plugin_source(&name, source, None, &limits.compile, false)?;
-        Self::from_program(name, None, Some(sources), false, &program, policy)
+        Self::from_program(name, None, Some(sources), None, false, &program, policy)
     }
 
     /// Loads, validates, audits, and links a precompiled `.mrb` bytecode plugin.
@@ -236,7 +237,7 @@ impl LoadedPlugin {
         let name = name.into();
         let program =
             load_program(bytes).map_err(|err| PluginLoadError::Decode(err.to_string()))?;
-        Self::from_program(name, None, None, false, &program, policy)
+        Self::from_program(name, None, None, None, false, &program, policy)
     }
 
     /// Loads a `.mr` or `.mrb` plugin file from disk without disk caching.
@@ -327,7 +328,15 @@ impl LoadedPlugin {
             && let Ok(bytes) = fs::read(cached_file)
             && let Ok(program) = CacheEnvelope::decode(&bytes, fingerprint)
         {
-            return Self::from_program(name, origin, Some(sources), true, &program, policy);
+            return Self::from_program(
+                name,
+                origin,
+                Some(sources),
+                Some(fingerprint),
+                true,
+                &program,
+                policy,
+            );
         }
         let options = CompileOptions {
             limits: limits.compile,
@@ -339,6 +348,7 @@ impl LoadedPlugin {
             name,
             origin,
             Some(compiled_sources),
+            Some(fingerprint),
             false,
             &program,
             policy,
@@ -350,10 +360,20 @@ impl LoadedPlugin {
         Ok(loaded)
     }
 
+    /// Writes a fingerprinted `CacheEnvelope` for this plugin to `cache_file`,
+    /// if the plugin was compiled from `.mr` source.
+    pub fn write_cache(&self, cache_file: &Path) {
+        if let Some(fingerprint) = self.source_fingerprint {
+            let encoded = CacheEnvelope::encode(self.instance.program(), fingerprint);
+            write_cache_atomic(cache_file, &encoded);
+        }
+    }
+
     fn from_program(
         name: String,
         path: Option<PathBuf>,
         sources: Option<SourceSet>,
+        source_fingerprint: Option<[u8; 32]>,
         from_cache: bool,
         program: &Arc<Program>,
         policy: &CapabilityPolicy,
@@ -369,6 +389,7 @@ impl LoadedPlugin {
             name,
             path,
             sources,
+            source_fingerprint,
             from_cache,
             audit,
             instance,

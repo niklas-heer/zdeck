@@ -210,8 +210,8 @@ __zdeck_read_req() {
   local header len chunk field
   local -a parts
   local -i n i
-  reply=()
-  REPLY=
+  __zdeck_req_fields=()
+  __zdeck_req_kind=
   IFS= read -r -t 1 -u $__zdeck_req header || return 1
   parts=(${(s: :)header})
   (( $#parts == 3 )) || return 1
@@ -229,9 +229,9 @@ __zdeck_read_req() {
     chunk=
     sysread -t 1 -s 1 -i $__zdeck_req chunk || return 1
     [[ $chunk == $'\n' ]] || return 1
-    reply+=("$field")
+    __zdeck_req_fields+=("$field")
   done
-  REPLY=$parts[1]
+  __zdeck_req_kind=$parts[1]
   __zdeck_rid=$parts[2]
 }
 
@@ -424,18 +424,24 @@ __zdeck_history() {
 # prefix so they cannot shadow the user's variables.
 __zdeck_vars() {
   emulate -L zsh
-  setopt extended_glob
-  local __zdeck_vn
+  setopt localoptions noxtrace extended_glob
+  local __zdeck_vn __zdeck_vtype
   local -a __zdeck_vout
   for __zdeck_vn in ${(s: :)1}; do
     (( $#__zdeck_vout >= @MAX_VARS@ )) && break
     [[ $__zdeck_vn == [A-Za-z_][A-Za-z0-9_]# ]] || continue
+    [[ $__zdeck_vn == __zdeck_* ]] && continue
     if (( ! ${+parameters[$__zdeck_vn]} )); then
       __zdeck_vout+=("$__zdeck_vn=unset")
-    elif [[ -z ${(P)__zdeck_vn} ]]; then
-      __zdeck_vout+=("$__zdeck_vn=empty")
     else
-      __zdeck_vout+=("$__zdeck_vn=set")
+      __zdeck_vtype=${parameters[$__zdeck_vn]-}
+      if [[ $__zdeck_vtype == *special* ]]; then
+        __zdeck_vout+=("$__zdeck_vn=set")
+      elif [[ -z ${(P)__zdeck_vn} ]]; then
+        __zdeck_vout+=("$__zdeck_vn=empty")
+      else
+        __zdeck_vout+=("$__zdeck_vn=set")
+      fi
     fi
   done
   __zdeck_send vars $__zdeck_rid "${(pj:\n:)__zdeck_vout}"
@@ -443,10 +449,11 @@ __zdeck_vars() {
 
 __zdeck_rpc() {
   emulate -L zsh
-  local REPLY __zdeck_tb
-  local -a reply
+  setopt localoptions noxtrace
+  local __zdeck_req_kind __zdeck_tb
+  local -a __zdeck_req_fields
   __zdeck_read_req || return 0
-  case $REPLY in
+  case $__zdeck_req_kind in
     sync)
       __zdeck_tb=$BUFFER
       BUFFER=
@@ -454,27 +461,27 @@ __zdeck_rpc() {
       __zdeck_send sync $__zdeck_rid "$__zdeck_tb"
       ;;
     submit)
-      BUFFER=${reply[1]-}
+      BUFFER=${__zdeck_req_fields[1]-}
       CURSOR=${#BUFFER}
       __zdeck_osc accept
       zle .accept-line
       ;;
     complete)
-      (( $#reply == 2 )) || return 0
-      [[ ${reply[2]} == <-> ]] || return 0
-      __zdeck_complete "${reply[1]}" "${reply[2]}"
+      (( $#__zdeck_req_fields == 2 )) || return 0
+      [[ ${__zdeck_req_fields[2]} == <-> ]] || return 0
+      __zdeck_complete "${__zdeck_req_fields[1]}" "${__zdeck_req_fields[2]}"
       ;;
     names)
       __zdeck_names
       ;;
     history)
-      __zdeck_history "${reply[1]-}"
+      __zdeck_history "${__zdeck_req_fields[1]-}"
       ;;
     abort)
       zle send-break
       ;;
     vars)
-      __zdeck_vars "${reply[1]-}"
+      __zdeck_vars "${__zdeck_req_fields[1]-}"
       ;;
   esac
   return 0

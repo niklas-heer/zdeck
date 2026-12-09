@@ -60,7 +60,12 @@ impl Deck {
         }
         let mut overlay = OverlayState::trust(&self.pending_trust);
         if self.pending_trust.is_empty() {
-            overlay.set_empty_hint(Some(NO_PENDING_HINT.to_owned()));
+            let hint = if self.plugin_notices.is_empty() {
+                NO_PENDING_HINT.to_owned()
+            } else {
+                self.plugin_notices.join(" · ")
+            };
+            overlay.set_empty_hint(Some(hint));
         }
         self.overlay = Some(overlay);
         self.bump_generation(effects);
@@ -88,7 +93,7 @@ impl Deck {
         let notices = self.plugin_notices.len();
         (notices > 0).then(|| {
             let plural = if notices == 1 { "" } else { "s" };
-            format!("{notices} plugin notice{plural}")
+            format!("{notices} plugin notice{plural} [Alt-P]")
         })
     }
 }

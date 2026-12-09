@@ -17,7 +17,7 @@ use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, openat, statat};
@@ -128,10 +128,13 @@ pub fn validate_project_file_name(name: &str) -> Option<Vec<&str>> {
     if components.len() > MAX_PROJECT_FILE_DEPTH {
         return None;
     }
-    for component in &components {
+    for (idx, component) in components.iter().enumerate() {
+        let is_intermediate_dotdir =
+            idx.saturating_add(1) < components.len() && component.starts_with('.');
         if component.is_empty()
             || *component == "."
             || *component == ".."
+            || is_intermediate_dotdir
             || is_denied_component(component)
         {
             return None;
@@ -151,11 +154,20 @@ pub fn is_denied_component(component: &str) -> bool {
         ".git",
         ".git-credentials",
         ".env",
+        ".envrc",
         ".npmrc",
+        ".yarnrc.yml",
         ".netrc",
         ".pypirc",
         ".pgpass",
         ".htpasswd",
+        ".vault-token",
+        ".dockercfg",
+        ".terraformrc",
+        "terraform.tfstate",
+        ".zsh_history",
+        ".bash_history",
+        ".history",
         ".ssh",
         ".gnupg",
         ".aws",
@@ -171,7 +183,7 @@ pub fn is_denied_component(component: &str) -> bool {
         "credentials",
         "secrets",
     ];
-    const SUFFIXES: &[&str] = &[".pem", ".key", ".p12", ".pfx"];
+    const SUFFIXES: &[&str] = &[".pem", ".key", ".p12", ".pfx", ".tfvars", ".tfstate"];
 
     let lower = component.to_ascii_lowercase();
     EXACT.contains(&lower.as_str())
@@ -182,11 +194,21 @@ pub fn is_denied_component(component: &str) -> bool {
 /// Directories searched for a project file: `host_cwd` upward to the nearest
 /// ancestor containing `.git` (inclusive), or only `host_cwd` outside a repository.
 fn search_dirs(host_cwd: &Path) -> Vec<&Path> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let mut dirs = Vec::new();
     for dir in host_cwd.ancestors().take(MAX_ANCESTOR_WALK) {
+        if home.as_deref() == Some(dir) && !dirs.is_empty() {
+            // Stop before ascending into `$HOME` itself from a subdirectory.
+            break;
+        }
         dirs.push(dir);
         if std::fs::symlink_metadata(dir.join(".git")).is_ok() {
             return dirs;
+        }
+        if home.as_deref() == Some(dir) {
+            break;
         }
     }
     dirs.truncate(1);

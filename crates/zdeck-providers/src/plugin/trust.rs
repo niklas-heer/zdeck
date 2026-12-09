@@ -24,7 +24,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,13 @@ const MAX_TRUST_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Current on-disk schema version.
 const TRUST_FILE_VERSION: u32 = 1;
+
+/// Maximum persisted hashes retained per `(git_common_dir, rel_path)` so
+/// parallel worktrees or branches do not evict each other's approvals.
+const MAX_HASHES_PER_PATH: usize = 4;
+
+/// Maximum time spent waiting for the advisory trust-file lock.
+const LOCK_DEADLINE: Duration = Duration::from_millis(500);
 
 /// Unique suffix counter for temp files written by this process.
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -262,6 +269,85 @@ impl TrustStore {
             },
         )
     }
+
+    /// Lists every persisted decision in deterministic sorted order.
+    #[must_use]
+    pub fn list_persisted(&self) -> Vec<(TrustKey, TrustDecision)> {
+        let mut entries: Vec<(TrustKey, TrustDecision)> =
+            self.load_persisted().into_iter().collect();
+        entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+        entries
+    }
+
+    /// Removes persisted trust decisions matching `filter` (or all decisions when
+    /// `filter` is `None`), returning how many records were removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrustStoreError`] when the trust file cannot be updated safely.
+    pub fn forget(&mut self, filter: Option<&str>) -> Result<usize, TrustStoreError> {
+        let matches = |key: &TrustKey| {
+            filter.is_none_or(|needle| {
+                key.git_common_dir.contains(needle)
+                    || key.rel_path.contains(needle)
+                    || key.source_sha256.starts_with(needle)
+            })
+        };
+        self.session.retain(|key, _| !matches(key));
+        let path = self.path.clone().ok_or(TrustStoreError::NoStatePath)?;
+        let dir = path
+            .parent()
+            .ok_or_else(|| TrustStoreError::UnsafePath(path.clone()))?;
+        ensure_state_dir(dir)?;
+        let owner_only = Mode::RUSR | Mode::WUSR;
+        let lock_fd = rustix::fs::open(
+            sibling(&path, ".lock"),
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            owner_only,
+        )?;
+        lock_exclusive_bounded(&lock_fd)?;
+        let mut file = read_trust_file(&path).unwrap_or(TrustFile {
+            version: TRUST_FILE_VERSION,
+            records: Vec::new(),
+        });
+        let before = file.records.len();
+        file.records.retain(|rec| {
+            let key = TrustKey::new(
+                rec.git_common_dir.clone(),
+                rec.rel_path.clone(),
+                rec.source_sha256.clone(),
+            );
+            !matches(&key)
+        });
+        let removed = before.saturating_sub(file.records.len());
+        if removed == 0 {
+            drop(lock_fd);
+            return Ok(0);
+        }
+        let mut encoded = serde_json::to_vec_pretty(&file)
+            .map_err(|err| TrustStoreError::Encode(err.to_string()))?;
+        encoded.push(b'\n');
+        let tmp_path = unique_temp_path(&path);
+        let tmp_fd = rustix::fs::open(
+            &tmp_path,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            owner_only,
+        )?;
+        let mut tmp = File::from(tmp_fd);
+        let written = tmp
+            .write_all(&encoded)
+            .and_then(|()| tmp.sync_all())
+            .and_then(|()| fs::rename(&tmp_path, &path));
+        if let Err(err) = written {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        if let Ok(dir_handle) = File::open(dir) {
+            let _ = dir_handle.sync_all();
+        }
+        drop(lock_fd);
+        Ok(removed)
+    }
 }
 
 /// Default trust file: `$XDG_STATE_HOME/zdeck/trusted-plugins.json` or
@@ -298,9 +384,23 @@ fn open_nofollow_read(path: &Path) -> io::Result<File> {
 }
 
 fn read_trust_file(path: &Path) -> Option<TrustFile> {
+    let euid = rustix::process::geteuid().as_raw();
+    let dir = path.parent()?;
+    let dir_meta = fs::symlink_metadata(dir).ok()?;
+    if dir_meta.file_type().is_symlink()
+        || !dir_meta.is_dir()
+        || dir_meta.uid() != euid
+        || (dir_meta.mode() & 0o022) != 0
+    {
+        return None;
+    }
     let file = open_nofollow_read(path).ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_TRUST_FILE_BYTES {
+    if !meta.is_file()
+        || meta.len() > MAX_TRUST_FILE_BYTES
+        || meta.uid() != euid
+        || (meta.mode() & 0o022) != 0
+    {
         return None;
     }
     let mut bytes = Vec::new();
@@ -314,6 +414,21 @@ fn read_trust_file(path: &Path) -> Option<TrustFile> {
     (parsed.version == TRUST_FILE_VERSION).then_some(parsed)
 }
 
+/// Acquires an exclusive `flock` with a bounded deadline so a stopped terminal
+/// can never wedge another terminal's plugin thread.
+fn lock_exclusive_bounded(lock_fd: &rustix::fd::OwnedFd) -> io::Result<()> {
+    let deadline = Instant::now().checked_add(LOCK_DEADLINE);
+    loop {
+        match rustix::fs::flock(lock_fd, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(()),
+            Err(rustix::io::Errno::WOULDBLOCK) if deadline.is_some_and(|d| Instant::now() < d) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(io::Error::from(err)),
+        }
+    }
+}
+
 /// Creates the state directory `0700` and verifies it is a real directory.
 fn ensure_state_dir(dir: &Path) -> Result<(), TrustStoreError> {
     match fs::symlink_metadata(dir) {
@@ -321,7 +436,7 @@ fn ensure_state_dir(dir: &Path) -> Result<(), TrustStoreError> {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(TrustStoreError::UnsafePath(dir.to_path_buf()));
             }
-            if meta.uid() != rustix::process::geteuid().as_raw() {
+            if meta.uid() != rustix::process::geteuid().as_raw() || (meta.mode() & 0o022) != 0 {
                 return Err(TrustStoreError::UnsafePath(dir.to_path_buf()));
             }
             Ok(())
@@ -370,7 +485,7 @@ fn persist_record(path: &Path, record: TrustRecord) -> Result<(), TrustStoreErro
         OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         owner_only,
     )?;
-    rustix::fs::flock(&lock_fd, FlockOperation::LockExclusive)?;
+    lock_exclusive_bounded(&lock_fd)?;
 
     // Refuse to replace a symlink planted at the destination.
     if let Ok(meta) = fs::symlink_metadata(path)
@@ -383,8 +498,21 @@ fn persist_record(path: &Path, record: TrustRecord) -> Result<(), TrustStoreErro
         version: TRUST_FILE_VERSION,
         records: Vec::new(),
     });
+    // Replace exact matching key while keeping recent hashes for other worktrees/branches.
     file.records.retain(|existing| {
-        existing.git_common_dir != record.git_common_dir || existing.rel_path != record.rel_path
+        !(existing.git_common_dir == record.git_common_dir
+            && existing.rel_path == record.rel_path
+            && existing.source_sha256 == record.source_sha256)
+    });
+    let mut same_path_kept = 0usize;
+    file.records.retain(|existing| {
+        if existing.git_common_dir == record.git_common_dir && existing.rel_path == record.rel_path
+        {
+            same_path_kept = same_path_kept.saturating_add(1);
+            same_path_kept < MAX_HASHES_PER_PATH
+        } else {
+            true
+        }
     });
     file.records.push(record);
     file.records.sort_by(|a, b| {

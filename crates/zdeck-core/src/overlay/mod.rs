@@ -757,7 +757,8 @@ pub const fn trust_label(decision: TrustDecision) -> &'static str {
 /// Number of leading hex digits shown for a plugin's source hash.
 const TRUST_SHORT_HASH: usize = 12;
 
-/// One-line audit summary: short hash, commands, capabilities, and reads.
+/// One-line audit summary: capabilities and reads first (never clipped at 80 cols),
+/// followed by commands and short hash.
 fn trust_details(plugin: &PendingTrustPlugin) -> String {
     let list = |items: &[String]| {
         if items.is_empty() {
@@ -771,9 +772,9 @@ fn trust_details(plugin: &PendingTrustPlugin) -> String {
         .get(..TRUST_SHORT_HASH)
         .unwrap_or(&plugin.source_sha256);
     format!(
-        "sha {hash} · cmds {} · caps {} · reads {}",
-        list(&plugin.commands),
+        "caps {} · reads {} · cmds {} · sha {hash}",
         list(&plugin.capabilities),
-        list(&plugin.reads)
+        list(&plugin.reads),
+        list(&plugin.commands),
     )
 }

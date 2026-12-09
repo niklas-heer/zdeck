@@ -26,8 +26,8 @@ use std::time::UNIX_EPOCH;
 use zdeck_core::PluginStatus;
 
 use super::{
-    LoadedPlugin, PluginConfig, PluginHost, PluginLoadError, PluginLoadFailure, PluginProvider,
-    discover_plugin_files,
+    BuiltinPlugins, LoadedPlugin, PluginConfig, PluginHost, PluginLoadError, PluginLoadFailure,
+    PluginProvider, discover_plugin_files,
 };
 
 /// Longest file name shown in a notice, in characters.
@@ -158,6 +158,8 @@ pub struct UserPluginWatcher {
     snapshot: Option<PluginDirSnapshot>,
     /// Per-file state keyed by path.
     files: BTreeMap<PathBuf, WatchedFile>,
+    /// Optional shared built-in completer cache reused across every reload.
+    builtins: Option<Arc<BuiltinPlugins>>,
 }
 
 impl UserPluginWatcher {
@@ -166,6 +168,13 @@ impl UserPluginWatcher {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attaches a shared [`BuiltinPlugins`] cache reused across every reload.
+    #[must_use]
+    pub fn with_shared_builtins(mut self, builtins: Arc<BuiltinPlugins>) -> Self {
+        self.builtins = Some(builtins);
+        self
     }
 
     /// Snapshot taken at the last reload, if any.
@@ -276,7 +285,10 @@ impl UserPluginWatcher {
             config.limits,
         );
         if config.enabled && config.builtins_enabled {
-            provider = provider.with_builtins();
+            provider = match &self.builtins {
+                Some(shared) => provider.with_shared_builtins(Arc::clone(shared)),
+                None => provider.with_builtins(),
+            };
         }
         provider
     }

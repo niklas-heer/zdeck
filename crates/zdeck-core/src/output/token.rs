@@ -31,9 +31,23 @@ const TRAILING_PUNCT: &[char] = &['.', ',', ';', ':', '!', '?', '\'', '"', '*', 
 /// ```
 #[must_use]
 pub fn scan_output(bytes: &[u8]) -> OutputExtraction {
+    scan_output_inner(bytes, false)
+}
+
+/// Same as [`scan_output`], starting inside PEM-suppression mode because a
+/// `-----BEGIN ` marker was observed before ring-buffer eviction dropped it.
+#[must_use]
+pub(super) fn scan_output_truncated_pem(bytes: &[u8]) -> OutputExtraction {
+    scan_output_inner(bytes, true)
+}
+
+fn scan_output_inner(bytes: &[u8], start_in_pem: bool) -> OutputExtraction {
     let text = String::from_utf8_lossy(bytes);
     let mut renderer = LineRenderer::new();
-    let mut scanner = Scanner::default();
+    let mut scanner = Scanner {
+        in_pem: start_in_pem,
+        ..Scanner::default()
+    };
     let mut sink = |line: &str| scanner.line(line);
     for ch in text.chars() {
         renderer.feed(ch, &mut sink);
@@ -91,11 +105,22 @@ impl Scanner {
             return;
         }
         let word = trim_word(raw);
-        if word.is_empty() || contains_secret(word) {
+        if word.is_empty() || contains_secret(word) || has_url_userinfo(word) {
             return;
         }
+        if let Some((key, value)) = word.split_once('=') {
+            if is_secret_key_name(key) {
+                return;
+            }
+            let rhs = trim_word(value);
+            if has_url_userinfo(rhs) {
+                return;
+            }
+        }
         if let Some(url) = find_url(word) {
-            self.emit(OutputTokenKind::Url, url);
+            if !has_url_userinfo(url) {
+                self.emit(OutputTokenKind::Url, url);
+            }
             return;
         }
         let word = match word.rsplit_once('=') {
@@ -187,6 +212,37 @@ fn classify(word: &str) -> Option<(OutputTokenKind, &str)> {
 // ---------------------------------------------------------------------------
 // Secrets
 // ---------------------------------------------------------------------------
+
+/// Returns `true` when an env/config key left of `=` looks like a secret name.
+fn is_secret_key_name(key: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "secret",
+        "token",
+        "passw",
+        "password",
+        "passwd",
+        "credential",
+        "auth",
+        "api_key",
+        "apikey",
+        "private",
+    ];
+    let lower = key.to_ascii_lowercase();
+    KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+/// Returns `true` when `text` contains a URL with embedded `user:pass@` credentials.
+fn has_url_userinfo(text: &str) -> bool {
+    let Some(scheme_pos) = text.find("://") else {
+        return false;
+    };
+    let rest = text.get(scheme_pos.saturating_add(3)..).unwrap_or_default();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let Some((userinfo, _host)) = authority.split_once('@') else {
+        return false;
+    };
+    userinfo.contains(':')
+}
 
 /// Returns whether any credential-shaped token starts at a word boundary in `word`.
 fn contains_secret(word: &str) -> bool {

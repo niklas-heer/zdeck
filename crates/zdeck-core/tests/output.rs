@@ -665,3 +665,21 @@ fn configured_capacity_bounds_the_ring_buffer() {
     assert_eq!(h.overlay_values(), ["./tail/kept.txt"]);
     assert!(h.overlay().unwrap().is_truncated());
 }
+
+#[test]
+fn truncated_pem_block_still_suppresses_key_body_and_secret_assignments() {
+    let mut capture = OutputCapture::new(96);
+    capture.begin_command();
+    capture.push_bytes(
+        b"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC/\nABCD/EFGH/1234\n-----END PRIVATE KEY-----\n./safe/after.txt\n",
+    );
+    capture.finish_command();
+    let extracted = capture.extract_tokens();
+    let values: Vec<&str> = extracted.tokens.iter().map(|t| t.value.as_str()).collect();
+    assert_eq!(values, ["./safe/after.txt"]);
+
+    let secret_lines = b"AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\nSECRET_KEY=0123456789abcdef0123456789abcdef\nhttps://admin:hunter2@host.example/x\nDATABASE_URL=postgres://user:pw@db.example/app\n./public/file.rs\n";
+    let filtered = scan_output(secret_lines);
+    let filtered_vals: Vec<&str> = filtered.tokens.iter().map(|t| t.value.as_str()).collect();
+    assert_eq!(filtered_vals, ["./public/file.rs"]);
+}

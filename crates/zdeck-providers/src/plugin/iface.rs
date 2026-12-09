@@ -111,8 +111,10 @@ const fn is_unsafe_char(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,
-            '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
                 | '\u{2060}'..='\u{206F}'
                 | '\u{FEFF}'
         )
@@ -148,7 +150,8 @@ pub fn escape_shell_word(raw: &str) -> String {
                 | '}'
                 | '#'
                 | '!'
-        ) || (idx == 0 && ch == '~');
+                | '^'
+        ) || (idx == 0 && matches!(ch, '~' | '='));
         if needs_escape {
             out.push('\\');
         }

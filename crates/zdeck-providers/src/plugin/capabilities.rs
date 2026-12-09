@@ -44,7 +44,7 @@ impl Default for CapabilityPolicy {
                 .iter()
                 .map(|name| (*name).to_owned())
                 .collect(),
-            require_declared_reads: false,
+            require_declared_reads: true,
         }
     }
 }

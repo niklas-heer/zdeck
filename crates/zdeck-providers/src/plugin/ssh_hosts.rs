@@ -11,7 +11,9 @@
 //! [`MAX_SSH_CONFIG_FILES`], [`MAX_SSH_CONFIG_BYTES`], and [`MAX_SSH_HOSTS`].
 
 use std::collections::BTreeSet;
+use std::fs::File;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use rustix::fs::{Dir, FileType, Mode, OFlags, openat};
@@ -83,8 +85,16 @@ impl Parser<'_> {
         if self.full() {
             return;
         }
-        let Probe::Found(file) = open_confined_regular(&self.dir_fd, components) else {
-            return;
+        let file = if depth == 0 && components == ["config"] {
+            let Some(file) = open_top_level_config(&self.dir_fd) else {
+                return;
+            };
+            file
+        } else {
+            let Probe::Found(file) = open_confined_regular(&self.dir_fd, components) else {
+                return;
+            };
+            file
         };
         self.files_read = self.files_read.saturating_add(1);
         let Some(text) = read_capped_text(&file, MAX_SSH_CONFIG_BYTES) else {
@@ -286,6 +296,26 @@ fn glob_match(pattern: &str, name: &str) -> bool {
         rest = after;
     }
     rest.len() >= last.len() && rest.ends_with(last)
+}
+
+/// Opens the top-level `~/.ssh/config` file, permitting a symlink target (as used
+/// by GNU Stow or Nix Home Manager) while still requiring a regular file owned
+/// by the current effective user and non-blocking open.
+fn open_top_level_config(ssh_dir: &OwnedFd) -> Option<File> {
+    let fd = openat(
+        ssh_dir.as_fd(),
+        "config",
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = File::from(fd);
+    let meta = file.metadata().ok()?;
+    let euid = rustix::process::geteuid().as_raw();
+    if !meta.is_file() || meta.uid() != euid {
+        return None;
+    }
+    Some(file)
 }
 
 #[cfg(test)]

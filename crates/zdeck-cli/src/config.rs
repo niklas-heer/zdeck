@@ -387,7 +387,7 @@ impl FileConfig {
             policy: CapabilityPolicy {
                 allowed,
                 allowed_env,
-                require_declared_reads: false,
+                require_declared_reads: true,
             },
             limits,
             builtins_enabled: self.plugins.builtins.unwrap_or(true),

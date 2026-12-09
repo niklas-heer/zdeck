@@ -847,3 +847,27 @@ fn vars_caps_names_and_answers_an_empty_request() {
     assert_eq!(states.len(), zdeck_shell::script::MAX_VARS);
     assert!(states.iter().all(|(_, status)| *status == VarStatus::Unset));
 }
+
+#[test]
+fn vars_under_xtrace_never_leaks_secret_value_and_reads_real_reply() {
+    const XTRACE_SECRET: &str = "zdeck-xtrace-secret-value-9911";
+    let (mut shell, _) = Shell::boot(no_user_files);
+    shell.run(&format!(
+        "export ZDECK_XTRACE_SECRET='{XTRACE_SECRET}'; REPLY=userval; set -x"
+    ));
+    let pre_len = shell.output().len();
+    let states = vars(&mut shell, 77, &["ZDECK_XTRACE_SECRET", "REPLY", "reply"]);
+    assert_eq!(
+        states,
+        vec![
+            ("ZDECK_XTRACE_SECRET".to_owned(), VarStatus::Set),
+            ("REPLY".to_owned(), VarStatus::Set),
+            ("reply".to_owned(), VarStatus::Unset),
+        ]
+    );
+    let after = String::from_utf8_lossy(&shell.output()[pre_len..]).into_owned();
+    assert!(
+        !after.contains(XTRACE_SECRET),
+        "secret leaked under set -x: {after:?}"
+    );
+}

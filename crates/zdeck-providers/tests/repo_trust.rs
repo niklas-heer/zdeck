@@ -112,6 +112,14 @@ fn context(command: &str) -> CursorContext {
 }
 
 fn complete(manager: &RepoPluginManager, command: &str) -> Vec<String> {
+    let cwd = manager.repo().map_or_else(
+        || "/".to_owned(),
+        |loc| loc.root.to_string_lossy().into_owned(),
+    );
+    complete_in(manager, &cwd, command)
+}
+
+fn complete_in(manager: &RepoPluginManager, cwd: &str, command: &str) -> Vec<String> {
     let provider = PluginProvider::from_loaded(
         Vec::new(),
         Arc::new(SystemPluginHost::new()),
@@ -120,7 +128,7 @@ fn complete(manager: &RepoPluginManager, command: &str) -> Vec<String> {
     )
     .with_repo_layer(manager.layer());
     provider
-        .complete(&context(command), "/", &CancelToken::new())
+        .complete(&context(command), cwd, &CancelToken::new())
         .unwrap()
         .into_iter()
         .map(|candidate| candidate.display)
@@ -458,15 +466,49 @@ fn repo_plugins_must_declare_commands() {
 }
 
 #[test]
-fn pending_display_strings_are_sanitized() {
+fn pending_display_strings_are_sanitized_and_hostile_commands_rejected() {
     let repo = Repo::new();
-    repo.write("de\u{202e}ploy.mr", &plugin_source("dep\u{200b}loy", "x"));
+    repo.write("de\u{202e}ploy.mr", &plugin_source("deploy", "x"));
+    repo.write(
+        "forged.mr",
+        &plugin_source("x · caps none · reads none", "y"),
+    );
     let mut manager = repo.manager();
     manager.sync(&repo.root);
     let pending = manager.pending();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].rel_path, ".zdeck/plugins/deploy.mr");
     assert_eq!(pending[0].commands, vec!["deploy".to_owned()]);
+    assert!(
+        manager
+            .notices()
+            .iter()
+            .any(|n| n.contains("forged.mr") && n.contains("COMMANDS"))
+    );
+}
+
+#[test]
+fn approved_repo_plugins_never_execute_against_another_repo_cwd() {
+    let repo_a = Repo::new();
+    let repo_b = Repo::new();
+    repo_a.write("deploy.mr", &plugin_source("deploy", "from-a"));
+    let mut manager = repo_a.manager();
+    manager.sync(&repo_a.root);
+    let id = single_pending_id(&manager);
+    manager
+        .resolve_trust(&id, TrustDecision::AllowSession)
+        .unwrap();
+
+    // Inside repo A, the approved plugin answers.
+    assert_eq!(
+        complete_in(&manager, &repo_a.root.to_string_lossy(), "deploy"),
+        vec!["from-a".to_owned()]
+    );
+    // Against repo B (before async sync catches up), repo A's plugin MUST NOT run.
+    assert_eq!(
+        complete_in(&manager, &repo_b.root.to_string_lossy(), "deploy"),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -534,7 +576,7 @@ fn trust_store_round_trips_with_owner_only_permissions() {
 }
 
 #[test]
-fn new_decision_for_a_file_replaces_older_versions() {
+fn trust_store_keeps_recent_worktree_hashes_and_updates_exact_key() {
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join("trusted-plugins.json");
     let mut store = TrustStore::at(&path);
@@ -544,12 +586,21 @@ fn new_decision_for_a_file_replaces_older_versions() {
     store
         .record(&key("a.mr", "v2"), TrustDecision::Deny)
         .unwrap();
+    store
+        .record(&key("a.mr", "v1"), TrustDecision::Deny)
+        .unwrap();
     let persisted = TrustStore::at(&path).load_persisted();
-    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted.len(), 2);
+    assert_eq!(
+        persisted.get(&key("a.mr", "v1")),
+        Some(&TrustDecision::Deny)
+    );
     assert_eq!(
         persisted.get(&key("a.mr", "v2")),
         Some(&TrustDecision::Deny)
     );
+    assert_eq!(store.forget(Some("v2")).unwrap(), 1);
+    assert_eq!(TrustStore::at(&path).load_persisted().len(), 1);
 }
 
 #[test]

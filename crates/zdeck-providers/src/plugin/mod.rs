@@ -150,7 +150,7 @@ pub struct PluginProvider {
     wildcard_plugins: Vec<usize>,
     failures: Vec<PluginLoadFailure>,
     /// Lazily compiled built-in project completers (`None` when disabled).
-    builtins: Option<BuiltinPlugins>,
+    builtins: Option<Arc<BuiltinPlugins>>,
     host: Arc<dyn PluginHost>,
     policy: CapabilityPolicy,
     limits: PluginLimits,
@@ -311,7 +311,14 @@ impl PluginProvider {
     /// Enables the embedded built-in project completers (compiled lazily on first use).
     #[must_use]
     pub fn with_builtins(mut self) -> Self {
-        self.builtins = Some(BuiltinPlugins::new());
+        self.builtins = Some(Arc::new(BuiltinPlugins::new()));
+        self
+    }
+
+    /// Attaches a shared built-in completer cache so hot reloads keep compiled built-ins warm.
+    #[must_use]
+    pub fn with_shared_builtins(mut self, builtins: Arc<BuiltinPlugins>) -> Self {
+        self.builtins = Some(builtins);
         self
     }
 
@@ -329,8 +336,8 @@ impl PluginProvider {
 
     /// Built-in project completers, if enabled.
     #[must_use]
-    pub const fn builtins(&self) -> Option<&BuiltinPlugins> {
-        self.builtins.as_ref()
+    pub fn builtins(&self) -> Option<&BuiltinPlugins> {
+        self.builtins.as_deref()
     }
 
     /// Number of successfully loaded plugins.
@@ -396,8 +403,10 @@ impl PluginProvider {
             }
         }
         let active_cmd = active_command(context);
-        if let Some((set, policy)) = repo_plugins {
-            for plugin in set.iter() {
+        if let Some((snapshot, policy)) = repo_plugins
+            && snapshot.matches_cwd(cwd)
+        {
+            for plugin in snapshot.plugins.iter() {
                 // Repo plugins always declare `COMMANDS`; never run them as wildcards.
                 if plugin.commands().is_some() && plugin.matches_command(active_cmd) {
                     self.run_one(plugin, policy, context, cwd, cancel, &mut out)?;

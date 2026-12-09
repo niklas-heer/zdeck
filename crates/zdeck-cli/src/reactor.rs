@@ -34,8 +34,8 @@ use zdeck_providers::files::FileWalkProvider;
 use zdeck_providers::fs::{FilesystemProvider, PathCommandsProvider};
 use zdeck_providers::git::GitProvider;
 use zdeck_providers::plugin::{
-    PluginConfig, PluginHost, PluginProvider, RepoPluginManager, SystemPluginHost, TrustStore,
-    UserPluginWatcher,
+    BuiltinPlugins, PluginConfig, PluginHost, PluginProvider, RepoPluginManager, SystemPluginHost,
+    TrustStore, UserPluginWatcher,
 };
 use zdeck_providers::pool::ProviderPool;
 use zdeck_providers::xray::XRayProvider;
@@ -278,7 +278,8 @@ fn build_plugins(
 ) -> io::Result<(PluginProvider, Option<Sender<PluginCmd>>)> {
     let plugin_config = file_cfg.plugin_config();
     let host: Arc<dyn PluginHost> = Arc::new(SystemPluginHost::new());
-    let mut watcher = UserPluginWatcher::new();
+    let shared_builtins = Arc::new(BuiltinPlugins::new());
+    let mut watcher = UserPluginWatcher::new().with_shared_builtins(Arc::clone(&shared_builtins));
     let initial = watcher.reload_if_changed(&plugin_config, &host);
     let plugin_provider = initial.map_or_else(
         || PluginProvider::from_config_with_host(&plugin_config, Arc::clone(&host)),
@@ -1055,7 +1056,6 @@ fn spawn_repo_plugins(
 ) -> io::Result<Sender<PluginCmd>> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<PluginCmd>();
     spawn_named("zdeck-repo-plugins", move || {
-        let mut user_notices: Vec<String> = Vec::new();
         for cmd in cmd_rx {
             match cmd {
                 PluginCmd::PollUser => {
@@ -1065,9 +1065,16 @@ fn spawn_repo_plugins(
                     let provider = outcome.provider.with_repo_layer(manager.layer());
                     base_active = provider.is_active();
                     base_loaded = provider.len();
-                    user_notices = outcome.notices;
                     let mut status = manager.status(base_active, base_loaded);
-                    status.notices.extend(user_notices.iter().cloned());
+                    // Only surface failure/error notices on the status line so a normal
+                    // hot reload does not stick a persistent notice badge until exit.
+                    status
+                        .notices
+                        .extend(outcome.notices.into_iter().filter(|n| {
+                            !n.ends_with(": reloaded")
+                                && !n.ends_with(": added")
+                                && !n.ends_with(": removed")
+                        }));
                     if tx
                         .send(ReactorMsg::PluginReload(Arc::new(provider), status))
                         .is_err()
@@ -1082,8 +1089,7 @@ fn spawn_repo_plugins(
                     let _ = manager.resolve_trust(&id, decision);
                 }
             }
-            let mut status = manager.status(base_active, base_loaded);
-            status.notices.extend(user_notices.iter().cloned());
+            let status = manager.status(base_active, base_loaded);
             if tx.send(ReactorMsg::Event(Event::Plugins(status))).is_err() {
                 break;
             }

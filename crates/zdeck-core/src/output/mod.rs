@@ -115,6 +115,7 @@ pub struct OutputCapture {
     phase: Phase,
     suppressed: bool,
     truncated: bool,
+    saw_pem: bool,
 }
 
 impl Default for OutputCapture {
@@ -135,6 +136,7 @@ impl OutputCapture {
             phase: Phase::Idle,
             suppressed: false,
             truncated: false,
+            saw_pem: false,
         }
     }
 
@@ -180,6 +182,7 @@ impl OutputCapture {
         self.phase = Phase::Active;
         self.suppressed = false;
         self.truncated = false;
+        self.saw_pem = false;
     }
 
     /// Appends raw output bytes while a command is active and not suppressed.
@@ -189,6 +192,9 @@ impl OutputCapture {
     pub fn push_bytes(&mut self, chunk: &[u8]) {
         if self.phase != Phase::Active || self.suppressed || chunk.is_empty() {
             return;
+        }
+        if !self.saw_pem && contains_pem_marker(&self.bytes, chunk) {
+            self.saw_pem = true;
         }
         if self.capacity == 0 {
             self.truncated = true;
@@ -256,10 +262,39 @@ impl OutputCapture {
         let mut bytes = Vec::with_capacity(self.bytes.len());
         bytes.extend_from_slice(front);
         bytes.extend_from_slice(back);
-        let mut extraction = scan_output(&bytes);
+        let mut extraction = if self.truncated && self.saw_pem {
+            token::scan_output_truncated_pem(&bytes)
+        } else {
+            scan_output(&bytes)
+        };
         extraction.capture_truncated = self.truncated;
         extraction
     }
+}
+
+/// Returns `true` if `chunk` (or the seam between `existing`'s tail and `chunk`)
+/// contains a PEM header (`-----BEGIN `).
+fn contains_pem_marker(existing: &VecDeque<u8>, chunk: &[u8]) -> bool {
+    const MARKER: &[u8] = b"-----BEGIN ";
+    if chunk.windows(MARKER.len()).any(|w| w == MARKER) {
+        return true;
+    }
+    let tail_len = MARKER.len().saturating_sub(1).min(existing.len());
+    if tail_len == 0 {
+        return false;
+    }
+    let mut seam = Vec::with_capacity(tail_len.saturating_add(MARKER.len()));
+    let start = existing.len().saturating_sub(tail_len);
+    for idx in start..existing.len() {
+        if let Some(&b) = existing.get(idx) {
+            seam.push(b);
+        }
+    }
+    let head_len = MARKER.len().saturating_sub(1).min(chunk.len());
+    if let Some(head) = chunk.get(..head_len) {
+        seam.extend_from_slice(head);
+    }
+    seam.windows(MARKER.len()).any(|w| w == MARKER)
 }
 
 /// Quotes one literal word for insertion into a Zsh command line.

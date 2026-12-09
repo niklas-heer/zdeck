@@ -253,11 +253,14 @@ fn parse_settings<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command
 /// Parses the arguments after `plugins`.
 fn parse_plugins<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
     let Some(sub) = rest.next() else {
-        return Err("plugins requires a subcommand (new, check, test, list, or iface)".to_owned());
+        return Err(
+            "plugins requires a subcommand (new, check, test, list, trust, or iface)".to_owned(),
+        );
     };
     match sub {
         "iface" => no_more(rest, Command::Plugins(plugins::PluginsCommand::Iface)),
         "new" => parse_plugins_new(rest),
+        "trust" => parse_plugins_trust(rest),
         "list" => {
             let mut json = false;
             let mut config_path = None;
@@ -315,9 +318,59 @@ fn parse_plugins<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command,
             Ok(Command::Plugins(cmd))
         }
         other => Err(format!(
-            "unknown plugins subcommand '{other}' (expected new, check, test, list, or iface)"
+            "unknown plugins subcommand '{other}' (expected new, check, test, list, trust, or iface)"
         )),
     }
+}
+
+/// Parses `zdeck plugins trust [list [--json] | forget <filter|--all>]`.
+fn parse_plugins_trust<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
+    let sub = rest.next().unwrap_or("list");
+    let action = match sub {
+        "list" => {
+            let mut json = false;
+            for arg in rest {
+                if arg == "--json" {
+                    json = true;
+                } else {
+                    return Err(format!("unknown plugins trust list argument '{arg}'"));
+                }
+            }
+            plugins::TrustSubcommand::List { json }
+        }
+        "forget" => {
+            let mut all = false;
+            let mut filter: Option<String> = None;
+            for arg in rest {
+                if arg == "--all" {
+                    all = true;
+                } else if arg.starts_with('-') {
+                    return Err(format!("unknown plugins trust forget option '{arg}'"));
+                } else if filter.is_some() {
+                    return Err(format!("unexpected extra argument '{arg}'"));
+                } else {
+                    filter = Some(arg.to_owned());
+                }
+            }
+            if all && filter.is_some() {
+                return Err(
+                    "plugins trust forget accepts either --all or a filter, not both".to_owned(),
+                );
+            }
+            if !all && filter.is_none() {
+                return Err("plugins trust forget requires a path/hash filter or --all".to_owned());
+            }
+            plugins::TrustSubcommand::Forget {
+                filter: if all { None } else { filter },
+            }
+        }
+        other => {
+            return Err(format!(
+                "unknown plugins trust subcommand '{other}' (expected list or forget)"
+            ));
+        }
+    };
+    Ok(Command::Plugins(plugins::PluginsCommand::Trust { action }))
 }
 
 /// Parses the arguments after `plugins new`.
