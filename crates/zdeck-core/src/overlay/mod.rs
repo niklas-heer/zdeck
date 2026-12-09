@@ -1,5 +1,8 @@
-//! Interactive overlay state for Atuin history (`Ctrl-R`), Zoxide directory jump (`Alt-C`),
-//! the fuzzy file picker (`Ctrl-T`), and the live-preview theme picker (`F2`).
+//! Interactive overlay state for the drawer pickers.
+//!
+//! The pickers are Atuin history (`Ctrl-R`), Zoxide directory jump (`Alt-C`), the fuzzy
+//! file picker (`Ctrl-T`), the live-preview theme picker (`F2`), and the last-output
+//! token picker (`Alt-O` / `Ctrl-O`).
 //!
 //! Provider entries are stored exactly as received. Every query edit re-ranks them with the
 //! shared fuzzy [`matcher`] so the list reacts before any asynchronous provider reply.
@@ -18,7 +21,10 @@ mod view;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use crate::proto::{ByteSpan, DirectoryEntry, FileEntry, Generation, HistoryEntry, OverlayKind};
+use crate::output::quote_literal_word;
+use crate::proto::{
+    ByteSpan, DirectoryEntry, FileEntry, Generation, HistoryEntry, OutputToken, OverlayKind,
+};
 use matcher::OverlayMatcher;
 
 pub use shell::{FileSeed, file_seed, quote_for_insert, quote_word};
@@ -54,6 +60,8 @@ pub struct OverlayState {
     directories: Vec<DirectoryEntry>,
     files: Vec<FileEntry>,
     themes: Vec<(String, String)>,
+    /// Tokens from the last command's output, in source order.
+    output: Vec<OutputToken>,
     /// Indices into the raw entry list for `kind`, best match first.
     visible: Vec<usize>,
     selected: usize,
@@ -68,7 +76,8 @@ pub struct OverlayState {
     loading: bool,
     /// Whether the provider stopped early at its entry limit.
     truncated: bool,
-    /// Paths marked for multi-select in the `Files` overlay, kept across refiltering.
+    /// Paths (`Files`) or token values (`Output`) marked for multi-select, kept
+    /// across refiltering.
     marked: BTreeSet<String>,
     /// Prefix joined to every accepted file path (the seed's walk root as typed).
     path_prefix: String,
@@ -87,6 +96,7 @@ impl OverlayState {
             directories: Vec::new(),
             files: Vec::new(),
             themes: Vec::new(),
+            output: Vec::new(),
             visible: Vec::new(),
             selected: 0,
             scroll_offset: 0,
@@ -147,6 +157,31 @@ impl OverlayState {
             overlay.scroll_offset = position;
             overlay.track_selection = true;
         }
+        overlay
+    }
+
+    /// Creates an `Output` overlay listing `tokens` in source order.
+    ///
+    /// `truncated` reports that the capture or the token list was cut short;
+    /// `empty_hint` explains an empty list.
+    ///
+    /// ```
+    /// use zdeck_core::overlay::{OverlayAccept, OverlayState};
+    /// use zdeck_core::proto::{OutputToken, OutputTokenKind};
+    ///
+    /// let token = |value: &str| OutputToken { kind: OutputTokenKind::Path, value: value.into() };
+    /// let mut overlay = OverlayState::output(vec![token("b/x"), token("a b/y")], false, None);
+    /// overlay.toggle_mark(10);
+    /// overlay.toggle_mark(10);
+    /// assert_eq!(overlay.accept(), Some(OverlayAccept::InsertAtCursor("b/x 'a b/y'".into())));
+    /// ```
+    #[must_use]
+    pub fn output(tokens: Vec<OutputToken>, truncated: bool, empty_hint: Option<String>) -> Self {
+        let mut overlay = Self::new(OverlayKind::Output);
+        overlay.output = tokens;
+        overlay.truncated = truncated;
+        overlay.set_empty_hint(empty_hint);
+        overlay.refresh();
         overlay
     }
 
@@ -271,7 +306,13 @@ impl OverlayState {
         &self.themes
     }
 
-    /// Returns the identity of the selected row: command, path, or theme name.
+    /// Returns all output tokens, in source order.
+    #[must_use]
+    pub fn output_tokens(&self) -> &[OutputToken] {
+        &self.output
+    }
+
+    /// Returns the identity of the selected row: command, path, theme name, or token.
     #[must_use]
     pub fn selected_key(&self) -> Option<&str> {
         self.visible
@@ -349,12 +390,12 @@ impl OverlayState {
         self.refresh_from(anchor);
     }
 
-    /// Toggles the mark on the selected file and moves the selection down one row,
-    /// like fzf's `Tab`. The selection stops at the last row instead of wrapping.
+    /// Toggles the mark on the selected file or token and moves the selection down
+    /// one row, like fzf's `Tab`. The selection stops at the last row instead of wrapping.
     ///
-    /// Returns `false` outside the `Files` overlay or when no row is selected.
+    /// Returns `false` outside the `Files` and `Output` overlays or when no row is selected.
     pub fn toggle_mark(&mut self, max_visible: usize) -> bool {
-        if self.kind != OverlayKind::Files {
+        if !matches!(self.kind, OverlayKind::Files | OverlayKind::Output) {
             return false;
         }
         let Some(path) = self.selected_key().map(str::to_owned) else {
@@ -433,12 +474,18 @@ impl OverlayState {
     ///
     /// A directory whose path contains control characters yields `None`, because
     /// submitting it would split the command across several lines. In the `Files`
-    /// overlay, marked paths win over the highlighted row; paths that cannot be
-    /// quoted safely are skipped.
+    /// and `Output` overlays, marked rows win over the highlighted row; values that
+    /// cannot be quoted safely are skipped. Marked output tokens are inserted in
+    /// the order they appeared in the output.
     #[must_use]
     pub fn accept(&self) -> Option<OverlayAccept> {
-        if self.kind == OverlayKind::Files {
-            return self.accept_files();
+        match self.kind {
+            OverlayKind::Files => return self.accept_files(),
+            OverlayKind::Output => return self.accept_output(),
+            OverlayKind::History
+            | OverlayKind::Directory
+            | OverlayKind::Themes
+            | OverlayKind::Trust => {}
         }
         let raw = *self.visible.get(self.selected)?;
         match self.kind {
@@ -458,6 +505,24 @@ impl OverlayState {
         }
     }
 
+    /// Inserts the marked tokens in source order, or the highlighted token, as
+    /// literal shell words.
+    fn accept_output(&self) -> Option<OverlayAccept> {
+        let words: Vec<String> = if self.marked.is_empty() {
+            vec![quote_literal_word(self.selected_key()?)?]
+        } else {
+            self.output
+                .iter()
+                .filter(|token| self.marked.contains(&token.value))
+                .filter_map(|token| quote_literal_word(&token.value))
+                .collect()
+        };
+        if words.is_empty() {
+            return None;
+        }
+        Some(OverlayAccept::InsertAtCursor(words.join(" ")))
+    }
+
     fn accept_files(&self) -> Option<OverlayAccept> {
         let quote = |path: &str| quote_for_insert(&format!("{}{path}", self.path_prefix));
         let words: Vec<String> = if self.marked.is_empty() {
@@ -475,14 +540,15 @@ impl OverlayState {
         })
     }
 
-    /// Returns the identity of raw entry `raw`: command, path, or theme name.
+    /// Returns the identity of raw entry `raw`: command, path, theme name, or token.
     fn key(&self, raw: usize) -> Option<&str> {
         match self.kind {
             OverlayKind::History => self.history.get(raw).map(|entry| entry.command.as_str()),
             OverlayKind::Directory => self.directories.get(raw).map(|entry| entry.path.as_str()),
             OverlayKind::Files => self.files.get(raw).map(|entry| entry.path.as_str()),
             OverlayKind::Themes => self.themes.get(raw).map(|(name, _)| name.as_str()),
-            OverlayKind::Output | OverlayKind::Trust => None,
+            OverlayKind::Output => self.output.get(raw).map(|token| token.value.as_str()),
+            OverlayKind::Trust => None,
         }
     }
 
@@ -501,7 +567,7 @@ impl OverlayState {
     ///
     /// Ties fall back to recency for history (earlier is newer), frecency for
     /// directories, shorter-then-lexicographic paths for files, and registry
-    /// order for themes.
+    /// order for themes and source order for output tokens.
     fn ranked(&self) -> Vec<usize> {
         let mut matcher = self.matcher();
         match self.kind {
@@ -532,7 +598,12 @@ impl OverlayState {
                 self.themes.iter().map(|(name, _)| name.as_str()),
                 |_, _| Ordering::Equal,
             ),
-            OverlayKind::Output | OverlayKind::Trust => Vec::new(),
+            OverlayKind::Output => filter::rank(
+                &mut matcher,
+                self.output.iter().map(|token| token.value.as_str()),
+                |_, _| Ordering::Equal,
+            ),
+            OverlayKind::Trust => Vec::new(),
         }
     }
 

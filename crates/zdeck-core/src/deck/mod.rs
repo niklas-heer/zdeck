@@ -25,6 +25,7 @@ use std::collections::VecDeque;
 use crate::editor::Editor;
 use crate::input::InputDecoder;
 use crate::menu::{GhostState, MenuState};
+use crate::output::OutputCapture;
 use crate::overlay::OverlayState;
 use crate::proto::{
     Candidate, CommandInfoData, CursorContext, CursorPos, DeckConfig, Effect, Event, Generation,
@@ -101,6 +102,8 @@ pub struct Deck {
     git_queried: Option<(Seq, String)>,
     last_zsh_complete_gen: Option<Generation>,
     overlay_empty_hint: Option<String>,
+    /// Raw output of the last foreground command, for the `Alt-O` picker.
+    output: OutputCapture,
 }
 
 impl Deck {
@@ -111,6 +114,7 @@ impl Deck {
         let view_cache = view::empty_view(session.mode(), size, &config);
         let scanner = PtyScanner::new(config.session_nonce.clone());
         let show_info = config.show_info_panel;
+        let output = OutputCapture::new(config.output_capture_bytes);
         Self {
             config,
             size,
@@ -146,6 +150,7 @@ impl Deck {
             git_queried: None,
             last_zsh_complete_gen: None,
             overlay_empty_hint: None,
+            output,
         }
     }
 
@@ -232,6 +237,12 @@ impl Deck {
     #[must_use]
     pub const fn overlay(&self) -> Option<&OverlayState> {
         self.overlay.as_ref()
+    }
+
+    /// Returns the captured output of the last foreground command.
+    #[must_use]
+    pub const fn output_capture(&self) -> &OutputCapture {
+        &self.output
     }
 
     /// Returns the open Up-key recall list, if any.

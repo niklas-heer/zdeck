@@ -1,14 +1,15 @@
 //! Drawer overlays (`Ctrl-R` history, `Alt-C` directories, `Ctrl-T` files,
-//! `F2` themes): open, close, filter input, acceptance, provider re-queries,
-//! streamed file batches, and live theme preview.
+//! `F2` themes, `Alt-O` last output): open, close, filter input, acceptance,
+//! provider re-queries, streamed file batches, and live theme preview.
 
 use super::{DIRECTORY_LIMIT, Deck, FILE_WALK_LIMIT, HISTORY_SEARCH_LIMIT};
+use crate::output::{CAPTURE_DISABLED_HINT, IN_QUOTES_HINT};
 use crate::overlay::{FileSeed, OverlayAccept, OverlayState, file_seed};
 use crate::proto::{
     Action, ByteSpan, Effect, FileEntry, Generation, Mode, OverlayKind, QueryKind, QueryRequest,
-    SourceId,
+    QuoteState, SourceId,
 };
-use crate::view;
+use crate::{syntax, view};
 
 /// Hint shown by the `F2` picker when the configuration lists no themes.
 const NO_THEMES_HINT: &str = "no themes available";
@@ -235,8 +236,9 @@ impl Deck {
         match kind {
             OverlayKind::Files => return self.open_files_overlay(effects),
             OverlayKind::Themes => return self.open_theme_overlay(effects),
+            OverlayKind::Output => return self.open_output_overlay(effects),
             OverlayKind::History | OverlayKind::Directory => {}
-            OverlayKind::Output | OverlayKind::Trust => return,
+            OverlayKind::Trust => return,
         }
         if !self.prepare_overlay(effects) {
             return;
@@ -303,6 +305,33 @@ impl Deck {
         if self.config.available_themes.is_empty() {
             overlay.set_empty_hint(Some(NO_THEMES_HINT.to_owned()));
         }
+        self.overlay = Some(overlay);
+        self.bump_generation(effects);
+        self.redraw(effects);
+    }
+
+    /// Opens the `Alt-O` / `Ctrl-O` picker over tokens from the last command's output.
+    ///
+    /// Tokens are extracted here, lazily, never while the command runs. The list
+    /// is empty with a hint when capture is disabled, no command ran yet, the
+    /// output came from a full-screen app, or the cursor sits inside an open
+    /// quote, where inserting bare words would break the quoting.
+    pub(super) fn open_output_overlay(&mut self, effects: &mut Vec<Effect>) {
+        if !self.prepare_overlay(effects) {
+            return;
+        }
+        let in_quotes = syntax::cursor_context(self.editor.text(), self.editor.cursor()).in_quotes
+            != QuoteState::None;
+        let overlay = if !self.config.output_capture {
+            OverlayState::output(Vec::new(), false, Some(CAPTURE_DISABLED_HINT.to_owned()))
+        } else if in_quotes {
+            OverlayState::output(Vec::new(), false, Some(IN_QUOTES_HINT.to_owned()))
+        } else {
+            let extraction = self.output.extract_tokens();
+            let hint = extraction.empty_hint().map(str::to_owned);
+            let truncated = extraction.capture_truncated || extraction.token_limit_reached;
+            OverlayState::output(extraction.tokens, truncated, hint)
+        };
         self.overlay = Some(overlay);
         self.bump_generation(effects);
         self.redraw(effects);

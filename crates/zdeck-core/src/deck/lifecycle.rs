@@ -139,14 +139,22 @@ impl Deck {
             match item {
                 PtyItem::Bytes(chunk) => self.on_pty_bytes(chunk, effects),
                 PtyItem::Marker(marker) => self.on_marker(marker, effects),
-                PtyItem::AltScreenChanged(_) => {}
+                // Suppress in stream order: bytes after this item in the same
+                // chunk belong to the full-screen app and must never be captured.
+                PtyItem::AltScreenChanged(true) => self.output.suppress(),
+                PtyItem::AltScreenChanged(false) => {}
             }
         }
     }
 
     pub(super) fn on_pty_bytes(&mut self, chunk: Vec<u8>, effects: &mut Vec<Effect>) {
         match self.session.mode() {
-            Mode::Booting | Mode::Running | Mode::Degraded => {
+            Mode::Running => {
+                self.output.push_bytes(&chunk);
+                self.column.feed(&chunk);
+                effects.push(Effect::WriteTerminal(chunk));
+            }
+            Mode::Booting | Mode::Degraded => {
                 self.column.feed(&chunk);
                 effects.push(Effect::WriteTerminal(chunk));
             }
@@ -191,6 +199,7 @@ impl Deck {
                 Mode::Booting | Mode::Running | Mode::Submitting | Mode::Degraded
             ) =>
             {
+                self.output.finish_command();
                 self.on_command_end(seq, exit_code, at_micros, effects);
             }
             Marker::Echoed if mode == Mode::Submitting => {
@@ -211,6 +220,9 @@ impl Deck {
             }
             Marker::Start { at_micros, .. } if mode == Mode::Submitting => {
                 self.session.command_start = Some(at_micros);
+                if self.config.output_capture {
+                    self.output.begin_command();
+                }
                 self.column.reset();
                 self.session.set_mode(Mode::Running);
                 let held = self.session.take_held();

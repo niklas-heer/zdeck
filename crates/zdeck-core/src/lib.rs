@@ -13,6 +13,7 @@ pub mod info;
 pub mod input;
 pub mod keymap;
 pub mod menu;
+pub mod output;
 pub mod overlay;
 pub mod proto;
 pub mod recall;

@@ -2,7 +2,8 @@
 
 use super::OverlayState;
 use crate::proto::{
-    DirectoryEntry, FileEntry, HistoryEntry, OverlayKind, OverlayRowView, OverlayView, RowMeta,
+    DirectoryEntry, FileEntry, HistoryEntry, OutputToken, OverlayKind, OverlayRowView, OverlayView,
+    RowMeta,
 };
 
 /// Returns the first visible row to show so `selected` stays inside a window of `max_visible` rows.
@@ -83,15 +84,14 @@ impl OverlayState {
         match self.kind {
             OverlayKind::History => String::from("Enter edit · Up/Down navigate · Esc cancel"),
             OverlayKind::Directory => String::from("Enter cd · Up/Down navigate · Esc cancel"),
-            OverlayKind::Files if self.marked.is_empty() => {
+            OverlayKind::Files | OverlayKind::Output if self.marked.is_empty() => {
                 String::from("Enter insert · Tab mark · Esc cancel")
             }
-            OverlayKind::Files => format!(
+            OverlayKind::Files | OverlayKind::Output => format!(
                 "{} marked · Enter insert · Tab mark · Esc cancel",
                 self.marked.len()
             ),
             OverlayKind::Themes => String::from("Enter apply · Up/Down preview · Esc revert"),
-            OverlayKind::Output => String::from("Enter insert · Tab mark · Esc cancel"),
             OverlayKind::Trust => String::from("Enter decide · Up/Down select · Esc dismiss"),
         }
     }
@@ -114,7 +114,10 @@ impl OverlayState {
                 .themes
                 .get(raw)
                 .map(|(name, subtitle)| theme_row(name, subtitle, selected)),
-            OverlayKind::Output | OverlayKind::Trust => None,
+            OverlayKind::Output => self.output.get(raw).map(|token| {
+                output_row(token, selected, self.marked.contains(token.value.as_str()))
+            }),
+            OverlayKind::Trust => None,
         }
     }
 }
@@ -163,6 +166,22 @@ fn file_row(entry: &FileEntry, selected: bool, marked: bool) -> OverlayRowView {
         meta: RowMeta::default(),
         marked,
         is_dir: entry.is_dir,
+    }
+}
+
+fn output_row(token: &OutputToken, selected: bool, marked: bool) -> OverlayRowView {
+    let label = token.kind.label().to_owned();
+    OverlayRowView {
+        primary: single_line(&token.value),
+        secondary: Some(label.clone()),
+        selected,
+        match_indices: Vec::new(),
+        meta: RowMeta {
+            label: Some(label),
+            ..RowMeta::default()
+        },
+        marked,
+        is_dir: false,
     }
 }
 
