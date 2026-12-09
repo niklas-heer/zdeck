@@ -138,15 +138,26 @@ fn format_display_path(path: &Path, home: Option<&Path>) -> String {
 }
 
 fn shorten_home(path: &Path, home: Option<&Path>) -> String {
-    if let Some(home_dir) = home
-        && let Ok(rest) = path.strip_prefix(home_dir)
-    {
-        if rest.as_os_str().is_empty() {
-            return "~".to_owned();
+    if let Some(home_dir) = home {
+        if let Some(short) = strip_home_prefix(path, home_dir) {
+            return short;
         }
-        return format!("~/{}", rest.display());
+        if let Ok(canonical_home) = fs::canonicalize(home_dir)
+            && let Some(short) = strip_home_prefix(path, &canonical_home)
+        {
+            return short;
+        }
     }
     path.display().to_string()
+}
+
+fn strip_home_prefix(path: &Path, home_dir: &Path) -> Option<String> {
+    let rest = path.strip_prefix(home_dir).ok()?;
+    if rest.as_os_str().is_empty() {
+        Some("~".to_owned())
+    } else {
+        Some(format!("~/{}", rest.display()))
+    }
 }
 
 /// Reads the first [`HEADER_READ_BYTES`] of a `#!` text script and extracts a
