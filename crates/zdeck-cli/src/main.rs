@@ -29,8 +29,8 @@ Usage:
   zdeck [options]             Start an interactive session wrapping a persistent Zsh
   zdeck doctor [--json] [--shell <auto|zsh|bash|path>]
                               Check the environment and optional integrations
-  zdeck plugins <check|test|list|iface> [options]
-                              Check, test, or inspect sandboxed Morrow completer plugins
+  zdeck plugins <check|test|list|trust|iface> [options]
+                              Check, test, list, or manage trust for Morrow plugins
   zdeck plugins new <name> [--dir <path>] [--commands <a,b>] [--force]
                               Write a starter completer plugin that passes check and test
   zdeck settings              Change theme, icons, keys, and abbreviations interactively

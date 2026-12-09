@@ -15,6 +15,49 @@ use zdeck_core::{
 
 use crate::theme::Theme;
 
+/// Estimates how many rows `line` occupies when word-wrapped into `width` cells.
+fn wrapped_rows(line: &Line<'_>, width: usize) -> u16 {
+    if width == 0 {
+        return 1;
+    }
+    let total = line.width();
+    if total <= width {
+        return 1;
+    }
+    let mut rows: u16 = 1;
+    let mut col: usize = 0;
+    for span in &line.spans {
+        for piece in span.content.split_inclusive(char::is_whitespace) {
+            let piece_w = unicode_width::UnicodeWidthStr::width(piece);
+            if col > 0 && col.saturating_add(piece_w) > width {
+                rows = rows.saturating_add(1);
+                col = 0;
+            }
+            if piece_w > width {
+                let extra = piece_w.saturating_sub(1).checked_div(width).unwrap_or(0);
+                rows = rows.saturating_add(u16::try_from(extra).unwrap_or(u16::MAX));
+                col = piece_w.checked_rem(width).unwrap_or(0);
+            } else {
+                col = col.saturating_add(piece_w);
+            }
+        }
+    }
+    rows
+}
+
+/// Returns the tight bordered height needed to display `info` at `width`.
+pub fn info_height(info: &InfoView, width: u16, theme: &Theme) -> u16 {
+    let horizontal_chrome: u16 = if width >= 6 { 4 } else { 2 };
+    let inner_width = usize::from(width.saturating_sub(horizontal_chrome));
+    if inner_width == 0 {
+        return 3;
+    }
+    let content_rows = info_lines(info, theme).iter().fold(0_u16, |acc, line| {
+        acc.saturating_add(wrapped_rows(line, inner_width))
+    });
+    content_rows.max(1).saturating_add(2)
+}
+
 /// Renders `info` into `area` inside a rounded bordered block titled with the command name.
 ///
 /// The summary wraps to the panel width; lines that do not fit are clipped.

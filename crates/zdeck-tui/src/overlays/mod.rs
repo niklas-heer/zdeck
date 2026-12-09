@@ -78,8 +78,8 @@ const fn kind_label(kind: OverlayKind) -> (&'static str, Glyph) {
         OverlayKind::Directory => ("Directories", Glyph::Dir),
         OverlayKind::Files => ("Files", Glyph::File),
         OverlayKind::Themes => ("Themes", Glyph::Theme),
-        OverlayKind::Output => ("Output", Glyph::History),
-        OverlayKind::Trust => ("Repo Plugins", Glyph::Theme),
+        OverlayKind::Output => ("Output", Glyph::Command),
+        OverlayKind::Trust => ("Repo Plugins", Glyph::Info),
     }
 }
 
@@ -174,6 +174,26 @@ fn footer_line(overlay: &OverlayView, width: u16, theme: &Theme) -> Option<Line<
 ///
 /// A query wider than the bar shows its end, because the cursor sits there.
 fn render_search(frame: &mut Frame<'_>, area: Rect, overlay: &OverlayView, theme: &Theme) {
+    if overlay.kind == OverlayKind::Trust {
+        let header = overlay
+            .rows
+            .iter()
+            .find(|row| row.selected)
+            .and_then(|row| row.secondary.as_deref())
+            .map_or_else(|| "Plugin status".to_owned(), clean);
+        let fitted = text::fit_text(&header, area.width);
+        let role = if overlay.rows.is_empty() {
+            Role::Dimmed
+        } else {
+            Role::InfoBody
+        };
+        let line = Line::from(Span::styled(fitted, theme.style(role)));
+        frame
+            .buffer_mut()
+            .set_line(area.x, area.y, &line, area.width);
+        return;
+    }
+
     let prompt = match overlay.kind {
         OverlayKind::History => HISTORY_PROMPT,
         OverlayKind::Directory

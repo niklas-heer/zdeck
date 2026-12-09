@@ -5,7 +5,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use zdeck_core::DrawerView;
 
-use super::{render_info, render_menu, render_recall};
+use super::{info::info_height, render_info, render_menu, render_recall};
 use crate::overlays::render_overlay;
 use crate::theme::Theme;
 
@@ -19,7 +19,13 @@ pub fn render_drawer(frame: &mut Frame<'_>, area: Rect, drawer: &DrawerView, the
     }
     match drawer {
         DrawerView::None => {}
-        DrawerView::InfoOnly(info) => render_info(frame, area, info, theme),
+        DrawerView::InfoOnly(info) => {
+            let tight = Rect {
+                height: info_height(info, area.width, theme).min(area.height),
+                ..area
+            };
+            render_info(frame, tight, info, theme);
+        }
         DrawerView::Overlay(overlay) => render_overlay(frame, area, overlay, theme),
         DrawerView::Recall(recall) => render_recall(frame, area, recall, theme),
         DrawerView::Completion { menu, info } => match info {

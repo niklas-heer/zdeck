@@ -369,6 +369,9 @@ fn trust_overlay_shows_decision_path_and_audit_inline() {
     };
     let (buf, _) = draw(&overlay, 120, 6);
     let lines = inner_lines(&buf);
+    let header = lines.first().unwrap();
+    assert!(!header.starts_with('>'), "{header:?}");
+    assert!(header.contains("caps git_branches"), "{header:?}");
     let first = lines.get(1).unwrap();
     assert!(
         first.contains("Deny · .zdeck/plugins/deploy.mr"),
