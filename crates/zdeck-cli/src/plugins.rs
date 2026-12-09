@@ -1,12 +1,13 @@
-//! `zdeck plugins` subcommands: `check`, `test`, `list`, and `iface`.
+//! `zdeck plugins` subcommands: `new`, `check`, `test`, `list`, and `iface`.
 //!
 //! Exposes Morrow's static typechecker, `export_reaches` capability audit,
 //! canonical JSON diagnostics, and sandboxed `test`/`mock` runner directly from
-//! the `zdeck` CLI.
+//! the `zdeck` CLI, plus a `new` scaffold that writes a working starter plugin.
 
 use std::fmt::Write as _;
 use std::fs;
 use std::io::IsTerminal as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -51,6 +52,19 @@ pub enum PluginsCommand {
     },
     /// Print the embedded `zdeck.mr` host interface module.
     Iface,
+    /// Write a starter completer plugin that passes `check` and `test` as-is.
+    New {
+        /// Plugin name; also the file stem (`<name>.mr`).
+        name: String,
+        /// Output directory (defaults to the configured plugin directory).
+        dir: Option<PathBuf>,
+        /// Commands the plugin completes (defaults to `[name]`).
+        commands: Vec<String>,
+        /// Overwrite an existing file.
+        force: bool,
+        /// Optional explicit config file path.
+        config_path: Option<PathBuf>,
+    },
 }
 
 /// Executes a `zdeck plugins` subcommand and returns the process exit code.
@@ -80,6 +94,260 @@ pub fn run(command: &PluginsCommand) -> ExitCode {
             print!("{ZDECK_INTERFACE}");
             ExitCode::SUCCESS
         }
+        PluginsCommand::New {
+            name,
+            dir,
+            commands,
+            force,
+            config_path,
+        } => {
+            let cfg = load_plugin_config(config_path.as_deref());
+            run_new(name, dir.as_deref(), commands, *force, &cfg)
+        }
+    }
+}
+
+/// Longest accepted plugin name or command name, in bytes.
+const MAX_NAME_LEN: usize = 64;
+
+/// Checks that `name` is a clean plugin name: `[a-z][a-z0-9_-]*`, at most
+/// [`MAX_NAME_LEN`] bytes, and not a reserved Morrow module name.
+///
+/// # Errors
+///
+/// Returns a message explaining why the name is rejected.
+pub fn validate_plugin_name(name: &str) -> Result<(), String> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return Err("plugin name must not be empty".to_owned());
+    };
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err(format!(
+            "plugin name '{name}' must be a plain name, not a path"
+        ));
+    }
+    if name.len() > MAX_NAME_LEN {
+        return Err(format!(
+            "plugin name must be at most {MAX_NAME_LEN} characters"
+        ));
+    }
+    let valid = first.is_ascii_lowercase()
+        && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-');
+    if !valid {
+        return Err(format!(
+            "plugin name '{name}' must start with a lowercase letter and use only a-z, 0-9, '_' or '-'"
+        ));
+    }
+    if name == "zdeck" || name == "std" {
+        return Err(format!("plugin name '{name}' is reserved"));
+    }
+    Ok(())
+}
+
+/// Checks that `command` is safe to embed in a Morrow string literal and
+/// looks like a command name: ASCII letters, digits, `.`, `_`, `+`, `:` or
+/// `-`, not starting with `-`.
+///
+/// # Errors
+///
+/// Returns a message explaining why the command is rejected.
+pub fn validate_command_name(command: &str) -> Result<(), String> {
+    let allowed =
+        |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '+' | ':' | '-');
+    if command.is_empty()
+        || command.len() > MAX_NAME_LEN
+        || command.starts_with('-')
+        || !command.chars().all(allowed)
+    {
+        return Err(format!(
+            "invalid command name '{command}' (use letters, digits, '.', '_', '+', ':' or '-')"
+        ));
+    }
+    Ok(())
+}
+
+/// Renders the starter plugin for `name` completing `commands`.
+///
+/// `commands` must be non-empty and already validated.
+#[must_use]
+pub fn scaffold_plugin_source(name: &str, commands: &[String]) -> String {
+    let command_list = commands
+        .iter()
+        .map(|cmd| format!("\"{cmd}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let first = commands.first().map_or(name, String::as_str);
+    PLUGIN_TEMPLATE
+        .replace("{{NAME}}", name)
+        .replace("{{COMMANDS}}", &command_list)
+        .replace("{{FIRST}}", first)
+}
+
+/// Starter plugin. `{{NAME}}`, `{{COMMANDS}}`, and `{{FIRST}}` are filled in by
+/// [`scaffold_plugin_source`].
+const PLUGIN_TEMPLATE: &str = r#"// {{NAME}}: a zdeck completer plugin written in Morrow.
+//
+// zdeck compiles this file, checks it against the host interface
+// (`zdeck plugins iface` prints it), and calls `complete` while you type.
+// The plugin runs sandboxed: it can only reach the host functions it calls,
+// and `zdeck plugins check` lists them.
+
+import zdeck
+
+/// Commands this plugin completes. zdeck only runs `complete` when the
+/// command line starts with one of these, so other commands never pay for it.
+pub const COMMANDS: List<String> = [{{COMMANDS}}]
+
+/// Subcommands with a short description shown in the menu.
+fn subcommands() -> Map<String, String> {
+    [
+        "build": "compile the project",
+        "help": "show help for a subcommand",
+        "run": "run the project",
+    ]
+}
+
+/// Flags offered when the current word starts with `-`.
+fn flags() -> Map<String, String> {
+    [
+        "--help": "show help",
+        "--verbose": "print more output",
+    ]
+}
+
+/// Menu rows for every entry in `about` that starts with `prefix`.
+fn rows(about: Map<String, String>, prefix: String, kind: zdeck.Kind) -> List<zdeck.Candidate> {
+    about
+        .keys()
+        .filter(|name| name.starts_with(prefix))
+        .map(|name| zdeck.Candidate(value: name, description: about.get(name), kind: kind))
+}
+
+/// Completion candidates for the current command line.
+///
+/// `ctx.words` holds the words before the cursor, `ctx.current` the word
+/// being typed, and `ctx.cwd` the shell's working directory.
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    if ctx.current.starts_with("-") {
+        return rows(flags(), ctx.current, zdeck.Kind::Flag)
+    }
+    if ctx.words.len() == 1 {
+        return rows(subcommands(), ctx.current, zdeck.Kind::Subcommand)
+    }
+    // Add more cases here, for example branch names from
+    // `zdeck.git_branches(ctx.cwd)` with `zdeck.Kind::Branch`.
+    []
+}
+
+// Tests run with `zdeck plugins test <file>`. Use `mock` to fake host calls,
+// for example: `mock zdeck.git_branches = |cwd| ["main"]`.
+
+fn at(words: List<String>, current: String) -> zdeck.Context {
+    zdeck.Context(words: words, current: current, cwd: "/tmp")
+}
+
+fn values(rows: List<zdeck.Candidate>) -> List<String> {
+    rows.map(|row| row.value)
+}
+
+test "subcommands complete from a prefix" {
+    assert_eq(complete(at(["{{FIRST}}"], "b")) |> values, ["build"])
+}
+
+test "flags complete after a dash" {
+    let out = complete(at(["{{FIRST}}", "build"], "--v"))
+    assert_eq(out |> values, ["--verbose"])
+    assert_eq(out[0].description, Some("print more output"))
+}
+
+test "later arguments get nothing yet" {
+    assert_eq(complete(at(["{{FIRST}}", "build"], "x")), [])
+}
+"#;
+
+fn run_new(
+    name: &str,
+    dir: Option<&Path>,
+    commands: &[String],
+    force: bool,
+    cfg: &PluginConfig,
+) -> ExitCode {
+    if let Err(message) = validate_plugin_name(name) {
+        eprintln!("zdeck: {message}");
+        return ExitCode::from(CHECK_FAILURE);
+    }
+    let commands = if commands.is_empty() {
+        vec![name.to_owned()]
+    } else {
+        commands.to_vec()
+    };
+    if let Some(message) = commands
+        .iter()
+        .find_map(|cmd| validate_command_name(cmd).err())
+    {
+        eprintln!("zdeck: {message}");
+        return ExitCode::from(CHECK_FAILURE);
+    }
+    let Some(out_dir) = dir.map(Path::to_path_buf).or_else(|| cfg.dir.clone()) else {
+        eprintln!("zdeck: no plugin directory configured; pass --dir <path>");
+        return ExitCode::from(CHECK_FAILURE);
+    };
+    if let Err(err) = fs::create_dir_all(&out_dir) {
+        eprintln!("zdeck: cannot create {}: {err}", out_dir.display());
+        return ExitCode::from(CHECK_FAILURE);
+    }
+    let path = out_dir.join(format!("{name}.mr"));
+    let source = scaffold_plugin_source(name, &commands);
+    // `create_new` refuses an existing file atomically, without a stat race.
+    let opened = if force {
+        fs::File::create(&path)
+    } else {
+        fs::File::options().write(true).create_new(true).open(&path)
+    };
+    let written = match opened {
+        Ok(mut file) => file.write_all(source.as_bytes()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            eprintln!(
+                "zdeck: {} already exists; pass --force to overwrite it",
+                path.display()
+            );
+            return ExitCode::from(CHECK_FAILURE);
+        }
+        Err(err) => Err(err),
+    };
+    if let Err(err) = written {
+        eprintln!("zdeck: cannot write {}: {err}", path.display());
+        return ExitCode::from(CHECK_FAILURE);
+    }
+
+    let shown = path.display();
+    println!("created {shown}");
+    println!("  completes: {}", commands.join(", "));
+    println!();
+    println!("Next steps:");
+    println!("  Typecheck it and list the host functions it calls:");
+    println!("    zdeck plugins check {shown}");
+    println!("  Run its test blocks:");
+    println!("    zdeck plugins test {shown}");
+    match cfg.dir.as_deref() {
+        Some(plugin_dir) if same_dir(plugin_dir, &out_dir) => {
+            println!("  Confirm zdeck loads it:");
+            println!("    zdeck plugins list");
+        }
+        Some(plugin_dir) => println!(
+            "  zdeck loads plugins from {}; move the file there to use it.",
+            plugin_dir.display()
+        ),
+        None => {}
+    }
+    ExitCode::SUCCESS
+}
+
+/// Returns `true` when `a` and `b` name the same directory.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
     }
 }
 

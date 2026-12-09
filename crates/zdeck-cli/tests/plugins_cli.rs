@@ -233,3 +233,154 @@ pub fn config() -> Config {{
     assert_eq!(listed["plugins"][0]["commands"][0], "git");
     assert!(listed["plugins"][0]["cached"].is_boolean());
 }
+
+/// Runs `zdeck` with `args` and an isolated `XDG_CONFIG_HOME` under `home`.
+#[allow(clippy::expect_used, reason = "test helper may fail loudly")]
+fn zdeck_in(home: &std::path::Path, args: &[&std::ffi::OsStr]) -> std::process::Output {
+    Command::new(zdeck_bin())
+        .args(args)
+        .env("XDG_CONFIG_HOME", home.join("xdg"))
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .output()
+        .expect("run zdeck")
+}
+
+#[test]
+fn plugins_new_scaffold_passes_check_and_test_and_respects_force() {
+    let home = TempDir::new().expect("temp dir");
+    let out_dir = home.path().join("out");
+    let new_args = |force: bool| {
+        let mut args: Vec<&std::ffi::OsStr> = vec![
+            "plugins".as_ref(),
+            "new".as_ref(),
+            "mytool".as_ref(),
+            "--dir".as_ref(),
+            out_dir.as_os_str(),
+            "--commands".as_ref(),
+            "mytool,mt".as_ref(),
+        ];
+        if force {
+            args.push("--force".as_ref());
+        }
+        args
+    };
+
+    let created = zdeck_in(home.path(), &new_args(false));
+    assert!(
+        created.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let path = out_dir.join("mytool.mr");
+    let source = fs::read_to_string(&path).expect("scaffold written");
+    assert!(source.contains(r#"pub const COMMANDS: List<String> = ["mytool", "mt"]"#));
+    assert!(source.contains("pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate>"));
+    assert!(source.contains("zdeck.Kind::Subcommand"));
+    assert!(source.contains("zdeck.Kind::Flag"));
+    let stdout = String::from_utf8_lossy(&created.stdout);
+    assert!(stdout.contains("zdeck plugins check"), "stdout: {stdout}");
+    assert!(stdout.contains("zdeck plugins test"), "stdout: {stdout}");
+
+    let check = zdeck_in(
+        home.path(),
+        &["plugins".as_ref(), "check".as_ref(), path.as_os_str()],
+    );
+    assert!(
+        check.status.success(),
+        "check stderr: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(String::from_utf8_lossy(&check.stdout).contains("commands: mytool, mt"));
+
+    let test = zdeck_in(
+        home.path(),
+        &["plugins".as_ref(), "test".as_ref(), path.as_os_str()],
+    );
+    let test_out = String::from_utf8_lossy(&test.stdout);
+    assert!(test.status.success(), "test stdout: {test_out}");
+    assert!(test_out.contains("0 failed"), "test stdout: {test_out}");
+    assert!(
+        !test_out.contains("result: 0 passed"),
+        "test stdout: {test_out}"
+    );
+
+    // An existing file is kept unless `--force` is given.
+    fs::write(&path, "// my edits\n").expect("edit scaffold");
+    let refused = zdeck_in(home.path(), &new_args(false));
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--force"));
+    assert_eq!(fs::read_to_string(&path).expect("read"), "// my edits\n");
+
+    let forced = zdeck_in(home.path(), &new_args(true));
+    assert!(
+        forced.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    assert_eq!(fs::read_to_string(&path).expect("read"), source);
+}
+
+#[test]
+fn plugins_new_defaults_to_the_configured_plugin_dir() {
+    let home = TempDir::new().expect("temp dir");
+    let out = zdeck_in(
+        home.path(),
+        &["plugins".as_ref(), "new".as_ref(), "deploy".as_ref()],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let path = home.path().join("xdg/zdeck/plugins/deploy.mr");
+    let source = fs::read_to_string(&path).expect("scaffold in plugin dir");
+    assert!(source.contains(r#"pub const COMMANDS: List<String> = ["deploy"]"#));
+
+    let list = zdeck_in(
+        home.path(),
+        &["plugins".as_ref(), "list".as_ref(), "--json".as_ref()],
+    );
+    assert!(list.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&list.stdout).expect("list json");
+    assert_eq!(report["plugins"][0]["name"], "deploy");
+}
+
+#[test]
+fn plugins_new_rejects_invalid_names() {
+    let home = TempDir::new().expect("temp dir");
+    let out_dir = home.path().join("out");
+    for name in ["../evil", "foo/bar", "Upper", "1st", "zdeck", ".."] {
+        let out = zdeck_in(
+            home.path(),
+            &[
+                "plugins".as_ref(),
+                "new".as_ref(),
+                name.as_ref(),
+                "--dir".as_ref(),
+                out_dir.as_os_str(),
+            ],
+        );
+        assert!(!out.status.success(), "{name} should be rejected");
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).is_empty(),
+            "{name} needs an error message"
+        );
+    }
+    let bad_command = zdeck_in(
+        home.path(),
+        &[
+            "plugins".as_ref(),
+            "new".as_ref(),
+            "ok".as_ref(),
+            "--dir".as_ref(),
+            out_dir.as_os_str(),
+            "--commands".as_ref(),
+            "a\"b".as_ref(),
+        ],
+    );
+    assert!(!bad_command.status.success());
+    assert!(
+        !home.path().join("evil.mr").exists() && !out_dir.exists(),
+        "nothing is written for rejected names"
+    );
+}

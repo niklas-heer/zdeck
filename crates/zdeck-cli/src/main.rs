@@ -31,6 +31,8 @@ Usage:
                               Check the environment and optional integrations
   zdeck plugins <check|test|list|iface> [options]
                               Check, test, or inspect sandboxed Morrow completer plugins
+  zdeck plugins new <name> [--dir <path>] [--commands <a,b>] [--force]
+                              Write a starter completer plugin that passes check and test
   zdeck settings              Change theme, icons, keys, and abbreviations interactively
   zdeck themes                List color themes with swatches (plain names when piped)
   zdeck version               Print the version
@@ -251,10 +253,11 @@ fn parse_settings<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command
 /// Parses the arguments after `plugins`.
 fn parse_plugins<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
     let Some(sub) = rest.next() else {
-        return Err("plugins requires a subcommand (check, test, list, or iface)".to_owned());
+        return Err("plugins requires a subcommand (new, check, test, list, or iface)".to_owned());
     };
     match sub {
         "iface" => no_more(rest, Command::Plugins(plugins::PluginsCommand::Iface)),
+        "new" => parse_plugins_new(rest),
         "list" => {
             let mut json = false;
             let mut config_path = None;
@@ -312,9 +315,66 @@ fn parse_plugins<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command,
             Ok(Command::Plugins(cmd))
         }
         other => Err(format!(
-            "unknown plugins subcommand '{other}' (expected check, test, list, or iface)"
+            "unknown plugins subcommand '{other}' (expected new, check, test, list, or iface)"
         )),
     }
+}
+
+/// Parses the arguments after `plugins new`.
+fn parse_plugins_new<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
+    let mut name: Option<String> = None;
+    let mut dir = None;
+    let mut commands = Vec::new();
+    let mut force = false;
+    let mut config_path = None;
+    while let Some(arg) = rest.next() {
+        if arg == "--force" {
+            force = true;
+        } else if arg == "--dir" {
+            dir = Some(path_value("--dir", rest.next())?);
+        } else if let Some(value) = arg.strip_prefix("--dir=") {
+            dir = Some(path_value("--dir", Some(value))?);
+        } else if arg == "--commands" {
+            commands = command_list(rest.next())?;
+        } else if let Some(value) = arg.strip_prefix("--commands=") {
+            commands = command_list(Some(value))?;
+        } else if arg == "--config" {
+            config_path = Some(path_value("--config", rest.next())?);
+        } else if let Some(value) = arg.strip_prefix("--config=") {
+            config_path = Some(path_value("--config", Some(value))?);
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown plugins new option '{arg}'"));
+        } else if name.is_some() {
+            return Err(format!("unexpected extra argument '{arg}'"));
+        } else {
+            name = Some(arg.to_owned());
+        }
+    }
+    let Some(name) = name else {
+        return Err("plugins new requires a plugin name".to_owned());
+    };
+    Ok(Command::Plugins(plugins::PluginsCommand::New {
+        name,
+        dir,
+        commands,
+        force,
+        config_path,
+    }))
+}
+
+/// Splits a `--commands a,b` value into trimmed, non-empty names.
+fn command_list(value: Option<&str>) -> Result<Vec<String>, String> {
+    let commands: Vec<String> = value
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|cmd| !cmd.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if commands.is_empty() {
+        return Err("--commands requires a comma-separated list of command names".to_owned());
+    }
+    Ok(commands)
 }
 
 /// Rejects trailing arguments after a command that takes none.
