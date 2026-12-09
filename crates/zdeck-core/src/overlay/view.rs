@@ -91,6 +91,8 @@ impl OverlayState {
                 self.marked.len()
             ),
             OverlayKind::Themes => String::from("Enter apply · Up/Down preview · Esc revert"),
+            OverlayKind::Output => String::from("Enter insert · Tab mark · Esc cancel"),
+            OverlayKind::Trust => String::from("Enter decide · Up/Down select · Esc dismiss"),
         }
     }
 
@@ -112,6 +114,7 @@ impl OverlayState {
                 .themes
                 .get(raw)
                 .map(|(name, subtitle)| theme_row(name, subtitle, selected)),
+            OverlayKind::Output | OverlayKind::Trust => None,
         }
     }
 }

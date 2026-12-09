@@ -32,6 +32,25 @@ pub const GIT_REMOTES_FUEL: u64 = 250;
 /// Fuel charged when a plugin calls `zdeck.env`.
 pub const ENV_FUEL: u64 = 20;
 
+/// Base fuel charged when a plugin calls `zdeck.read_project_file`.
+pub const READ_PROJECT_FILE_FUEL: u64 = 300;
+
+/// Fuel charged when a plugin calls `zdeck.ssh_hosts`.
+pub const SSH_HOSTS_FUEL: u64 = 200;
+
+/// Host-owned execution scope passed to [`dispatch_host_call`].
+///
+/// Prevents a plugin from escaping the active query's working directory or
+/// reading undeclared project files.
+#[derive(Debug, Clone, Copy)]
+pub struct HostScope<'a> {
+    /// Trusted working directory of the active completion query.
+    pub cwd: &'a str,
+    /// Optional allowlist of declared `pub const READS` filenames enforced on
+    /// `read_project_file` calls (when `Some`, undeclared names are denied).
+    pub allowed_reads: Option<&'a [String]>,
+}
+
 /// Hardened git config overrides matching `GitProvider` so untrusted repos
 /// cannot execute `core.fsmonitor` or custom hooks during completion.
 const SAFE_GIT_CONFIG: &[&str] = &[
@@ -74,13 +93,29 @@ pub trait PluginHost: Send + Sync {
 
     /// Returns an allowlisted environment variable, or `None` if unset or denied.
     fn env(&self, name: &str) -> Option<String>;
+
+    /// Reads a confined UTF-8 project file relative to `host_cwd` (up to repo root).
+    fn read_project_file(
+        &self,
+        _host_cwd: &str,
+        _name: &str,
+        _cancel: &CancelToken,
+    ) -> Option<String> {
+        None
+    }
+
+    /// Returns literal `Host` aliases safely parsed from `~/.ssh/config`.
+    fn ssh_hosts(&self, _cancel: &CancelToken) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Dispatches a typed [`ExternCall`] decoded by `bindings::decode_pending_call`
-/// against `host` and `policy`.
+/// against `host`, `policy`, and the host-owned `scope`.
 pub fn dispatch_host_call(
     host: &dyn PluginHost,
     policy: &CapabilityPolicy,
+    scope: HostScope<'_>,
     call: ExternCall,
     cancel: &CancelToken,
 ) -> HostCallReply {
@@ -95,8 +130,9 @@ pub fn dispatch_host_call(
     }
 
     match call {
-        ExternCall::GitBranches { cwd } => {
-            let value = host.git_branches(&cwd, cancel).and_then(|branches| {
+        ExternCall::GitBranches { .. } => {
+            // Bind directory authority to the host query's `cwd`.
+            let value = host.git_branches(scope.cwd, cancel).and_then(|branches| {
                 branches
                     .into_value()
                     .map_err(|err| HostError::new(err.message))
@@ -106,8 +142,8 @@ pub fn dispatch_host_call(
                 fuel: GIT_BRANCHES_FUEL,
             }
         }
-        ExternCall::GitRemotes { cwd } => {
-            let value = host.git_remotes(&cwd, cancel).and_then(|remotes| {
+        ExternCall::GitRemotes { .. } => {
+            let value = host.git_remotes(scope.cwd, cancel).and_then(|remotes| {
                 remotes
                     .into_value()
                     .map_err(|err| HostError::new(err.message))
@@ -129,6 +165,39 @@ pub fn dispatch_host_call(
             HostCallReply {
                 value,
                 fuel: ENV_FUEL,
+            }
+        }
+        ExternCall::ReadProjectFile { name } => {
+            if let Some(allowed) = scope.allowed_reads
+                && !allowed.iter().any(|entry| entry == &name)
+            {
+                return HostCallReply {
+                    value: Option::<String>::None
+                        .into_value()
+                        .map_err(|err| HostError::new(err.message)),
+                    fuel: READ_PROJECT_FILE_FUEL,
+                };
+            }
+            let content = host.read_project_file(scope.cwd, &name, cancel);
+            let extra_fuel = content
+                .as_deref()
+                .map_or(0, |text| u64::try_from(text.len() / 64).unwrap_or(u64::MAX));
+            let value = content
+                .into_value()
+                .map_err(|err| HostError::new(err.message));
+            HostCallReply {
+                value,
+                fuel: READ_PROJECT_FILE_FUEL.saturating_add(extra_fuel),
+            }
+        }
+        ExternCall::SshHosts => {
+            let hosts = host.ssh_hosts(cancel);
+            let value = hosts
+                .into_value()
+                .map_err(|err| HostError::new(err.message));
+            HostCallReply {
+                value,
+                fuel: SSH_HOSTS_FUEL,
             }
         }
     }

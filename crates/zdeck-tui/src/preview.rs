@@ -74,6 +74,8 @@ fn sample_status() -> StatusView {
         jobs: 0,
         venv: None,
         is_ssh: false,
+        risk: None,
+        plugin_badge: None,
     }
 }
 
@@ -119,6 +121,9 @@ fn sample_drawer() -> DrawerView {
             active_flag: Some("--signoff  add a Signed-off-by trailer".to_owned()),
             expected_arg: None,
             examples: vec!["git commit -m \"fix: typo\"".to_owned()],
+            risk: Vec::new(),
+            globs: Vec::new(),
+            vars: Vec::new(),
         }),
     }
 }

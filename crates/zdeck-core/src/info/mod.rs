@@ -97,6 +97,9 @@ pub fn build_info_view(
         active_flag,
         expected_arg,
         examples,
+        risk: Vec::new(),
+        globs: Vec::new(),
+        vars: Vec::new(),
     })
 }
 

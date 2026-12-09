@@ -478,7 +478,7 @@ impl Deck {
                 self.history.seed(entries);
                 self.on_history_seeded(effects);
             }
-            ShellFrame::Sync { .. } => {}
+            ShellFrame::Vars { .. } | ShellFrame::Sync { .. } => {}
         }
     }
 

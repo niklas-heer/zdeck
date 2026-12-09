@@ -12,7 +12,7 @@
 ///
 /// Add it to a plugin's `SourceSet` as module `zdeck` so the plugin compiles against the very
 /// interface this host implements.
-pub const INTERFACE_SOURCE: &str = r"/// Host interface for zdeck, a shell completion engine that loads Morrow completer plugins.
+pub const INTERFACE_SOURCE: &str = r#"/// Host interface for zdeck, a shell completion engine that loads Morrow completer plugins.
 ///
 /// The host implements the externs below. Plugins supply the expected export and metadata.
 
@@ -22,6 +22,9 @@ pub enum Kind {
     Flag,
     Branch,
     File,
+    Directory,
+    Value,
+    Host,
 }
 
 /// One row in the completion menu. Higher `weight` sorts first.
@@ -48,12 +51,23 @@ pub extern fn git_remotes(cwd: String) -> List<String>
 /// Value of environment variable `name`, if the host chooses to expose it.
 pub extern fn env(name: String) -> Option<String>
 
+/// UTF-8 contents of a declared project file (e.g. `"Cargo.toml"`, `"package.json"`),
+/// searched upward from the host query's working directory to the repository root.
+/// Strictly confined: rejects `..`, absolute paths, symlinks, secret files, and binary content.
+pub extern fn read_project_file(name: String) -> Option<String>
+
+/// Literal `Host` aliases parsed safely from `~/.ssh/config` (never exposes keys, users, or ProxyCommand).
+pub extern fn ssh_hosts() -> List<String>
+
 /// Completion candidates for the current command line.
 expect pub fn complete(ctx: Context) -> List<Candidate>
 
 /// Command names the host can use to route requests to this plugin.
 expect pub const COMMANDS?: List<String>
-";
+
+/// Project file names this plugin declares it may read via `read_project_file`.
+expect pub const READS?: List<String>
+"#;
 
 /// What a completion candidate inserts.
 ///
@@ -74,6 +88,12 @@ pub enum Kind {
     Branch,
     /// Morrow variant `File`.
     File,
+    /// Morrow variant `Directory`.
+    Directory,
+    /// Morrow variant `Value`.
+    Value,
+    /// Morrow variant `Host`.
+    Host,
 }
 
 impl ::morrow::IntoValue for Kind {
@@ -85,6 +105,9 @@ impl ::morrow::IntoValue for Kind {
             Self::Flag => ("Flag", ::std::vec::Vec::new()),
             Self::Branch => ("Branch", ::std::vec::Vec::new()),
             Self::File => ("File", ::std::vec::Vec::new()),
+            Self::Directory => ("Directory", ::std::vec::Vec::new()),
+            Self::Value => ("Value", ::std::vec::Vec::new()),
+            Self::Host => ("Host", ::std::vec::Vec::new()),
         };
         ::std::result::Result::Ok(::morrow::HostValue::Variant {
             type_name: ::std::string::String::from("zdeck.Kind"),
@@ -118,6 +141,9 @@ impl ::morrow::FromValue for Kind {
             ("Flag", []) => ::std::result::Result::Ok(Self::Flag),
             ("Branch", []) => ::std::result::Result::Ok(Self::Branch),
             ("File", []) => ::std::result::Result::Ok(Self::File),
+            ("Directory", []) => ::std::result::Result::Ok(Self::Directory),
+            ("Value", []) => ::std::result::Result::Ok(Self::Value),
+            ("Host", []) => ::std::result::Result::Ok(Self::Host),
             _ => ::std::result::Result::Err(::morrow::ValueConversionError::new(::std::format!(
                 "enum `zdeck.Kind` has no variant `{variant_name}` with {} payload values",
                 fields.len()
@@ -271,11 +297,21 @@ pub enum Capability {
     GitRemotes,
     /// `extern fn zdeck.env(name: String) -> Option<String>`.
     Env,
+    /// `extern fn zdeck.read_project_file(name: String) -> Option<String>`.
+    ReadProjectFile,
+    /// `extern fn zdeck.ssh_hosts() -> List<String>`.
+    SshHosts,
 }
 
 impl Capability {
     /// Every capability, in interface declaration order.
-    pub const ALL: &'static [Self] = &[Self::GitBranches, Self::GitRemotes, Self::Env];
+    pub const ALL: &'static [Self] = &[
+        Self::GitBranches,
+        Self::GitRemotes,
+        Self::Env,
+        Self::ReadProjectFile,
+        Self::SshHosts,
+    ];
 
     /// The qualified Morrow name of the extern, e.g. `zdeck.git_branches`.
     #[must_use]
@@ -284,6 +320,8 @@ impl Capability {
             Self::GitBranches => "zdeck.git_branches",
             Self::GitRemotes => "zdeck.git_remotes",
             Self::Env => "zdeck.env",
+            Self::ReadProjectFile => "zdeck.read_project_file",
+            Self::SshHosts => "zdeck.ssh_hosts",
         }
     }
 
@@ -294,6 +332,8 @@ impl Capability {
             "zdeck.git_branches" => ::std::option::Option::Some(Self::GitBranches),
             "zdeck.git_remotes" => ::std::option::Option::Some(Self::GitRemotes),
             "zdeck.env" => ::std::option::Option::Some(Self::Env),
+            "zdeck.read_project_file" => ::std::option::Option::Some(Self::ReadProjectFile),
+            "zdeck.ssh_hosts" => ::std::option::Option::Some(Self::SshHosts),
             _ => ::std::option::Option::None,
         }
     }
@@ -305,6 +345,8 @@ impl Capability {
             Self::GitBranches => "git_branches",
             Self::GitRemotes => "git_remotes",
             Self::Env => "env",
+            Self::ReadProjectFile => "read_project_file",
+            Self::SshHosts => "ssh_hosts",
         }
     }
 
@@ -315,6 +357,8 @@ impl Capability {
             "git_branches" => ::std::option::Option::Some(Self::GitBranches),
             "git_remotes" => ::std::option::Option::Some(Self::GitRemotes),
             "env" => ::std::option::Option::Some(Self::Env),
+            "read_project_file" => ::std::option::Option::Some(Self::ReadProjectFile),
+            "ssh_hosts" => ::std::option::Option::Some(Self::SshHosts),
             _ => ::std::option::Option::None,
         }
     }
@@ -358,6 +402,8 @@ pub fn deferred_linker<S>() -> ::std::result::Result<::morrow::Linker<S>, ::morr
     linker.defer("zdeck.git_branches")?;
     linker.defer("zdeck.git_remotes")?;
     linker.defer("zdeck.env")?;
+    linker.defer("zdeck.read_project_file")?;
+    linker.defer("zdeck.ssh_hosts")?;
     ::std::result::Result::Ok(linker)
 }
 
@@ -384,6 +430,13 @@ pub enum ExternCall {
         /// Morrow parameter `name: String`.
         name: ::std::string::String,
     },
+    /// Call of `zdeck.read_project_file(name: String) -> Option<String>`; answer it with a `Option<String>` value.
+    ReadProjectFile {
+        /// Morrow parameter `name: String`.
+        name: ::std::string::String,
+    },
+    /// Call of `zdeck.ssh_hosts() -> List<String>`; answer it with a `List<String>` value.
+    SshHosts,
 }
 
 impl ExternCall {
@@ -394,6 +447,8 @@ impl ExternCall {
             Self::GitBranches { .. } => "zdeck.git_branches",
             Self::GitRemotes { .. } => "zdeck.git_remotes",
             Self::Env { .. } => "zdeck.env",
+            Self::ReadProjectFile { .. } => "zdeck.read_project_file",
+            Self::SshHosts => "zdeck.ssh_hosts",
         }
     }
 }
@@ -433,6 +488,20 @@ pub fn decode_pending_call<S>(
             ::std::result::Result::Ok(ExternCall::Env {
                 name: bindgen_from(a0, "argument `name` of `zdeck.env`")?,
             })
+        }
+        "zdeck.read_project_file" => {
+            let [a0] = args else {
+                return ::std::result::Result::Err(bindgen_arity(name, 1, args.len()));
+            };
+            ::std::result::Result::Ok(ExternCall::ReadProjectFile {
+                name: bindgen_from(a0, "argument `name` of `zdeck.read_project_file`")?,
+            })
+        }
+        "zdeck.ssh_hosts" => {
+            let [] = args else {
+                return ::std::result::Result::Err(bindgen_arity(name, 0, args.len()));
+            };
+            ::std::result::Result::Ok(ExternCall::SshHosts)
         }
         _ => ::std::result::Result::Err(::morrow::ValueConversionError::new(::std::format!(
             "extern `{name}` is not part of the `zdeck` interface"
@@ -579,6 +648,16 @@ const BINDGEN_EXTERNS: &[BindgenSignature] = &[
         signature: "(String) -> Option<String>",
         types: &[],
     },
+    BindgenSignature {
+        name: "zdeck.read_project_file",
+        signature: "(String) -> Option<String>",
+        types: &[],
+    },
+    BindgenSignature {
+        name: "zdeck.ssh_hosts",
+        signature: "() -> List<String>",
+        types: &[],
+    },
 ];
 
 /// The exports every plugin must provide, in canonical structural form.
@@ -594,7 +673,10 @@ const BINDGEN_EXPORTS: &[BindgenSignature] = &[BindgenSignature {
             "zdeck.Context",
             "record { words: List<String>, current: String, cwd: String }",
         ),
-        ("zdeck.Kind", "enum { Subcommand, Flag, Branch, File }"),
+        (
+            "zdeck.Kind",
+            "enum { Subcommand, Flag, Branch, File, Directory, Value, Host }",
+        ),
     ],
 }];
 
@@ -680,7 +762,10 @@ pub fn instantiate_deferred<S>(
 }
 
 /// Expected guest metadata as (name, type, optional).
-const BINDGEN_CONSTS: &[(&str, &str, bool)] = &[("COMMANDS", "List<String>", true)];
+const BINDGEN_CONSTS: &[(&str, &str, bool)] = &[
+    ("COMMANDS", "List<String>", true),
+    ("READS", "List<String>", true),
+];
 
 /// Command names the host can use to route requests to this plugin.
 ///
@@ -690,6 +775,23 @@ pub fn commands(
     program: &::morrow::Program,
 ) -> ::std::option::Option<::std::vec::Vec<::std::string::String>> {
     let found = program.find_pub_const("COMMANDS")?;
+    let ::morrow::PublicConstValue::StringList(indices) = &found.value else {
+        return ::std::option::Option::None;
+    };
+    indices
+        .iter()
+        .map(|&index| program.string(index).map(::std::borrow::ToOwned::to_owned))
+        .collect::<::std::option::Option<_>>()
+}
+
+/// Project file names this plugin declares it may read via `read_project_file`.
+///
+/// Read `READS` as `List<String>`. Returns `None` if it is absent or has the wrong type.
+#[must_use]
+pub fn reads(
+    program: &::morrow::Program,
+) -> ::std::option::Option<::std::vec::Vec<::std::string::String>> {
+    let found = program.find_pub_const("READS")?;
     let ::morrow::PublicConstValue::StringList(indices) = &found.value else {
         return ::std::option::Option::None;
     };

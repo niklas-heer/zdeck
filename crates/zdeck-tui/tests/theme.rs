@@ -6,7 +6,7 @@ use zdeck_tui::theme::{Theme, ThemeError};
 
 /// Every role with its TOML key. `role_index` has no wildcard arm, so adding a
 /// `Role` variant fails to compile until this file lists it.
-const ROLE_NAMES: [(Role, &str); 41] = [
+const ROLE_NAMES: [(Role, &str); 43] = [
     (Role::Default, "default"),
     (Role::PromptSymbol, "prompt_symbol"),
     (Role::PromptSymbolError, "prompt_symbol_error"),
@@ -48,6 +48,8 @@ const ROLE_NAMES: [(Role, &str); 41] = [
     (Role::Dimmed, "dimmed"),
     (Role::SelectionAccent, "selection_accent"),
     (Role::OverlayMark, "overlay_mark"),
+    (Role::RiskCaution, "risk_caution"),
+    (Role::RiskDanger, "risk_danger"),
 ];
 
 const fn role_index(role: Role) -> usize {
@@ -93,6 +95,8 @@ const fn role_index(role: Role) -> usize {
         Role::Dimmed => 38,
         Role::SelectionAccent => 39,
         Role::OverlayMark => 40,
+        Role::RiskCaution => 41,
+        Role::RiskDanger => 42,
     }
 }
 
@@ -124,10 +128,10 @@ const fn is_ansi16(color: Color) -> bool {
 }
 
 #[test]
-fn role_list_covers_all_41_variants_once() {
+fn role_list_covers_all_variants_once() {
     let mut indices: Vec<usize> = all_roles().map(role_index).collect();
     indices.sort_unstable();
-    assert_eq!(indices, (0..41).collect::<Vec<_>>());
+    assert_eq!(indices, (0..ROLE_NAMES.len()).collect::<Vec<_>>());
 }
 
 #[test]

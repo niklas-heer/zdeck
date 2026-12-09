@@ -30,8 +30,26 @@ fn render_row(
         Role::MenuItem
     };
     let (lead, text, base) = match overlay.kind {
-        OverlayKind::History | OverlayKind::Directory => (Vec::new(), row.primary.clone(), base),
+        OverlayKind::History | OverlayKind::Directory | OverlayKind::Trust => {
+            (Vec::new(), row.primary.clone(), base)
+        }
         OverlayKind::Files => file_parts(overlay, row, base, theme),
+        OverlayKind::Output => {
+            let lead = if row.marked {
+                vec![
+                    StyledSpan::new(theme.glyph(Glyph::Marked), Role::OverlayMark),
+                    StyledSpan::new(" ", base),
+                ]
+            } else if overlay.marked_count > 0 {
+                vec![
+                    StyledSpan::new(theme.glyph(Glyph::Unmarked), Role::Dimmed),
+                    StyledSpan::new(" ", base),
+                ]
+            } else {
+                Vec::new()
+            };
+            (lead, row.primary.clone(), base)
+        }
         OverlayKind::Themes => (
             vec![
                 StyledSpan::new(theme.glyph(Glyph::Theme), Role::SelectionAccent),

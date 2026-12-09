@@ -38,6 +38,8 @@ fn status() -> StatusView {
         jobs: 1,
         venv: None,
         is_ssh: false,
+        risk: None,
+        plugin_badge: None,
     }
 }
 
@@ -92,6 +94,9 @@ fn completion_drawer() -> DrawerView {
         active_flag: Some("-b creates a branch".to_owned()),
         expected_arg: Some("<branch>".to_owned()),
         examples: vec!["git checkout -b feat".to_owned()],
+        risk: Vec::new(),
+        globs: Vec::new(),
+        vars: Vec::new(),
     };
     DrawerView::Completion {
         menu,
@@ -419,6 +424,9 @@ fn info_only_drawer_renders_title_and_examples() {
         active_flag: None,
         expected_arg: None,
         examples: vec!["tar -xzf a.tgz".to_owned()],
+        risk: Vec::new(),
+        globs: Vec::new(),
+        vars: Vec::new(),
     });
     let terminal = draw(50, 12, &view(drawer));
     let lines = rows(&terminal);

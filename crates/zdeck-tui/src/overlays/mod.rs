@@ -78,6 +78,8 @@ const fn kind_label(kind: OverlayKind) -> (&'static str, Glyph) {
         OverlayKind::Directory => ("Directories", Glyph::Dir),
         OverlayKind::Files => ("Files", Glyph::File),
         OverlayKind::Themes => ("Themes", Glyph::Theme),
+        OverlayKind::Output => ("Output", Glyph::History),
+        OverlayKind::Trust => ("Repo Plugins", Glyph::Theme),
     }
 }
 
@@ -149,8 +151,9 @@ const fn default_hint(kind: OverlayKind) -> &'static str {
     match kind {
         OverlayKind::History => "Enter edit · Up/Down navigate · Esc cancel",
         OverlayKind::Directory => "Enter cd · Up/Down navigate · Esc cancel",
-        OverlayKind::Files => "Enter insert · Tab mark · Esc cancel",
+        OverlayKind::Files | OverlayKind::Output => "Enter insert · Tab mark · Esc cancel",
         OverlayKind::Themes => "Enter apply · Up/Down preview · Esc revert",
+        OverlayKind::Trust => "Enter decide · Up/Down select · Esc dismiss",
     }
 }
 
@@ -173,7 +176,11 @@ fn footer_line(overlay: &OverlayView, width: u16, theme: &Theme) -> Option<Line<
 fn render_search(frame: &mut Frame<'_>, area: Rect, overlay: &OverlayView, theme: &Theme) {
     let prompt = match overlay.kind {
         OverlayKind::History => HISTORY_PROMPT,
-        OverlayKind::Directory | OverlayKind::Files | OverlayKind::Themes => DIRECTORY_PROMPT,
+        OverlayKind::Directory
+        | OverlayKind::Files
+        | OverlayKind::Themes
+        | OverlayKind::Output
+        | OverlayKind::Trust => DIRECTORY_PROMPT,
     };
     let prompt_width = text_width(prompt);
     let query = tail_fit(

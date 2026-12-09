@@ -440,6 +440,10 @@ pub enum Action {
     OpenFilesOverlay,
     /// Open the live-preview theme picker overlay (F2).
     OpenThemeOverlay,
+    /// Open the last-command output token picker overlay (Alt+O / Ctrl+O).
+    OpenOutputOverlay,
+    /// Open the repository plugin trust review overlay (Alt+P).
+    OpenTrustOverlay,
     /// Insert the last argument of the previous command at the cursor (Alt+.).
     InsertLastArg,
     /// Toggle the multi-select mark on the selected overlay row (Tab in the
@@ -483,6 +487,14 @@ pub enum ShellRequest {
     },
     /// Abort a secondary `PS2` continuation prompt cleanly.
     Abort,
+    /// Inspect shell variable existence (`Set` / `Empty` / `Unset`) without
+    /// evaluating expressions or returning values.
+    Vars {
+        /// Request generation tag.
+        generation: Generation,
+        /// Valid ASCII shell identifier names (`[A-Za-z_][A-Za-z0-9_]*`).
+        names: Vec<String>,
+    },
 }
 
 /// Shell state snapshot sent over the response FIFO before each `end` marker.
@@ -542,6 +554,13 @@ pub enum ShellFrame {
     Names(ShellNames),
     /// Recent Zsh history commands, oldest first.
     History(Vec<String>),
+    /// Live shell variable existence states for X-Ray preview (never values).
+    Vars {
+        /// Generation echoed from the request.
+        generation: Generation,
+        /// Variable existence states in requested order.
+        states: Vec<VarPreview>,
+    },
 }
 
 /// Lexical classification of a shell token.
@@ -710,6 +729,8 @@ pub enum SourceId {
     Cobra,
     /// Sandboxed Morrow completer plugins.
     Plugin,
+    /// Asynchronous X-Ray command preview (bounded glob expansion).
+    XRay,
 }
 
 /// Semantic kind of a completion candidate.
@@ -955,6 +976,13 @@ pub enum QueryKind {
         /// Maximum number of entries to return across all batches.
         limit: usize,
     },
+    /// Bounded approximate glob expansion preview for the X-Ray info panel.
+    Preview {
+        /// Current working directory to resolve relative patterns against.
+        cwd: String,
+        /// Glob patterns extracted from the current command buffer.
+        globs: Vec<String>,
+    },
 }
 
 /// Generation-tagged asynchronous provider request.
@@ -992,6 +1020,169 @@ pub enum QueryData {
         /// Whether the walk stopped early at its entry limit.
         truncated: bool,
     },
+    /// Approximate glob expansion previews for the X-Ray info panel.
+    Preview(Vec<GlobPreview>),
+}
+
+/// Kind of token extracted from the last foreground command's output (`Alt-O`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OutputTokenKind {
+    /// File or directory path.
+    Path,
+    /// File path with line (and optional column), e.g. `src/main.rs:42`.
+    Location,
+    /// HTTP/HTTPS/SSH/file URL.
+    Url,
+    /// Git commit SHA, container ID, or hex identifier.
+    HexId,
+    /// IPv4 or IPv6 address.
+    Ip,
+    /// Canonical UUID.
+    Uuid,
+}
+
+impl OutputTokenKind {
+    /// Short badge label displayed beside an output token row.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Path => "path",
+            Self::Location => "loc",
+            Self::Url => "url",
+            Self::HexId => "hex",
+            Self::Ip => "ip",
+            Self::Uuid => "uuid",
+        }
+    }
+}
+
+/// A single pickable token extracted from the previous command's output.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OutputToken {
+    /// Semantic token category.
+    pub kind: OutputTokenKind,
+    /// Literal token value (sanitized of ANSI/control/bidi characters).
+    pub value: String,
+}
+
+/// Approximate bounded glob expansion summary for the X-Ray info panel.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GlobPreview {
+    /// Pattern as typed in the command line.
+    pub pattern: String,
+    /// First few matched paths (relative to `cwd`).
+    pub sample: Vec<String>,
+    /// Total matched entries counted before any cap.
+    pub total: usize,
+    /// Whether traversal stopped at a safety cap.
+    pub truncated: bool,
+}
+
+/// Existence state of a shell variable referenced in the command line (never its value).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VarStatus {
+    /// Variable is set and non-empty.
+    Set,
+    /// Variable is set to the empty string.
+    Empty,
+    /// Variable is unset.
+    Unset,
+}
+
+impl VarStatus {
+    /// Human-readable status label rendered in the X-Ray panel.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Set => "set",
+            Self::Empty => "empty",
+            Self::Unset => "unset",
+        }
+    }
+}
+
+/// Live existence preview for one shell variable (`$VAR` / `${VAR}`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VarPreview {
+    /// Variable name without leading `$`.
+    pub name: String,
+    /// Observed existence state.
+    pub status: VarStatus,
+}
+
+/// Severity of an advisory X-Ray command guardrail diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RiskSeverity {
+    /// Worth a second look (for example `git reset --hard`, `rm -rf` relative path).
+    Caution,
+    /// High blast radius (for example `rm -rf /`, `git push --force` on `main`, `dd of=/dev/`).
+    Danger,
+}
+
+impl RiskSeverity {
+    /// Explicit visible text prefix (also preserves meaning under `NO_COLOR`).
+    #[must_use]
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Caution => "CAUTION",
+            Self::Danger => "DANGER",
+        }
+    }
+}
+
+/// A single advisory guardrail warning produced by the pure X-Ray analyzer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RiskDiagnostic {
+    /// Warning severity level.
+    pub severity: RiskSeverity,
+    /// Short warning heading.
+    pub title: String,
+    /// One-line explanation including relevant context (such as active Git branch).
+    pub reason: String,
+}
+
+/// User decision for a repository-local `.zdeck/plugins/*.mr` plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TrustDecision {
+    /// Deny loading this plugin version (persisted).
+    Deny,
+    /// Allow this exact compiled plugin for the current `zdeck` session only.
+    AllowSession,
+    /// Persist trust for this exact `(git_common_dir, rel_path, source_sha256)`.
+    AllowAlways,
+}
+
+/// Static audit summary of a repository plugin awaiting user trust review.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PendingTrustPlugin {
+    /// Stable opaque identifier (`<git_common_dir>::<rel_path>::<source_sha256>`).
+    pub id: String,
+    /// Display repository root path.
+    pub repo_root: String,
+    /// Relative path inside the repo (for example `.zdeck/plugins/deploy.mr`).
+    pub rel_path: String,
+    /// Full lowercase hex SHA-256 of the raw `.mr` source bytes.
+    pub source_sha256: String,
+    /// Declared `COMMANDS` routing list.
+    pub commands: Vec<String>,
+    /// Statically reachable host capabilities (from `export_reaches`).
+    pub capabilities: Vec<String>,
+    /// Declared `READS` project filenames.
+    pub reads: Vec<String>,
+}
+
+/// Full plugin subsystem status snapshot pushed asynchronously from the host.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PluginStatus {
+    /// Whether the plugin provider can currently answer completion queries
+    /// (built-ins, user plugins, or approved repo plugins are active).
+    pub active: bool,
+    /// Number of loaded user/repo plugins.
+    pub loaded_count: usize,
+    /// Repository plugins awaiting explicit user review (`Alt-P`).
+    pub pending_trust: Vec<PendingTrustPlugin>,
+    /// Recent sanitized reload or diagnostic notices.
+    pub notices: Vec<String>,
 }
 
 /// Structured provider failure classification.
@@ -1077,6 +1268,8 @@ pub enum Event {
         /// Exit code if known.
         exit_code: Option<i32>,
     },
+    /// Updated plugin status snapshot (hot reload or repo discovery).
+    Plugins(PluginStatus),
 }
 
 /// Presenter operation targeting the inline Ratatui viewport.
@@ -1142,6 +1335,19 @@ pub enum Effect {
     CommitTheme(String),
     /// Restore the theme that was active before previewing began.
     RevertTheme,
+    /// Ask the host plugin manager to rescan user plugins and discover repo
+    /// plugins for `cwd` at a prompt boundary.
+    SyncPlugins {
+        /// Current working directory.
+        cwd: String,
+    },
+    /// Apply a user trust decision for a pending repository plugin.
+    ResolvePluginTrust {
+        /// Pending plugin identifier (`PendingTrustPlugin::id`).
+        id: String,
+        /// User's chosen trust decision.
+        decision: TrustDecision,
+    },
     /// Exit the `zdeck` process with `code`.
     Exit {
         /// Process exit code.
@@ -1235,6 +1441,10 @@ pub enum Role {
     SelectionAccent,
     /// Multi-select indicator on marked rows in the `Files` overlay.
     OverlayMark,
+    /// Advisory caution badge/text in X-Ray guardrails and status bar.
+    RiskCaution,
+    /// High-severity danger badge/text in X-Ray guardrails and status bar.
+    RiskDanger,
 }
 
 /// A contiguous text segment paired with a semantic `Role`.
@@ -1299,6 +1509,10 @@ pub struct StatusView {
     pub venv: Option<String>,
     /// Whether the session is running over SSH.
     pub is_ssh: bool,
+    /// Highest advisory X-Ray guardrail severity for the current buffer, if any.
+    pub risk: Option<RiskSeverity>,
+    /// Short non-modal plugin status badge (e.g. pending repo plugins or reload notice).
+    pub plugin_badge: Option<String>,
 }
 
 /// Render-ready editor state.
@@ -1361,6 +1575,12 @@ pub struct InfoView {
     pub expected_arg: Option<String>,
     /// Usage examples.
     pub examples: Vec<String>,
+    /// Advisory X-Ray guardrail warnings (take priority over examples).
+    pub risk: Vec<RiskDiagnostic>,
+    /// Approximate bounded glob expansion previews.
+    pub globs: Vec<GlobPreview>,
+    /// Live shell variable existence previews (`set` / `empty` / `unset`).
+    pub vars: Vec<VarPreview>,
 }
 
 /// Kind of interactive search overlay.
@@ -1374,6 +1594,10 @@ pub enum OverlayKind {
     Files,
     /// `F2` live-preview theme picker.
     Themes,
+    /// `Alt-O` / `Ctrl-O` last-command output token picker.
+    Output,
+    /// `Alt-P` repository plugin trust review overlay.
+    Trust,
 }
 
 /// Structured metadata shown beside an overlay or recall row.
@@ -1549,6 +1773,15 @@ pub struct DeckConfig {
     /// Whether sandboxed Morrow completer plugins are loaded and should be
     /// queried on completions.
     pub plugins_enabled: bool,
+    /// Whether bounded in-memory capture of the last foreground command's output
+    /// (`Alt-O` / `Ctrl-O`) is enabled.
+    pub output_capture: bool,
+    /// Maximum raw bytes retained for the last command's output ring buffer.
+    pub output_capture_bytes: usize,
+    /// Whether pure advisory X-Ray safety guardrails are enabled.
+    pub guardrails: bool,
+    /// Whether live X-Ray glob/variable previews are enabled.
+    pub xray_preview: bool,
 }
 
 impl DeckConfig {
@@ -1584,6 +1817,10 @@ impl Default for DeckConfig {
             defer_sync_to_ready: false,
             abort_via_ctrl_c: false,
             plugins_enabled: false,
+            output_capture: true,
+            output_capture_bytes: 131_072,
+            guardrails: true,
+            xray_preview: true,
         }
     }
 }

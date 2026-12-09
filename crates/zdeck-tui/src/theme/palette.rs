@@ -190,7 +190,8 @@ pub(super) fn palette_style(palette: &Palette, role: Role) -> Style {
         }
         Role::PromptSymbol | Role::MenuMatchHighlight | Role::OverlayPrompt => bold(accent),
         Role::SelectionAccent => fg(accent),
-        Role::PromptSymbolError | Role::StatusExitError => bold(red),
+        Role::PromptSymbolError | Role::StatusExitError | Role::RiskDanger => bold(red),
+        Role::RiskCaution => bold(orange),
         Role::StatusCwd | Role::SyntaxSubcommand | Role::SyntaxPath | Role::MenuTagUser => fg(cyan),
         Role::StatusGitClean
         | Role::StatusExitOk
@@ -260,10 +261,12 @@ pub(super) fn no_color_style(role: Role) -> Style {
         | Role::InfoTitle
         | Role::OverlayPrompt
         | Role::SelectionAccent
-        | Role::OverlayMark => style.add_modifier(Modifier::BOLD),
-        Role::PromptSymbolError | Role::StatusExitError | Role::MenuMatchHighlight => {
-            style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-        }
+        | Role::OverlayMark
+        | Role::RiskCaution => style.add_modifier(Modifier::BOLD),
+        Role::PromptSymbolError
+        | Role::StatusExitError
+        | Role::MenuMatchHighlight
+        | Role::RiskDanger => style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
         Role::StatusDuration
         | Role::GhostText
         | Role::MenuDescription

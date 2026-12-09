@@ -520,6 +520,12 @@ impl FakeZsh {
                     self.prompt_cycle(now, out);
                 }
             }
+            ShellRequest::Vars { generation, .. } => {
+                out.push(ZshOutput::Frame(ShellFrame::Vars {
+                    generation,
+                    states: Vec::new(),
+                }));
+            }
         }
     }
 

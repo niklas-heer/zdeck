@@ -106,7 +106,7 @@ impl Deck {
                 self.show_info = !self.show_info;
                 self.redraw(effects);
             }
-            Action::Noop => {}
+            Action::OpenOutputOverlay | Action::OpenTrustOverlay | Action::Noop => {}
             other => self.edit(&other, effects),
         }
     }

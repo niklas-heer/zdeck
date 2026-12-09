@@ -454,7 +454,7 @@ impl OverlayState {
                 .themes
                 .get(raw)
                 .map(|(name, _)| OverlayAccept::CommitTheme(name.clone())),
-            OverlayKind::Files => None,
+            OverlayKind::Files | OverlayKind::Output | OverlayKind::Trust => None,
         }
     }
 
@@ -482,6 +482,7 @@ impl OverlayState {
             OverlayKind::Directory => self.directories.get(raw).map(|entry| entry.path.as_str()),
             OverlayKind::Files => self.files.get(raw).map(|entry| entry.path.as_str()),
             OverlayKind::Themes => self.themes.get(raw).map(|(name, _)| name.as_str()),
+            OverlayKind::Output | OverlayKind::Trust => None,
         }
     }
 
@@ -489,7 +490,10 @@ impl OverlayState {
     fn matcher(&self) -> OverlayMatcher {
         match self.kind {
             OverlayKind::Directory | OverlayKind::Files => OverlayMatcher::for_paths(&self.query),
-            OverlayKind::History | OverlayKind::Themes => OverlayMatcher::new(&self.query),
+            OverlayKind::History
+            | OverlayKind::Themes
+            | OverlayKind::Output
+            | OverlayKind::Trust => OverlayMatcher::new(&self.query),
         }
     }
 
@@ -528,6 +532,7 @@ impl OverlayState {
                 self.themes.iter().map(|(name, _)| name.as_str()),
                 |_, _| Ordering::Equal,
             ),
+            OverlayKind::Output | OverlayKind::Trust => Vec::new(),
         }
     }
 

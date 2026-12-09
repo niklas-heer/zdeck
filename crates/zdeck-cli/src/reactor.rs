@@ -780,6 +780,7 @@ impl Reactor {
                     .set(id, Instant::now(), Duration::from_micros(after.0));
             }
             Effect::CancelTimer(id) => self.timers.cancel(id),
+            Effect::SyncPlugins { .. } | Effect::ResolvePluginTrust { .. } => {}
             Effect::Exit { code } => return Ok(Some(code)),
         }
         Ok(None)

@@ -158,7 +158,11 @@ impl Deck {
         match overlay.kind() {
             OverlayKind::Files => effects.push(Effect::CancelSource(SourceId::Files)),
             OverlayKind::Themes if revert_theme => effects.push(Effect::RevertTheme),
-            OverlayKind::History | OverlayKind::Directory | OverlayKind::Themes => {}
+            OverlayKind::History
+            | OverlayKind::Directory
+            | OverlayKind::Themes
+            | OverlayKind::Output
+            | OverlayKind::Trust => {}
         }
         self.bump_generation(effects);
     }
@@ -176,7 +180,10 @@ impl Deck {
         else {
             return;
         };
-        if matches!(kind, OverlayKind::Files | OverlayKind::Themes) {
+        if matches!(
+            kind,
+            OverlayKind::Files | OverlayKind::Themes | OverlayKind::Output | OverlayKind::Trust
+        ) {
             return;
         }
         self.bump_generation(effects);
@@ -219,7 +226,7 @@ impl Deck {
                     limit: FILE_WALK_LIMIT,
                 },
             ),
-            OverlayKind::Themes => return None,
+            OverlayKind::Themes | OverlayKind::Output | OverlayKind::Trust => return None,
         };
         Some(request)
     }
@@ -229,6 +236,7 @@ impl Deck {
             OverlayKind::Files => return self.open_files_overlay(effects),
             OverlayKind::Themes => return self.open_theme_overlay(effects),
             OverlayKind::History | OverlayKind::Directory => {}
+            OverlayKind::Output | OverlayKind::Trust => return,
         }
         if !self.prepare_overlay(effects) {
             return;

@@ -915,6 +915,14 @@ fn check_overlay_enter(
                 })?;
             }
         }
+        Some(OverlayKind::Output | OverlayKind::Trust) => {
+            ensure(submits.is_empty(), "I1", || {
+                format!(
+                    "{:?} overlay Enter submitted {submits:?}",
+                    before.overlay_kind
+                )
+            })?;
+        }
         Some(OverlayKind::History | OverlayKind::Directory) | None => {
             ensure(submits.len() <= 1, "I1", || {
                 format!("overlay Enter submitted {} times", submits.len())

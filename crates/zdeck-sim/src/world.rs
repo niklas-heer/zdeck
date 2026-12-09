@@ -270,6 +270,7 @@ const fn default_data(kind: &QueryKind) -> QueryData {
             done: true,
             truncated: false,
         },
+        QueryKind::Preview { .. } => QueryData::Preview(Vec::new()),
     }
 }
 
@@ -754,6 +755,7 @@ impl SimWorld {
                 self.timers.set(id, Micros(now.0.saturating_add(after.0)));
             }
             Effect::CancelTimer(id) => self.timers.cancel(id),
+            Effect::SyncPlugins { .. } | Effect::ResolvePluginTrust { .. } => {}
             Effect::Exit { code } => {
                 if self.exit_code.is_none() {
                     self.exit_code = Some(code);

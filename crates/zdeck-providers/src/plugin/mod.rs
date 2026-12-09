@@ -35,10 +35,10 @@ pub use self::capabilities::{
     reachable_capabilities,
 };
 pub use self::host::{
-    DEFAULT_GIT_TIMEOUT, ENV_FUEL, GIT_BRANCHES_FUEL, GIT_REMOTES_FUEL, HostCallReply, PluginHost,
-    SystemPluginHost,
+    DEFAULT_GIT_TIMEOUT, ENV_FUEL, GIT_BRANCHES_FUEL, GIT_REMOTES_FUEL, HostCallReply, HostScope,
+    PluginHost, READ_PROJECT_FILE_FUEL, SSH_HOSTS_FUEL, SystemPluginHost,
 };
-pub use self::iface::{COMPLETE_EXPORT, ZDECK_INTERFACE, ZDECK_MODULE};
+pub use self::iface::{COMPLETE_EXPORT, ZDECK_INTERFACE, ZDECK_MODULE, escape_shell_word};
 pub use self::runtime::{
     CONFIG_EXPORT, DEFAULT_CALL_DEPTH, DEFAULT_FUEL_LIMIT, DEFAULT_MAX_CANDIDATES,
     DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_SLICE_FUEL, LoadedPlugin, PluginLimits, PluginLoadError,

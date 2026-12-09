@@ -203,6 +203,7 @@ const fn resolve_ctrl_char(ch: char) -> Action {
         'c' => Action::CancelLine,
         'r' => Action::OpenHistoryOverlay,
         't' => Action::OpenFilesOverlay,
+        'o' => Action::OpenOutputOverlay,
         'l' => Action::ClearScreen,
         'a' => Action::MoveLineStart,
         'e' => Action::MoveLineEnd,
@@ -223,6 +224,8 @@ const fn resolve_ctrl_char(ch: char) -> Action {
 const fn resolve_alt_char(ch: char) -> Action {
     match ch {
         'c' => Action::OpenDirectoryOverlay,
+        'o' => Action::OpenOutputOverlay,
+        'p' => Action::OpenTrustOverlay,
         '.' => Action::InsertLastArg,
         'b' => Action::MoveWordLeft,
         'f' => Action::MoveWordRight,

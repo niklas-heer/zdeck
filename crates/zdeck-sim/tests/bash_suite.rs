@@ -407,6 +407,13 @@ impl FakeBash {
                 self.redraw(out);
             }
             ShellRequest::Abort => self.frame_aborts += 1,
+            ShellRequest::Vars { generation, .. } => {
+                out.push(Out::Frame(ShellFrame::Vars {
+                    generation,
+                    states: Vec::new(),
+                }));
+                self.redraw(out);
+            }
         }
     }
 
@@ -672,6 +679,7 @@ impl Providers {
             QueryKind::Directories { .. } => vec![(Micros(0), QueryData::Directories(Vec::new()))],
             QueryKind::GitStatus { .. } => vec![(Micros(0), QueryData::GitStatus(None))],
             QueryKind::CommandInfo { .. } => vec![(Micros(0), QueryData::CommandInfo(None))],
+            QueryKind::Preview { .. } => vec![(Micros(0), QueryData::Preview(Vec::new()))],
         };
         let generation = request.generation;
         let source = request.source;
@@ -976,6 +984,7 @@ impl BashWorld {
             Effect::RevertTheme => self.presenter.set_theme(theme_named(&self.committed_theme)),
             Effect::SetTimer { id, after } => self.timers.set(id, Micros(now.0 + after.0)),
             Effect::CancelTimer(id) => self.timers.cancel(id),
+            Effect::SyncPlugins { .. } | Effect::ResolvePluginTrust { .. } => {}
             Effect::Exit { code } => {
                 self.exit_code.get_or_insert(code);
             }
@@ -1822,6 +1831,11 @@ fn check_overlay_enter(
                 || format!("Themes Enter: commits {commits:?}, submits {submits:?}"),
             )?;
         }
+        OverlayKind::Output | OverlayKind::Trust => {
+            ensure(submits.is_empty(), "I1", || {
+                format!("{kind:?} Enter submitted {submits:?}")
+            })?;
+        }
         OverlayKind::History | OverlayKind::Directory => {
             ensure(submits.len() <= 1, "I1", || {
                 format!("overlay Enter submitted {} times", submits.len())
@@ -1845,6 +1859,7 @@ fn event_kind(event: &Event) -> &'static str {
         Event::Timer(_) => "Timer",
         Event::Signal(_) => "Signal",
         Event::PtyClosed { .. } => "PtyClosed",
+        Event::Plugins(_) => "Plugins",
     }
 }
 

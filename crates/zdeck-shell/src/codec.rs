@@ -57,7 +57,7 @@ use std::fmt;
 
 use zdeck_core::{
     Candidate, CandidateKind, Generation, Seq, ShellFrame, ShellMeta, ShellNames, ShellRequest,
-    SourceId, Suffix,
+    SourceId, Suffix, VarPreview, VarStatus,
 };
 
 use crate::path::{PATH_COMMANDS_PREFIX, scan_path_commands};
@@ -272,6 +272,9 @@ pub fn encode_request(request: &ShellRequest) -> Vec<u8> {
             encode_raw("history", 0, &[limit.to_string().as_bytes()])
         }
         ShellRequest::Abort => encode_raw("abort", 0, &NONE),
+        ShellRequest::Vars { generation, names } => {
+            encode_raw("vars", generation.0, &[names.join(" ").as_bytes()])
+        }
     }
 }
 
@@ -311,6 +314,9 @@ pub fn encode_bash_request(id: u64, request: &ShellRequest) -> Vec<u8> {
             encode_nul_fields("history", id, &[limit.to_string().as_bytes()])
         }
         ShellRequest::Abort => encode_nul_fields("abort", id, &[]),
+        ShellRequest::Vars { generation, names } => {
+            encode_nul_fields("vars", generation.0, &[names.join(" ").as_bytes()])
+        }
     }
 }
 
@@ -369,6 +375,14 @@ pub fn decode_request(bytes: &[u8]) -> Result<(ShellRequest, usize), CodecError>
         "abort" => {
             expect_fields::<0>(&raw)?;
             ShellRequest::Abort
+        }
+        "vars" => {
+            let [names] = expect_fields::<1>(&raw)?;
+            let names = utf8(names).split_whitespace().map(str::to_owned).collect();
+            ShellRequest::Vars {
+                generation: Generation(raw.id),
+                names,
+            }
         }
         _ => return Err(unknown(raw, consumed)),
     };
@@ -439,6 +453,14 @@ pub fn encode_frame(frame: &ShellFrame) -> Vec<u8> {
             )
         }
         ShellFrame::History(entries) => encode_raw("history", 0, &[entries.join("\0")]),
+        ShellFrame::Vars { generation, states } => {
+            let payload = states
+                .iter()
+                .map(|var| format!("{}={}", var.name, var.status.label()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            encode_raw("vars", generation.0, &[payload])
+        }
     }
 }
 
@@ -493,6 +515,29 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(ShellFrame, usize), CodecError> {
         "history" => {
             let [entries] = expect_fields::<1>(&raw)?;
             ShellFrame::History(split_names(entries))
+        }
+        "vars" => {
+            let [payload] = expect_fields::<1>(&raw)?;
+            let states = utf8(payload)
+                .lines()
+                .filter_map(|line| {
+                    let (name, state) = line.split_once('=')?;
+                    let status = match state {
+                        "set" => VarStatus::Set,
+                        "empty" => VarStatus::Empty,
+                        "unset" => VarStatus::Unset,
+                        _ => return None,
+                    };
+                    Some(VarPreview {
+                        name: name.to_owned(),
+                        status,
+                    })
+                })
+                .collect();
+            ShellFrame::Vars {
+                generation: Generation(raw.id),
+                states,
+            }
         }
         _ => return Err(unknown(raw, consumed)),
     };

@@ -18,7 +18,7 @@ use crate::CancelToken;
 
 use super::bindings;
 use super::capabilities::{AuditError, CapabilityPolicy, PluginAudit, audit_program};
-use super::host::{PluginHost, dispatch_host_call};
+use super::host::{HostScope, PluginHost, dispatch_host_call};
 use super::iface::{ZDECK_INTERFACE, ZDECK_MODULE, from_morrow_candidates, to_morrow_context};
 
 /// Default total instruction fuel per completion invocation.
@@ -470,8 +470,13 @@ impl LoadedPlugin {
                         self.instance.cancel(&mut vm);
                         return Err(PluginRunError::Cancelled);
                     }
+                    let scope = HostScope {
+                        cwd,
+                        allowed_reads: (!self.audit.reads.is_empty())
+                            .then_some(self.audit.reads.as_slice()),
+                    };
                     let reply = match bindings::decode_pending_call(&self.instance, &pending) {
-                        Ok(call) => dispatch_host_call(host, policy, call, cancel),
+                        Ok(call) => dispatch_host_call(host, policy, scope, call, cancel),
                         Err(err) => super::host::HostCallReply {
                             value: Err(morrow::HostError::new(err.message)),
                             fuel: 0,

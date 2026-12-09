@@ -299,6 +299,9 @@ impl Deck {
             Event::Timer(id) => self.on_timer(id, effects),
             Event::Signal(signal) => self.on_signal(signal, effects),
             Event::PtyClosed { exit_code } => self.on_pty_closed(exit_code, effects),
+            Event::Plugins(status) => {
+                self.config.plugins_enabled = status.active;
+            }
         }
         if self.session.mode() == Mode::Prompt {
             self.drain_pending(effects);

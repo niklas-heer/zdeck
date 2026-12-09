@@ -70,6 +70,8 @@ impl Deck {
             jobs: self.last_meta.jobs,
             venv: self.last_meta.venv.clone(),
             is_ssh: self.config.is_ssh,
+            risk: None,
+            plugin_badge: None,
         }
     }
 

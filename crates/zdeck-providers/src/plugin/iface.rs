@@ -39,7 +39,10 @@ pub fn to_morrow_context(context: &CursorContext, cwd: &str) -> bindings::Contex
 
 /// Converts typed Morrow [`bindings::Candidate`] rows into `zdeck_core::Candidate` rows.
 ///
-/// Empty `value` rows are dropped and at most `max_candidates` rows are returned.
+/// Empty values and values containing control or bidirectional override characters are
+/// dropped. Literal values are shell-escaped in [`Candidate::value`] so accepting a
+/// plugin candidate can never inject shell operators, while [`Candidate::display`]
+/// stays human-readable. At most `max_candidates` rows are returned.
 #[must_use]
 pub fn from_morrow_candidates(
     rows: Vec<bindings::Candidate>,
@@ -47,18 +50,20 @@ pub fn from_morrow_candidates(
 ) -> Vec<Candidate> {
     let mut out = Vec::with_capacity(rows.len().min(max_candidates));
     for row in rows.into_iter().take(max_candidates) {
-        if row.value.is_empty() {
+        if row.value.is_empty() || has_unsafe_chars(&row.value) {
             continue;
         }
         let description = row
             .description
-            .map(|desc| desc.trim().to_owned())
+            .map(|desc| sanitize_display(&desc))
             .filter(|desc| !desc.is_empty());
         let kind = match row.kind {
             bindings::Kind::Subcommand => CandidateKind::Subcommand,
             bindings::Kind::Flag => CandidateKind::Flag,
             bindings::Kind::Branch => CandidateKind::Branch,
             bindings::Kind::File => CandidateKind::File,
+            bindings::Kind::Directory => CandidateKind::Directory,
+            bindings::Kind::Value | bindings::Kind::Host => CandidateKind::Value,
         };
         let weight = if row.weight > 0 {
             Some(u32::try_from(row.weight).unwrap_or(u32::MAX))
@@ -70,9 +75,10 @@ pub fn from_morrow_candidates(
         } else {
             Suffix::Space
         };
+        let escaped = escape_shell_word(&row.value);
         out.push(Candidate {
-            display: row.value.clone(),
-            value: row.value,
+            display: row.value,
+            value: escaped,
             description,
             tag: None,
             kind,
@@ -80,6 +86,71 @@ pub fn from_morrow_candidates(
             weight,
             suffix,
         });
+    }
+    out
+}
+
+/// Returns `true` if `text` contains ASCII/Unicode control characters or
+/// bidirectional/zero-width spoof characters.
+fn has_unsafe_chars(text: &str) -> bool {
+    text.chars().any(is_unsafe_char)
+}
+
+/// Strips unsafe control/bidi characters and trims whitespace for human descriptions.
+fn sanitize_display(text: &str) -> String {
+    text.chars()
+        .filter(|&ch| !is_unsafe_char(ch))
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+const fn is_unsafe_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Escapes shell metacharacters with backslashes so an unquoted completion
+/// insertion is always treated as one literal word, while `quote_for_insert`
+/// cleanly unescapes it inside an open quote.
+#[must_use]
+pub fn escape_shell_word(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (idx, ch) in raw.chars().enumerate() {
+        let needs_escape = matches!(
+            ch,
+            ' ' | '\t'
+                | '\''
+                | '"'
+                | '\\'
+                | '$'
+                | '`'
+                | ';'
+                | '&'
+                | '|'
+                | '('
+                | ')'
+                | '<'
+                | '>'
+                | '*'
+                | '?'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '#'
+                | '!'
+        ) || (idx == 0 && ch == '~');
+        if needs_escape {
+            out.push('\\');
+        }
+        out.push(ch);
     }
     out
 }

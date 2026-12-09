@@ -3,7 +3,7 @@
 use zdeck_core::Role;
 
 /// Every semantic role, in declaration order.
-pub(super) const ROLES: [Role; 41] = [
+pub(super) const ROLES: [Role; 43] = [
     Role::Default,
     Role::PromptSymbol,
     Role::PromptSymbolError,
@@ -45,6 +45,8 @@ pub(super) const ROLES: [Role; 41] = [
     Role::Dimmed,
     Role::SelectionAccent,
     Role::OverlayMark,
+    Role::RiskCaution,
+    Role::RiskDanger,
 ];
 
 /// Returns the TOML key for `role`.
@@ -94,6 +96,8 @@ pub(super) const fn role_name(role: Role) -> &'static str {
         Role::Dimmed => "dimmed",
         Role::SelectionAccent => "selection_accent",
         Role::OverlayMark => "overlay_mark",
+        Role::RiskCaution => "risk_caution",
+        Role::RiskDanger => "risk_danger",
     }
 }
 

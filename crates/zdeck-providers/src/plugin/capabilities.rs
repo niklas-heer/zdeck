@@ -29,8 +29,14 @@ pub struct CapabilityPolicy {
 
 impl Default for CapabilityPolicy {
     fn default() -> Self {
+        // Explicit user-plugin default: never silently expand when new host
+        // capabilities are added to `zdeck.mr`.
         Self {
-            allowed: Capability::ALL.iter().copied().collect(),
+            allowed: BTreeSet::from([
+                Capability::GitBranches,
+                Capability::GitRemotes,
+                Capability::Env,
+            ]),
             allowed_env: DEFAULT_ALLOWED_ENV
                 .iter()
                 .map(|name| (*name).to_owned())
@@ -45,6 +51,34 @@ impl CapabilityPolicy {
     pub const fn pure_only() -> Self {
         Self {
             allowed: BTreeSet::new(),
+            allowed_env: BTreeSet::new(),
+        }
+    }
+
+    /// Explicit policy for embedded built-in project completers.
+    #[must_use]
+    pub fn builtin_default() -> Self {
+        Self {
+            allowed: BTreeSet::from([
+                Capability::GitBranches,
+                Capability::GitRemotes,
+                Capability::ReadProjectFile,
+                Capability::SshHosts,
+            ]),
+            allowed_env: BTreeSet::new(),
+        }
+    }
+
+    /// Maximum capability ceiling permitted for approved repository-local plugins
+    /// (never permits `SshHosts` or ambient `Env`).
+    #[must_use]
+    pub fn repo_ceiling() -> Self {
+        Self {
+            allowed: BTreeSet::from([
+                Capability::GitBranches,
+                Capability::GitRemotes,
+                Capability::ReadProjectFile,
+            ]),
             allowed_env: BTreeSet::new(),
         }
     }
@@ -76,6 +110,8 @@ pub struct PluginAudit {
     /// When present, `zdeck` skips invoking the plugin unless the active command
     /// matches an entry in this list.
     pub commands: Option<Vec<String>>,
+    /// Declared static `pub const READS: List<String>` project filenames.
+    pub reads: Vec<String>,
     /// Canonical Morrow JSON capability manifest (`program_schema_json`).
     pub schema_json: String,
 }
@@ -137,12 +173,14 @@ pub fn audit_program(
     }
 
     let commands = bindings::commands(program);
+    let reads = bindings::reads(program).unwrap_or_default();
 
     Ok(PluginAudit {
         sha256: program_sha256(program),
         may_call,
         capabilities,
         commands,
+        reads,
         schema_json: program_schema_json(program),
     })
 }
