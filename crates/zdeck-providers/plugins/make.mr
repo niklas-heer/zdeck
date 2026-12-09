@@ -1,0 +1,219 @@
+/// Built-in zdeck completer for `make` targets.
+///
+/// Completes targets from the nearest `GNUmakefile`, `makefile`, or `Makefile`,
+/// skipping special targets (`.PHONY`), pattern rules (`%`), variable assignments
+/// (`=`, `:=`, `?=`, `+=`, `!=`), and directives. A `## doc` comment on the line
+/// before a rule, or after its prerequisites, becomes the menu description.
+
+import zdeck
+import std.text
+
+pub const COMMANDS: List<String> = ["make"]
+
+pub const READS: List<String> = ["Makefile", "GNUmakefile", "makefile"]
+
+/// GNU make's lookup order.
+const SEARCH_ORDER: List<String> = ["GNUmakefile", "makefile", "Makefile"]
+
+/// Flags whose next word is a value, not a target.
+const VALUE_FLAGS: List<String> = ["-C", "--directory", "-f", "--file", "--makefile", "-I", "--include-dir", "-o", "--old-file", "-W", "--what-if", "--new-file", "--assume-new", "-l", "--load-average"]
+
+/// Directives that never declare rules.
+const DIRECTIVES: List<String> = ["ifeq", "ifneq", "ifdef", "ifndef", "else", "endif", "include", "-include", "sinclude", "export", "unexport", "override", "vpath", "undefine", "private"]
+
+const MAX_ABOUT: Int = 72
+
+const WEIGHT: Int = 60
+
+/// One target and its menu description.
+record Target {
+    name: String,
+    about: String,
+}
+
+/// Whitespace-separated words of `s`.
+fn words_of(s: String) -> List<String> {
+    s.replace("\t", " ").split(" ").filter(|w| !w.is_empty())
+}
+
+/// Whether `name` is an ordinary, user-facing target.
+fn is_target(name: String) -> Bool {
+    !name.is_empty() && !name.starts_with(".") && !name.starts_with("-") && !name.contains("%") && !name.contains("$") && !name.contains("/") && !name.contains("(") && !name.contains("*") && !name.contains("=")
+}
+
+/// Targets declared in a makefile, in file order without duplicates.
+fn targets(src: String) -> List<Target> {
+    let mut out: List<Target> = []
+    let mut seen: Map<String, Bool> = [:]
+    let mut doc = ""
+    let mut in_define = false
+    let mut continued = false
+    for line in src.lines() {
+        let was_continued = continued
+        continued = line.ends_with("\\")
+        if was_continued {
+            continue
+        }
+        let trimmed = line.trim()
+        let first = words_of(trimmed).first().unwrap_or("")
+        if in_define {
+            if first == "endef" {
+                in_define = false
+            }
+            continue
+        }
+        if line.starts_with("\t") || trimmed.is_empty() {
+            doc = ""
+            continue
+        }
+        if let Some(comment) = trimmed.strip_prefix("##") {
+            doc = comment.trim()
+            continue
+        }
+        if trimmed.starts_with("#") {
+            continue
+        }
+        if first == "define" || trimmed.starts_with("override define") {
+            in_define = true
+            doc = ""
+            continue
+        }
+        if DIRECTIVES.contains(first) {
+            doc = ""
+            continue
+        }
+        let Some(parts) = text.split_once(trimmed, ":") else {
+            doc = ""
+            continue
+        }
+        if parts.before.contains("=") || parts.after.starts_with("=") || parts.after.starts_with(":=") {
+            doc = ""
+            continue
+        }
+        let inline = match text.split_once(parts.after, "##") {
+            Some(split) => split.after.trim(),
+            None => "",
+        }
+        let about = text.truncate(if inline.is_empty() { doc } else { inline }, MAX_ABOUT, "…")
+        for name in words_of(parts.before) {
+            if is_target(name) && !seen.contains_key(name) {
+                seen.insert(name, true)
+                out.push(Target(name: name, about: about))
+            }
+        }
+        doc = ""
+    }
+    out
+}
+
+/// Targets from the first makefile that exists.
+fn all_targets() -> List<Target> {
+    for file in SEARCH_ORDER {
+        if let Some(src) = zdeck.read_project_file(file) {
+            return targets(src)
+        }
+    }
+    []
+}
+
+/// Targets already named on the command line.
+fn chosen(words: List<String>) -> List<String> {
+    let mut out: List<String> = []
+    let mut skip = false
+    for word in words.slice(1, words.len()) {
+        if skip {
+            skip = false
+        } else if word.starts_with("-") {
+            skip = VALUE_FLAGS.contains(word)
+        } else if !word.contains("=") {
+            out.push(word)
+        }
+    }
+    out
+}
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    let Some("make") = ctx.words.first() else {
+        return []
+    }
+    if ctx.current.starts_with("-") || ctx.current.contains("=") || VALUE_FLAGS.contains(ctx.words.last().unwrap_or("")) {
+        return []
+    }
+    let already = chosen(ctx.words)
+    let matching = all_targets().filter(|t| t.name.starts_with(ctx.current) && !already.contains(t.name))
+    matching.map(|t| zdeck.Candidate(
+        value: t.name,
+        description: if t.about.is_empty() { None } else { Some(t.about) },
+        kind: zdeck.Kind::Subcommand,
+        weight: WEIGHT,
+    ))
+}
+
+const MAKEFILE: String = r#"
+CC ?= cc
+CFLAGS := -O2
+SRCS = main.c util.c
+LDFLAGS += -lm
+NOW != date
+
+.PHONY: all build test clean
+
+## Build everything
+all: build test
+
+build: $(SRCS) ## Compile the binary
+	$(CC) $(CFLAGS) -o app $(SRCS)
+
+test: build
+	./app --self-test
+
+%.o: %.c
+	$(CC) -c $<
+
+define HELP
+usage: fake: target
+endef
+
+ifeq ($(OS),Windows_NT)
+win: ; echo windows
+endif
+
+clean install:
+	rm -f app
+
+build/app: main.c
+	cc -o $@ $<
+
+long: a \
+      fake: b
+"#
+
+fn at(words: List<String>, current: String) -> zdeck.Context {
+    zdeck.Context(words: words, current: current, cwd: "/repo")
+}
+
+fn values(rows: List<zdeck.Candidate>) -> List<String> {
+    rows.map(|row| row.value)
+}
+
+test "targets with doc comments" {
+    mock zdeck.read_project_file = |name| if name == "Makefile" { Some(MAKEFILE) } else { None }
+    let rows = complete(at(["make"], ""))
+    assert_eq(rows |> values, ["all", "build", "test", "win", "clean", "install", "long"])
+    assert_eq(rows[0].description, Some("Build everything"))
+    assert_eq(rows[1].description, Some("Compile the binary"))
+    assert_eq(rows[2].description, None)
+}
+
+test "multiple targets skip already chosen ones" {
+    mock zdeck.read_project_file = |name| if name == "Makefile" { Some(MAKEFILE) } else { None }
+    assert_eq(complete(at(["make", "-j4", "build", "CC=clang"], "")) |> values, ["all", "test", "win", "clean", "install", "long"])
+    assert_eq(complete(at(["make"], "cl")) |> values, ["clean"])
+}
+
+test "gnumakefile wins and flags are skipped" {
+    mock zdeck.read_project_file = |name| if name == "GNUmakefile" { Some("gnu:\n\techo gnu\n") } else if name == "Makefile" { Some(MAKEFILE) } else { None }
+    assert_eq(complete(at(["make"], "")) |> values, ["gnu"])
+    assert_eq(complete(at(["make", "-C"], "")), [])
+    assert_eq(complete(at(["make"], "-")), [])
+}

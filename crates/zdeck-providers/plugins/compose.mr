@@ -1,0 +1,245 @@
+/// Built-in zdeck completer for Compose services.
+///
+/// Completes service names for `docker compose <subcommand>` and
+/// `podman compose <subcommand>` from the nearest `compose.yaml`, `compose.yml`,
+/// `docker-compose.yaml`, or `docker-compose.yml`, showing each service's image.
+/// Files using YAML features `std.yaml` rejects (anchors, aliases, merge keys)
+/// fall back to reading top-level service keys line by line.
+
+import zdeck
+import std.data
+import std.text
+import std.yaml
+
+pub const COMMANDS: List<String> = ["docker", "podman"]
+
+pub const READS: List<String> = ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"]
+
+/// Compose subcommands that take service names.
+const SERVICE_COMMANDS: List<String> = ["attach", "build", "create", "down", "events", "exec", "images", "kill", "logs", "pause", "port", "ps", "pull", "push", "restart", "rm", "run", "start", "stop", "top", "unpause", "up", "watch"]
+
+/// Subcommands taking exactly one service followed by a command or arguments.
+const SINGLE_SERVICE: List<String> = ["attach", "exec", "port", "run"]
+
+/// Flags whose next word is a value, not a service.
+const VALUE_FLAGS: List<String> = ["-c", "--context", "-H", "--host", "--config", "-l", "--log-level", "-f", "--file", "-p", "--project-name", "--profile", "--env-file", "--project-directory", "--ansi", "--progress", "--parallel", "-u", "--user", "-w", "--workdir", "-e", "--env", "--index", "-t", "--timeout", "--scale", "--tail", "--since", "--until", "--name", "--entrypoint", "-v", "--volume", "--label", "--pull", "--wait-timeout", "--exit-code-from", "--attach", "--no-attach", "-s", "--signal"]
+
+const MAX_ABOUT: Int = 72
+
+const WEIGHT: Int = 60
+
+/// One service and its menu description.
+record Service {
+    name: String,
+    about: String,
+}
+
+/// Services under the top-level `services` mapping of a parsed document.
+fn services_from_events(events: List<data.Event>) -> List<Service> {
+    let mut out: List<Service> = []
+    let mut depth = 0
+    let mut key = ""
+    let mut in_services = false
+    for event in events {
+        match event {
+            data.Event::ObjStart | data.Event::ListStart => {
+                if depth == 1 && key == "services" && event == data.Event::ObjStart {
+                    in_services = true
+                } else if in_services && depth == 2 {
+                    out.push(Service(name: key, about: ""))
+                }
+                depth += 1
+            },
+            data.Event::ObjEnd | data.Event::ListEnd => {
+                depth -= 1
+                if depth <= 1 {
+                    in_services = false
+                }
+            },
+            data.Event::Key(name) => {
+                key = name
+            },
+            data.Event::Str(value) => {
+                if in_services && depth == 3 && !out.is_empty() {
+                    let last = out.len() - 1
+                    if key == "image" {
+                        out[last] = Service(name: out[last].name, about: value)
+                    } else if key == "build" && out[last].about.is_empty() {
+                        out[last] = Service(name: out[last].name, about: "build " + value)
+                    }
+                }
+            },
+            data.Event::Null => {
+                if in_services && depth == 2 {
+                    out.push(Service(name: key, about: ""))
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// Number of leading spaces in `line`.
+fn indent_of(line: String) -> Int {
+    let mut n = 0
+    while line.slice(n, n + 1) == Some(" ") {
+        n += 1
+    }
+    n
+}
+
+/// Fallback: keys indented one level below a top-level `services:` line.
+fn services_from_lines(src: String) -> List<Service> {
+    let mut out: List<Service> = []
+    let mut in_services = false
+    let mut level = -1
+    for line in src.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let n = indent_of(line)
+        if n == 0 {
+            in_services = trimmed.starts_with("services:")
+            continue
+        }
+        if !in_services {
+            continue
+        }
+        if level < 0 {
+            level = n
+        }
+        if n != level {
+            continue
+        }
+        let Some(parts) = text.split_once(trimmed, ":") else {
+            continue
+        }
+        let name = parts.before.replace("\"", "").replace("'", "").trim()
+        if !name.is_empty() && !name.starts_with("-") && !name.starts_with("<<") {
+            out.push(Service(name: name, about: ""))
+        }
+    }
+    out
+}
+
+fn services(src: String) -> List<Service> {
+    match yaml.events(src) {
+        Ok(events) => services_from_events(events),
+        Err(_) => services_from_lines(src),
+    }
+}
+
+/// Services from the first Compose file that exists.
+fn all_services() -> List<Service> {
+    for file in READS {
+        if let Some(src) = zdeck.read_project_file(file) {
+            return services(src)
+        }
+    }
+    []
+}
+
+/// Non-flag words after the command, skipping values of `VALUE_FLAGS`.
+fn positionals(words: List<String>) -> List<String> {
+    let mut out: List<String> = []
+    let mut skip = false
+    for word in words.slice(1, words.len()) {
+        if skip {
+            skip = false
+        } else if word.starts_with("-") {
+            skip = VALUE_FLAGS.contains(word) && !word.contains("=")
+        } else {
+            out.push(word)
+        }
+    }
+    out
+}
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    let Some(tool) = ctx.words.first() else {
+        return []
+    }
+    if !COMMANDS.contains(tool) || ctx.current.starts_with("-") || VALUE_FLAGS.contains(ctx.words.last().unwrap_or("")) {
+        return []
+    }
+    let args = positionals(ctx.words)
+    if args.len() < 2 || args[0] != "compose" || !SERVICE_COMMANDS.contains(args[1]) {
+        return []
+    }
+    let chosen = args.slice(2, args.len())
+    if SINGLE_SERVICE.contains(args[1]) && !chosen.is_empty() {
+        return []
+    }
+    let matching = all_services().filter(|s| s.name.starts_with(ctx.current) && !chosen.contains(s.name))
+    matching.map(|s| zdeck.Candidate(
+        value: s.name,
+        description: if s.about.is_empty() { None } else { Some(text.truncate(s.about, MAX_ABOUT, "…")) },
+        kind: zdeck.Kind::Value,
+        weight: WEIGHT,
+    ))
+}
+
+const COMPOSE_YAML: String = r#"
+name: demo
+services:
+  web:
+    image: nginx:1.27
+    ports:
+      - "8080:80"
+    depends_on: [db]
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: example
+  worker:
+    build: ./worker
+  cache:
+volumes:
+  data: {}
+"#
+
+const ANCHORED_YAML: String = r#"
+x-common: &common
+  restart: always
+services:
+  api:
+    <<: *common
+    image: api:latest
+  # a comment
+  queue:
+    <<: *common
+"#
+
+fn at(words: List<String>, current: String) -> zdeck.Context {
+    zdeck.Context(words: words, current: current, cwd: "/repo")
+}
+
+fn values(rows: List<zdeck.Candidate>) -> List<String> {
+    rows.map(|row| row.value)
+}
+
+test "services with images" {
+    mock zdeck.read_project_file = |name| if name == "compose.yaml" { Some(COMPOSE_YAML) } else { None }
+    let rows = complete(at(["docker", "compose", "up"], ""))
+    assert_eq(rows |> values, ["web", "db", "worker", "cache"])
+    assert_eq(rows[0].description, Some("nginx:1.27"))
+    assert_eq(rows[2].description, Some("build ./worker"))
+    assert_eq(rows[3].description, None)
+}
+
+test "flags, chosen services, and single-service subcommands" {
+    mock zdeck.read_project_file = |name| if name == "docker-compose.yml" { Some(COMPOSE_YAML) } else { None }
+    assert_eq(complete(at(["podman", "compose", "-f", "x.yaml", "logs", "web"], "")) |> values, ["db", "worker", "cache"])
+    assert_eq(complete(at(["docker", "compose", "exec"], "w")) |> values, ["web", "worker"])
+    assert_eq(complete(at(["docker", "compose", "exec", "web"], "")), [])
+    assert_eq(complete(at(["docker", "compose", "exec", "-u"], "")), [])
+    assert_eq(complete(at(["docker", "compose"], "")), [])
+    assert_eq(complete(at(["docker", "run"], "")), [])
+}
+
+test "anchors fall back to line scanning" {
+    mock zdeck.read_project_file = |name| if name == "compose.yml" { Some(ANCHORED_YAML) } else { None }
+    assert_eq(complete(at(["docker", "compose", "restart"], "")) |> values, ["api", "queue"])
+}

@@ -12,17 +12,25 @@
 //! Matching plugins execute cooperatively through Morrow's stepped API
 //! (`start_complete`/`resume`/`provide`/`cancel`) under strict fuel and memory
 //! caps so new keystrokes preempt running plugins promptly.
+//!
+//! Zero-config built-in project completers ([`builtins`]) for `mise`, `just`,
+//! `make`, `npm`/`pnpm`/`bun`/`yarn`, `cargo`, `docker compose`, and
+//! `ssh`/`scp`/`sftp` are compiled lazily on first use and merged after user
+//! plugins, which take precedence on identical candidate values.
 
 pub mod bindings;
+pub mod builtins;
 pub mod capabilities;
+pub mod fs_safe;
 pub mod host;
 pub mod iface;
 pub mod repo;
 pub mod runtime;
+pub mod ssh_hosts;
 pub mod trust;
 pub mod watch;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,6 +41,10 @@ use zdeck_core::{
 
 use crate::{CancelToken, Provider};
 
+pub use self::builtins::{
+    BUILTIN_FUEL_LIMIT, BUILTIN_MEMORY_LIMIT_BYTES, BUILTIN_SPECS, BuiltinPlugins, BuiltinSpec,
+    builtin_limits,
+};
 pub use self::capabilities::{
     AuditError, Capability, CapabilityPolicy, DEFAULT_ALLOWED_ENV, PluginAudit, audit_program,
     reachable_capabilities,
@@ -79,12 +91,15 @@ pub struct PluginConfig {
     pub policy: CapabilityPolicy,
     /// Compile, VM fuel/memory, and preemption slice limits.
     pub limits: PluginLimits,
+    /// Whether the embedded zero-config built-in project completers run (default `true`).
+    pub builtins_enabled: bool,
 }
 
 impl Default for PluginConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            builtins_enabled: true,
             dir: default_plugins_dir(),
             cache_dir: default_plugins_cache_dir(),
             policy: CapabilityPolicy::default(),
@@ -134,6 +149,8 @@ pub struct PluginProvider {
     /// Indices into `plugins` that did not declare `pub const COMMANDS` (always run).
     wildcard_plugins: Vec<usize>,
     failures: Vec<PluginLoadFailure>,
+    /// Lazily compiled built-in project completers (`None` when disabled).
+    builtins: Option<BuiltinPlugins>,
     host: Arc<dyn PluginHost>,
     policy: CapabilityPolicy,
     limits: PluginLimits,
@@ -148,6 +165,7 @@ impl std::fmt::Debug for PluginProvider {
             .field("routed_commands", &self.by_command.len())
             .field("wildcard_plugins", &self.wildcard_plugins.len())
             .field("failures", &self.failures.len())
+            .field("builtins", &self.builtins)
             .field("policy", &self.policy)
             .field("limits", &self.limits)
             .field("repo_plugins", &self.repo.as_ref().map(|layer| layer.len()))
@@ -206,13 +224,18 @@ impl PluginProvider {
                 }
             }
         }
-        Self::build(
+        let provider = Self::build(
             plugins,
             failures,
             host,
             config.policy.clone(),
             config.limits,
-        )
+        );
+        if config.builtins_enabled {
+            provider.with_builtins()
+        } else {
+            provider
+        }
     }
 
     /// Constructs a provider directly from pre-loaded plugins (useful in tests and benchmarks).
@@ -266,6 +289,7 @@ impl PluginProvider {
             by_command,
             wildcard_plugins,
             failures,
+            builtins: None,
             host,
             policy,
             limits,
@@ -284,10 +308,29 @@ impl PluginProvider {
         self
     }
 
-    /// Returns `true` when no plugins are loaded.
+    /// Enables the embedded built-in project completers (compiled lazily on first use).
+    #[must_use]
+    pub fn with_builtins(mut self) -> Self {
+        self.builtins = Some(BuiltinPlugins::new());
+        self
+    }
+
+    /// Returns `true` when no user plugins are loaded (built-ins and repo plugins are not counted).
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.plugins.is_empty()
+    }
+
+    /// Returns `true` when user plugins or built-in completers can answer queries.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        !self.plugins.is_empty() || self.builtins.is_some()
+    }
+
+    /// Built-in project completers, if enabled.
+    #[must_use]
+    pub const fn builtins(&self) -> Option<&BuiltinPlugins> {
+        self.builtins.as_ref()
     }
 
     /// Number of successfully loaded plugins.
@@ -325,7 +368,10 @@ impl PluginProvider {
         indices
     }
 
-    /// Runs matching plugins for `context` and `cwd`, returning merged candidates.
+    /// Runs matching user plugins, then routed built-ins, for `context` and `cwd`.
+    ///
+    /// User plugin candidates come first; built-in candidates whose shell-escaped
+    /// value duplicates a user candidate are dropped.
     ///
     /// # Errors
     ///
@@ -340,7 +386,7 @@ impl PluginProvider {
             .repo
             .as_ref()
             .map(|layer| (layer.snapshot(), layer.policy()));
-        if self.plugins.is_empty() && repo_plugins.as_ref().is_none_or(|(set, _)| set.is_empty()) {
+        if !self.is_active() && repo_plugins.as_ref().is_none_or(|(set, _)| set.is_empty()) {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
@@ -356,6 +402,21 @@ impl PluginProvider {
                 if plugin.commands().is_some() && plugin.matches_command(active_cmd) {
                     self.run_one(plugin, policy, context, cwd, cancel, &mut out)?;
                 }
+            }
+        }
+        if let Some(builtins) = &self.builtins {
+            let extra = builtins.complete(
+                active_command(context),
+                context,
+                cwd,
+                self.host.as_ref(),
+                cancel,
+            )?;
+            if out.is_empty() {
+                out = extra;
+            } else {
+                let seen: BTreeSet<String> = out.iter().map(|c| c.value.clone()).collect();
+                out.extend(extra.into_iter().filter(|c| !seen.contains(&c.value)));
             }
         }
         Ok(out)
@@ -390,6 +451,17 @@ impl PluginProvider {
     }
 }
 
+/// The command word routing a completion query: the first completed word, or
+/// the parsed command name.
+fn active_command(context: &CursorContext) -> Option<&str> {
+    context
+        .words
+        .get(..context.word_index)
+        .and_then(|preceding| preceding.first())
+        .map(String::as_str)
+        .or(context.command.as_deref())
+}
+
 impl Provider for PluginProvider {
     fn source_id(&self) -> SourceId {
         SourceId::Plugin
@@ -408,16 +480,6 @@ impl Provider for PluginProvider {
             outcome,
         }
     }
-}
-
-/// Command whose arguments are being completed (the first preceding word).
-fn active_command(context: &CursorContext) -> Option<&str> {
-    context
-        .words
-        .get(..context.word_index)
-        .and_then(|preceding| preceding.first())
-        .map(String::as_str)
-        .or(context.command.as_deref())
 }
 
 /// Discovers `.mr` and `.mrb` files in `dir`, sorted lexicographically for determinism.

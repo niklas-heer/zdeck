@@ -1,0 +1,299 @@
+/// Built-in zdeck completer for `cargo` target, package, and feature values.
+///
+/// Reads the nearest `Cargo.toml` and completes the value of `--bin`,
+/// `--example`, `--test`, `--bench`, `-p`/`--package`/`--exclude`, and
+/// `-F`/`--features` (including comma-separated lists and `--flag=value` forms).
+
+import zdeck
+import std.text
+import std.toml
+
+pub const COMMANDS: List<String> = ["cargo"]
+
+pub const READS: List<String> = ["Cargo.toml"]
+
+const MAX_ABOUT: Int = 72
+
+const MAX_TARGETS: Int = 512
+
+const WEIGHT: Int = 60
+
+/// Which manifest value a flag takes.
+enum Slot {
+    Bin,
+    Example,
+    Test,
+    Bench,
+    Package,
+    Feature,
+    Nothing,
+}
+
+/// A completable value and its menu description.
+record Item {
+    name: String,
+    about: String,
+}
+
+fn slot_for(flag: String) -> Slot {
+    match flag {
+        "--bin" => Slot::Bin,
+        "--example" => Slot::Example,
+        "--test" => Slot::Test,
+        "--bench" => Slot::Bench,
+        "-p" | "--package" | "--exclude" => Slot::Package,
+        "-F" | "--features" => Slot::Feature,
+        _ => Slot::Nothing,
+    }
+}
+
+/// First non-blank line of `s`, trimmed and shortened for the menu.
+fn summary(s: String) -> String {
+    let first = s.lines().map(|line| line.trim()).find(|line| !line.is_empty()).unwrap_or("")
+    text.truncate(first, MAX_ABOUT, "…")
+}
+
+/// `s` as a TOML basic string.
+fn toml_quote(s: String) -> String {
+    "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+}
+
+/// Replaces multi-line strings delimited by `delim` (which `std.toml` does not read)
+/// with a one-line basic string holding their first non-blank line.
+fn flatten_multiline(src: String, delim: String) -> String {
+    let mut pieces: List<String> = []
+    for i, part in src.split(delim) {
+        if i % 2 == 0 {
+            pieces.push(part)
+        } else {
+            pieces.push(toml_quote(summary(part)))
+        }
+    }
+    pieces.join("")
+}
+
+fn parse_manifest(src: String) -> Option<toml.Document> {
+    match toml.parse(flatten_multiline(flatten_multiline(src, "\"\"\""), "'''")) {
+        Ok(doc) => Some(doc),
+        Err(_) => None,
+    }
+}
+
+/// Named `[[table]]` targets such as `[[bin]]` or `[[example]]`.
+fn named_targets(doc: toml.Document, table: String) -> List<Item> {
+    let mut out: List<Item> = []
+    let mut i = 0
+    while i < MAX_TARGETS {
+        let Some(name) = toml.get_string(doc, f"{table}.{i}.name") else {
+            break
+        }
+        out.push(Item(name: name, about: toml.get_string(doc, f"{table}.{i}.path").unwrap_or("")))
+        i += 1
+    }
+    out
+}
+
+fn bins(doc: toml.Document) -> List<Item> {
+    let declared = named_targets(doc, "bin")
+    if !declared.is_empty() {
+        return declared
+    }
+    match toml.get_string(doc, "package.name") {
+        Some(name) => [Item(name: name, about: "default binary")],
+        None => [],
+    }
+}
+
+/// This package plus workspace packages known from `workspace.dependencies` paths
+/// and literal `workspace.members`.
+fn packages(doc: toml.Document) -> List<Item> {
+    let mut out: List<Item> = []
+    if let Some(name) = toml.get_string(doc, "package.name") {
+        out.push(Item(name: name, about: "this package"))
+    }
+    for dep in toml.children(doc, "workspace.dependencies") {
+        let base = "workspace.dependencies." + dep
+        if let Some(path) = toml.get_string(doc, base + ".path") {
+            let name = toml.get_string(doc, base + ".package").unwrap_or(dep)
+            out.push(Item(name: name, about: path))
+        }
+    }
+    let members: List<String> = toml.get_strings(doc, "workspace.members").unwrap_or([])
+    for member in members {
+        if !member.contains("*") {
+            let name = member.split("/").filter(|part| !part.is_empty()).last().unwrap_or(member)
+            out.push(Item(name: name, about: member))
+        }
+    }
+    unique_items(out)
+}
+
+/// Declared `[features]` plus optional dependencies that are not hidden behind
+/// `dep:` syntax (which suppresses their implicit feature).
+fn features(doc: toml.Document) -> List<Item> {
+    let mut out: List<Item> = []
+    let mut hidden: List<String> = []
+    for name in toml.children(doc, "features") {
+        let enables: List<String> = toml.get_strings(doc, "features." + name).unwrap_or([])
+        for entry in enables {
+            if let Some(dep) = entry.strip_prefix("dep:") {
+                hidden.push(dep)
+            }
+        }
+        out.push(Item(name: name, about: summary(enables.join(", "))))
+    }
+    for dep in toml.children(doc, "dependencies") {
+        if !hidden.contains(dep) && toml.get_bool(doc, "dependencies." + dep + ".optional") == Some(true) {
+            out.push(Item(name: dep, about: "optional dependency"))
+        }
+    }
+    unique_items(out)
+}
+
+fn unique_items(items: List<Item>) -> List<Item> {
+    let mut out: List<Item> = []
+    let mut seen: Map<String, Bool> = [:]
+    for item in items {
+        if !seen.contains_key(item.name) {
+            seen.insert(item.name, true)
+            out.push(item)
+        }
+    }
+    out
+}
+
+fn row(value: String, about: String) -> zdeck.Candidate {
+    zdeck.Candidate(
+        value: value,
+        description: if about.is_empty() { None } else { Some(about) },
+        kind: zdeck.Kind::Value,
+        weight: WEIGHT,
+    )
+}
+
+/// Feature rows for a comma-separated list, completing only its last entry.
+fn feature_rows(items: List<Item>, prefix: String, current: String) -> List<zdeck.Candidate> {
+    let parts = current.split(",")
+    let partial = parts.last().unwrap_or("")
+    let chosen = parts.slice(0, parts.len() - 1)
+    let lead = prefix + chosen.map(|part| part + ",").join("")
+    let matching = items.filter(|item| item.name.starts_with(partial) && !chosen.contains(item.name))
+    matching.map(|item| row(lead + item.name, item.about))
+}
+
+fn values_for(slot: Slot, prefix: String, current: String) -> List<zdeck.Candidate> {
+    if slot == Slot::Nothing {
+        return []
+    }
+    let Some(src) = zdeck.read_project_file("Cargo.toml") else {
+        return []
+    }
+    let Some(doc) = parse_manifest(src) else {
+        return []
+    }
+    let items: List<Item> = match slot {
+        Slot::Bin => bins(doc),
+        Slot::Example => named_targets(doc, "example"),
+        Slot::Test => named_targets(doc, "test"),
+        Slot::Bench => named_targets(doc, "bench"),
+        Slot::Package => packages(doc),
+        Slot::Feature => features(doc),
+        Slot::Nothing => [],
+    }
+    if slot == Slot::Feature {
+        return feature_rows(items, prefix, current)
+    }
+    items.filter(|item| item.name.starts_with(current)).map(|item| row(prefix + item.name, item.about))
+}
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    let Some("cargo") = ctx.words.first() else {
+        return []
+    }
+    if ctx.current.starts_with("-") {
+        let Some(split) = text.split_once(ctx.current, "=") else {
+            return []
+        }
+        return values_for(slot_for(split.before), split.before + "=", split.after)
+    }
+    if ctx.words.len() < 2 {
+        return []
+    }
+    values_for(slot_for(ctx.words.last().unwrap_or("")), "", ctx.current)
+}
+
+const CARGO_TOML: String = r#"
+[package]
+name = "demo"
+version = "0.1.0"
+description = """
+A demo crate.
+"""
+
+[[bin]]
+name = "demo-cli"
+path = "src/bin/cli.rs"
+
+[[bin]]
+name = "demo-server"
+path = "src/bin/server.rs"
+
+[[example]]
+name = "basic"
+
+[features]
+default = ["tls"]
+tls = ["dep:rustls"]
+serde = []
+
+[dependencies]
+rustls = { version = "0.23", optional = true }
+anyhow = "1"
+fancy = { version = "1", optional = true }
+
+[workspace]
+members = ["crates/core", "crates/*"]
+
+[workspace.dependencies]
+demo-macros = { path = "crates/macros" }
+renamed = { path = "crates/other", package = "demo-other" }
+serde = "1"
+"#
+
+fn at(words: List<String>, current: String) -> zdeck.Context {
+    zdeck.Context(words: words, current: current, cwd: "/repo")
+}
+
+fn values(rows: List<zdeck.Candidate>) -> List<String> {
+    rows.map(|row| row.value)
+}
+
+test "bins examples and packages" {
+    mock zdeck.read_project_file = |name| if name == "Cargo.toml" { Some(CARGO_TOML) } else { None }
+    assert_eq(complete(at(["cargo", "run", "--bin"], "")) |> values, ["demo-cli", "demo-server"])
+    assert_eq(complete(at(["cargo", "run", "--example"], "")) |> values, ["basic"])
+    assert_eq(complete(at(["cargo", "test", "-p"], "")) |> values, ["demo", "demo-macros", "demo-other", "core"])
+    assert_eq(complete(at(["cargo", "run"], "--bin=demo-s")) |> values, ["--bin=demo-server"])
+}
+
+test "features complete comma separated lists" {
+    mock zdeck.read_project_file = |name| if name == "Cargo.toml" { Some(CARGO_TOML) } else { None }
+    let rows = complete(at(["cargo", "build", "--features"], ""))
+    assert_eq(rows |> values, ["default", "serde", "tls", "fancy"])
+    assert_eq(rows[2].description, Some("dep:rustls"))
+    assert_eq(complete(at(["cargo", "build", "-F"], "tls,")) |> values, ["tls,default", "tls,serde", "tls,fancy"])
+    assert_eq(complete(at(["cargo", "build"], "--features=serde,t")) |> values, ["--features=serde,tls"])
+}
+
+test "single binary package falls back to package name" {
+    mock zdeck.read_project_file = |name| if name == "Cargo.toml" { Some("[package]\nname = \"solo\"\n") } else { None }
+    assert_eq(complete(at(["cargo", "run", "--bin"], "")) |> values, ["solo"])
+}
+
+test "other positions yield nothing" {
+    mock zdeck.read_project_file = |name| if name == "Cargo.toml" { Some(CARGO_TOML) } else { None }
+    assert_eq(complete(at(["cargo"], "")), [])
+    assert_eq(complete(at(["cargo", "build"], "")), [])
+    assert_eq(complete(at(["cargo", "build"], "--release")), [])
+    assert_eq(complete(at(["make", "--bin"], "")), [])
+}

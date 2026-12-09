@@ -1068,6 +1068,7 @@ fn cache_envelope_hits_on_unchanged_source_and_invalidates_on_edit_or_corruption
         cache_dir: Some(cache_dir.path().to_path_buf()),
         policy: CapabilityPolicy::pure_only(),
         limits: PluginLimits::default(),
+        builtins_enabled: false,
     };
 
     // 1. Cold load compiles from .mr and populates the CacheEnvelope file.
@@ -1329,6 +1330,7 @@ fn system_host_completes_real_git_repository() {
             allowed_env: BTreeSet::from(["GIT_DEFAULT_BRANCH".to_owned()]),
         },
         limits: PluginLimits::default(),
+        builtins_enabled: false,
     };
     let provider = PluginProvider::from_config_with_host(&cfg, Arc::new(SystemPluginHost::new()));
     assert_eq!(provider.len(), 1);

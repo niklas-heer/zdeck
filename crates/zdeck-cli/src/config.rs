@@ -103,6 +103,9 @@ pub struct PluginsSetting {
     pub memory_limit_bytes: Option<u64>,
     /// Fuel executed per cooperative preemption slice (clamped to `50..=50_000`).
     pub slice_fuel: Option<u64>,
+    /// Whether the zero-config built-in project completers (`mise`, `just`,
+    /// `make`, `npm`, `cargo`, `docker compose`, `ssh`) run (default `true`).
+    pub builtins: Option<bool>,
 }
 
 /// `up_key_mode` values accepted in `config.toml`.
@@ -376,6 +379,7 @@ impl FileConfig {
                 allowed_env,
             },
             limits,
+            builtins_enabled: self.plugins.builtins.unwrap_or(true),
         }
     }
 }

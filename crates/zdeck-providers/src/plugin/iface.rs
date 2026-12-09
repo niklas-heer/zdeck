@@ -70,7 +70,9 @@ pub fn from_morrow_candidates(
         } else {
             None
         };
-        let suffix = if row.value.ends_with('/') || row.value.ends_with('=') {
+        // `dir/`, `--flag=`, and `host:` (scp/rsync remote prefixes) keep the
+        // cursor attached so the user can keep typing the same word.
+        let suffix = if row.value.ends_with(['/', '=', ':']) {
             Suffix::None
         } else {
             Suffix::Space

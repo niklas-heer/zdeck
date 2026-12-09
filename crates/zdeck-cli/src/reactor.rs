@@ -219,7 +219,7 @@ fn run(options: &Options) -> io::Result<i32> {
     spawn_writer("zdeck-req-fifo", req_fifo, req_rx)?;
 
     let (plugin_provider, repo_plugins) = build_plugins(&file_cfg, &tx)?;
-    deck_config.plugins_enabled = !plugin_provider.is_empty();
+    deck_config.plugins_enabled = plugin_provider.is_active();
 
     let (provider_tx, provider_rx) = mpsc::channel::<QueryReply>();
     let pool = build_provider_pool(&file_cfg, plugin_provider, provider_tx);
@@ -275,7 +275,7 @@ fn build_plugins(
     if !plugin_config.enabled {
         return Ok((plugin_provider, None));
     }
-    let base_active = !plugin_provider.is_empty();
+    let base_active = plugin_provider.is_active();
     let base_loaded = plugin_provider.len();
     let manager = RepoPluginManager::new(
         TrustStore::open_default(),

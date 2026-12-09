@@ -1,0 +1,212 @@
+/// Built-in zdeck completer for `just` recipes.
+///
+/// Completes the first recipe argument of `just` from the nearest `justfile`,
+/// `Justfile`, or `.justfile`. A recipe's description is its preceding `#` doc
+/// comment or `[doc(...)]` attribute, falling back to its parameter list. Private
+/// recipes (`_name` or `[private]`) are hidden; aliases are offered too.
+
+import zdeck
+import std.text
+
+pub const COMMANDS: List<String> = ["just"]
+
+pub const READS: List<String> = ["justfile", "Justfile", ".justfile"]
+
+/// Flags whose next word is a value, not a recipe.
+const VALUE_FLAGS: List<String> = ["-f", "--justfile", "-d", "--working-directory", "-c", "--command", "--set", "--shell", "--shell-arg", "--color", "--chooser", "--dotenv-filename", "--dotenv-path", "--list-heading", "--list-prefix", "--dump-format"]
+
+/// Top-level keywords that never start a recipe.
+const KEYWORDS: List<String> = ["set", "export", "import", "mod", "alias", "if", "else"]
+
+const MAX_ABOUT: Int = 72
+
+const WEIGHT: Int = 60
+
+/// One recipe and its menu description.
+record Recipe {
+    name: String,
+    about: String,
+}
+
+/// Whether `s` is a valid recipe name.
+fn is_name(s: String) -> Bool {
+    let core = s.replace("-", "").replace("_", "")
+    !s.is_empty() && !s.starts_with("-") && (core.is_empty() || text.is_ascii_alnum(core))
+}
+
+/// Text of a `[doc("...")]` or `[doc('...')]` attribute.
+fn doc_attribute(line: String) -> Option<String> {
+    let inner = line.strip_prefix("[doc(")?.strip_suffix(")]")?
+    Some(inner.replace("\"", "").replace("'", "").trim())
+}
+
+/// The first whitespace-separated word of `s`.
+fn first_word(s: String) -> String {
+    s.replace("\t", " ").split(" ").find(|w| !w.is_empty()).unwrap_or("")
+}
+
+/// Recipes and aliases declared in a justfile, in file order.
+fn recipes(src: String) -> List<Recipe> {
+    let mut out: List<Recipe> = []
+    let mut doc = ""
+    let mut private = false
+    for line in src.lines() {
+        if line.starts_with(" ") || line.starts_with("\t") {
+            doc = ""
+            private = false
+            continue
+        }
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            doc = ""
+            private = false
+            continue
+        }
+        if let Some(comment) = trimmed.strip_prefix("#") {
+            if !comment.starts_with("!") {
+                doc = comment.trim()
+            }
+            continue
+        }
+        if trimmed.starts_with("[") {
+            if trimmed.contains("private") {
+                private = true
+            }
+            if let Some(attr) = doc_attribute(trimmed) {
+                doc = attr
+            }
+            continue
+        }
+        let keyword = first_word(trimmed)
+        if keyword == "alias" {
+            let rest = trimmed.strip_prefix("alias").unwrap_or("")
+            if let Some(parts) = text.split_once(rest, ":=") {
+                let name = parts.before.trim()
+                if is_name(name) && !name.starts_with("_") && !private {
+                    out.push(Recipe(name: name, about: "alias for " + parts.after.trim()))
+                }
+            }
+        } else if !KEYWORDS.contains(keyword) && !trimmed.contains(":=") {
+            if let Some(parts) = text.rsplit_once(trimmed, ":") {
+                let head = parts.before.trim()
+                let name = first_word(head).strip_prefix("@").unwrap_or(first_word(head))
+                if is_name(name) && !name.starts_with("_") && !private {
+                    let params = head.strip_prefix(first_word(head)).unwrap_or("").trim()
+                    let about = if doc.is_empty() { params } else { doc }
+                    out.push(Recipe(name: name, about: text.truncate(about, MAX_ABOUT, "…")))
+                }
+            }
+        }
+        doc = ""
+        private = false
+    }
+    out
+}
+
+/// Recipes from the first justfile that exists.
+fn all_recipes() -> List<Recipe> {
+    for file in READS {
+        if let Some(src) = zdeck.read_project_file(file) {
+            return recipes(src)
+        }
+    }
+    []
+}
+
+/// Non-flag words after the command, skipping values of `VALUE_FLAGS`.
+fn positionals(words: List<String>) -> List<String> {
+    let mut out: List<String> = []
+    let mut skip = false
+    for word in words.slice(1, words.len()) {
+        if skip {
+            skip = false
+        } else if word.starts_with("-") {
+            skip = VALUE_FLAGS.contains(word)
+        } else {
+            out.push(word)
+        }
+    }
+    out
+}
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    let Some("just") = ctx.words.first() else {
+        return []
+    }
+    if ctx.current.starts_with("-") || VALUE_FLAGS.contains(ctx.words.last().unwrap_or("")) {
+        return []
+    }
+    if !positionals(ctx.words).is_empty() {
+        return []
+    }
+    let matching = all_recipes().filter(|r| r.name.starts_with(ctx.current))
+    matching.map(|r| zdeck.Candidate(
+        value: r.name,
+        description: if r.about.is_empty() { None } else { Some(r.about) },
+        kind: zdeck.Kind::Subcommand,
+        weight: WEIGHT,
+    ))
+}
+
+const JUSTFILE: String = r#"
+set shell := ["bash", "-c"]
+version := "1.0"
+export RUST_LOG := "info"
+
+# Build the project
+build target="debug":
+    cargo build --profile {{target}}
+
+# Run all tests
+[group('ci')]
+test: build
+    cargo test
+
+[doc("Deploy to an environment")]
+@deploy env:
+    ./deploy.sh {{env}}
+
+serve addr="0.0.0.0:80":
+    ./serve {{addr}}
+
+_helper:
+    echo private
+
+[private]
+hidden:
+    echo hidden
+
+alias b := build
+"#
+
+fn at(words: List<String>, current: String) -> zdeck.Context {
+    zdeck.Context(words: words, current: current, cwd: "/repo")
+}
+
+fn values(rows: List<zdeck.Candidate>) -> List<String> {
+    rows.map(|row| row.value)
+}
+
+test "recipes with doc comments, attributes, and aliases" {
+    mock zdeck.read_project_file = |name| if name == "justfile" { Some(JUSTFILE) } else { None }
+    let rows = complete(at(["just"], ""))
+    assert_eq(rows |> values, ["build", "test", "deploy", "serve", "b"])
+    assert_eq(rows[0].description, Some("Build the project"))
+    assert_eq(rows[1].description, Some("Run all tests"))
+    assert_eq(rows[2].description, Some("Deploy to an environment"))
+    assert_eq(rows[3].description, Some("addr=\"0.0.0.0:80\""))
+    assert_eq(rows[4].description, Some("alias for build"))
+}
+
+test "prefix filtering and capitalised justfile" {
+    mock zdeck.read_project_file = |name| if name == "Justfile" { Some(JUSTFILE) } else { None }
+    assert_eq(complete(at(["just"], "d")) |> values, ["deploy"])
+}
+
+test "only the first recipe position completes" {
+    mock zdeck.read_project_file = |name| if name == "justfile" { Some(JUSTFILE) } else { None }
+    assert_eq(complete(at(["just", "deploy"], "")), [])
+    assert_eq(complete(at(["just", "-f"], "")), [])
+    assert_eq(complete(at(["just", "-f", "other.just"], "b")) |> values, ["build", "b"])
+    assert_eq(complete(at(["make"], "")), [])
+}

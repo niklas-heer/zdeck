@@ -1,0 +1,261 @@
+/// Built-in zdeck completer for mise tasks.
+///
+/// Completes `mise run <task>`, `mise r <task>`, `mise tasks run <task>`, and the
+/// `mise <task>` shorthand from `[tasks]` in `mise.toml` or `.mise.toml`. The menu
+/// shows each task's `description`, or its `run` command when it has none.
+
+import zdeck
+import std.text
+import std.toml
+
+pub const COMMANDS: List<String> = ["mise"]
+
+pub const READS: List<String> = ["mise.toml", ".mise.toml"]
+
+/// Flags whose next word is a value, not a task.
+const VALUE_FLAGS: List<String> = ["-C", "--cd", "-E", "--env", "-j", "--jobs", "-t", "--tool", "-o", "--output", "--shell"]
+
+/// `mise tasks` subcommands that take a task name.
+const TASK_SUBCOMMANDS: List<String> = ["run", "r", "info", "edit", "deps"]
+
+const MAX_ABOUT: Int = 72
+
+const WEIGHT: Int = 60
+
+/// One task and its menu description.
+record Task {
+    name: String,
+    about: String,
+}
+
+/// First non-blank line of `s`, trimmed and shortened for the menu.
+fn summary(s: String) -> String {
+    let first = s.lines().map(|line| line.trim()).find(|line| !line.is_empty()).unwrap_or("")
+    text.truncate(first, MAX_ABOUT, "…")
+}
+
+/// `s` as a TOML basic string.
+fn toml_quote(s: String) -> String {
+    "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+}
+
+/// Replaces multi-line strings delimited by `delim` (which `std.toml` does not read)
+/// with a one-line basic string holding their first non-blank line.
+fn flatten_multiline(src: String, delim: String) -> String {
+    let mut pieces: List<String> = []
+    for i, part in src.split(delim) {
+        if i % 2 == 0 {
+            pieces.push(part)
+        } else {
+            pieces.push(toml_quote(summary(part)))
+        }
+    }
+    pieces.join("")
+}
+
+/// The menu description of the task at dotted `path`.
+fn task_about(doc: toml.Document, path: String) -> String {
+    if let Some(run) = toml.get_string(doc, path) {
+        return summary(run)
+    }
+    if let Some(about) = toml.get_string(doc, path + ".description") {
+        return summary(about)
+    }
+    if let Some(run) = toml.get_string(doc, path + ".run") {
+        return summary(run)
+    }
+    if let Some(steps) = toml.get_strings(doc, path + ".run") {
+        return summary(steps.join(" && "))
+    }
+    ""
+}
+
+/// Tasks from a parsed config, or `None` when `std.toml` cannot read it.
+fn tasks_from_toml(src: String) -> Option<List<Task>> {
+    let flat = flatten_multiline(flatten_multiline(src, "\"\"\""), "'''")
+    let Ok(doc) = toml.parse(flat) else {
+        return None
+    }
+    let names = toml.children(doc, "tasks").filter(|name| toml.get_bool(doc, "tasks." + name + ".hide") != Some(true))
+    Some(names.map(|name| Task(name: name, about: task_about(doc, "tasks." + name))))
+}
+
+/// Fallback: task names from `[tasks.NAME]` headers when the file is not plain TOML.
+fn tasks_from_headers(src: String) -> List<Task> {
+    let mut out: List<Task> = []
+    for line in src.lines() {
+        let Some(inner) = line.trim().strip_prefix("[tasks.") else {
+            continue
+        }
+        let Some(parts) = text.split_once(inner, "]") else {
+            continue
+        }
+        let name = parts.before.replace("\"", "").replace("'", "").trim()
+        if !name.is_empty() {
+            out.push(Task(name: name, about: ""))
+        }
+    }
+    out
+}
+
+/// Tasks declared in one config file.
+fn tasks_in(src: String) -> List<Task> {
+    match tasks_from_toml(src) {
+        Some(tasks) => tasks,
+        None => tasks_from_headers(src),
+    }
+}
+
+/// Tasks from every config file, first declaration winning.
+fn all_tasks() -> List<Task> {
+    let mut out: List<Task> = []
+    let mut seen: Map<String, Bool> = [:]
+    for file in READS {
+        let Some(src) = zdeck.read_project_file(file) else {
+            continue
+        }
+        for task in tasks_in(src) {
+            if !seen.contains_key(task.name) {
+                seen.insert(task.name, true)
+                out.push(task)
+            }
+        }
+    }
+    out
+}
+
+/// Non-flag words after the command, skipping values of `VALUE_FLAGS`.
+fn positionals(words: List<String>) -> List<String> {
+    let mut out: List<String> = []
+    let mut skip = false
+    for word in words.slice(1, words.len()) {
+        if skip {
+            skip = false
+        } else if word.starts_with("-") {
+            skip = VALUE_FLAGS.contains(word)
+        } else {
+            out.push(word)
+        }
+    }
+    out
+}
+
+/// Whether the word under the cursor names a task.
+fn wants_task(words: List<String>) -> Bool {
+    if VALUE_FLAGS.contains(words.last().unwrap_or("")) {
+        return false
+    }
+    let args = positionals(words)
+    match args.len() {
+        0 => true,
+        1 => args[0] == "run" || args[0] == "r" || args[0] == ":::",
+        2 => args[0] == "tasks" && TASK_SUBCOMMANDS.contains(args[1]),
+        _ => args.last() == Some(":::"),
+    }
+}
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    let Some("mise") = ctx.words.first() else {
+        return []
+    }
+    if ctx.current.starts_with("-") || !wants_task(ctx.words) {
+        return []
+    }
+    let matching = all_tasks().filter(|task| task.name.starts_with(ctx.current))
+    matching.map(|task| zdeck.Candidate(
+        value: task.name,
+        description: if task.about.is_empty() { None } else { Some(task.about) },
+        kind: zdeck.Kind::Subcommand,
+        weight: WEIGHT,
+    ))
+}
+
+const MISE_TOML: String = r#"
+[tools]
+rust = "1.90"
+
+[tasks.fmt]
+description = "Check Rust formatting"
+run = "cargo fmt --all -- --check"
+
+[tasks.test]
+run = """
+cargo test --workspace
+cargo test --doc
+"""
+
+[tasks."build:release"]
+run = ["cargo build --release", "strip target/release/app"]
+
+[tasks.secret]
+run = "echo hidden"
+hide = true
+
+[tasks]
+lint = "cargo clippy"
+"#
+
+const DOT_MISE_TOML: String = r#"
+[tasks.fmt]
+description = "shadowed by mise.toml"
+
+[tasks.deploy]
+description = "Ship it"
+"#
+
+const BROKEN_TOML: String = r#"
+[tasks.dates]
+when = 2024-01-01
+[tasks."odd.name"]
+run = "x"
+"#
+
+fn at(words: List<String>, current: String) -> zdeck.Context {
+    zdeck.Context(words: words, current: current, cwd: "/repo")
+}
+
+fn values(rows: List<zdeck.Candidate>) -> List<String> {
+    rows.map(|row| row.value)
+}
+
+test "mise run lists tasks with descriptions" {
+    mock zdeck.read_project_file = |name| if name == "mise.toml" { Some(MISE_TOML) } else { None }
+    let rows = complete(at(["mise", "run"], ""))
+    assert_eq(rows |> values, ["build:release", "fmt", "lint", "test"])
+    assert_eq(rows[0].description, Some("cargo build --release && strip target/release/app"))
+    assert_eq(rows[1].description, Some("Check Rust formatting"))
+    assert_eq(rows[2].description, Some("cargo clippy"))
+    assert_eq(rows[3].description, Some("cargo test --workspace"))
+}
+
+test "shorthand and prefix filtering" {
+    mock zdeck.read_project_file = |name| if name == "mise.toml" { Some(MISE_TOML) } else { None }
+    assert_eq(complete(at(["mise"], "f")) |> values, ["fmt"])
+    assert_eq(complete(at(["mise", "tasks", "run"], "l")) |> values, ["lint"])
+    assert_eq(complete(at(["mise", "run", "fmt", ":::"], "t")) |> values, ["test"])
+}
+
+test "both config files merge with mise.toml first" {
+    mock zdeck.read_project_file = |name| if name == "mise.toml" { Some(MISE_TOML) } else if name == ".mise.toml" { Some(DOT_MISE_TOML) } else { None }
+    let rows = complete(at(["mise", "r"], ""))
+    assert_eq(rows |> values, ["build:release", "fmt", "lint", "test", "deploy"])
+    assert_eq(rows[1].description, Some("Check Rust formatting"))
+}
+
+test "unreadable toml falls back to headers" {
+    mock zdeck.read_project_file = |name| if name == "mise.toml" { Some(BROKEN_TOML) } else { None }
+    assert_eq(complete(at(["mise", "run"], "")) |> values, ["dates", "odd.name"])
+}
+
+test "no tasks outside task positions" {
+    mock zdeck.read_project_file = |name| if name == "mise.toml" { Some(MISE_TOML) } else { None }
+    assert_eq(complete(at(["mise", "install"], "")), [])
+    assert_eq(complete(at(["mise", "run"], "-")), [])
+    assert_eq(complete(at(["mise", "-C"], "")), [])
+    assert_eq(complete(at(["cargo"], "")), [])
+}
+
+test "missing config yields nothing" {
+    mock zdeck.read_project_file = |name| None
+    assert_eq(complete(at(["mise", "run"], "")), [])
+}

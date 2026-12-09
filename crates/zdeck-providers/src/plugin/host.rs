@@ -1,9 +1,13 @@
-//! Host capability backend for Morrow plugins (`git_branches`, `git_remotes`, `env`).
+//! Host capability backend for Morrow plugins (`git_branches`, `git_remotes`,
+//! `env`, `read_project_file`, `ssh_hosts`).
 //!
 //! Real OS/Git queries use [`SystemPluginHost`], which runs bounded, hardened
-//! `git` subprocesses honoring [`CancelToken`] and reads only allowlisted
-//! environment variables. Tests inject deterministic [`PluginHost`] doubles.
+//! `git` subprocesses honoring [`CancelToken`], reads only allowlisted
+//! environment variables, reads project files through the confined
+//! [`super::fs_safe`] reader, and parses SSH aliases with [`super::ssh_hosts`].
+//! Tests inject deterministic [`PluginHost`] doubles.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use morrow::{HostError, HostValue, IntoValue};
@@ -13,6 +17,8 @@ use crate::pool::run_subprocess_bounded_with_status;
 
 use super::bindings::ExternCall;
 use super::capabilities::CapabilityPolicy;
+use super::fs_safe::{ProjectFileCache, read_project_file};
+use super::ssh_hosts::read_ssh_hosts;
 
 /// Wall-clock budget for one host `git` helper call.
 pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -203,10 +209,26 @@ pub fn dispatch_host_call(
     }
 }
 
-/// Production [`PluginHost`] backed by bounded `git` subprocesses and `std::env`.
-#[derive(Debug, Clone)]
+/// Production [`PluginHost`] backed by bounded `git` subprocesses, `std::env`,
+/// the confined project-file reader, and the safe SSH config parser.
+#[derive(Debug)]
 pub struct SystemPluginHost {
     git_timeout: Duration,
+    /// Overrides the SSH directory (default `$HOME/.ssh`), mainly for tests.
+    ssh_dir: Option<PathBuf>,
+    /// LRU cache of decoded project files keyed by file identity.
+    project_files: ProjectFileCache,
+}
+
+impl Clone for SystemPluginHost {
+    /// Clones the configuration; the clone starts with an empty file cache.
+    fn clone(&self) -> Self {
+        Self {
+            git_timeout: self.git_timeout,
+            ssh_dir: self.ssh_dir.clone(),
+            project_files: ProjectFileCache::new(),
+        }
+    }
 }
 
 impl Default for SystemPluginHost {
@@ -221,6 +243,8 @@ impl SystemPluginHost {
     pub const fn new() -> Self {
         Self {
             git_timeout: DEFAULT_GIT_TIMEOUT,
+            ssh_dir: None,
+            project_files: ProjectFileCache::new(),
         }
     }
 
@@ -229,6 +253,19 @@ impl SystemPluginHost {
     pub const fn with_git_timeout(mut self, timeout: Duration) -> Self {
         self.git_timeout = timeout;
         self
+    }
+
+    /// Reads SSH host aliases from `dir/config` instead of `$HOME/.ssh/config`.
+    #[must_use]
+    pub fn with_ssh_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.ssh_dir = Some(dir.into());
+        self
+    }
+
+    /// Number of project file versions currently held in the in-memory cache.
+    #[must_use]
+    pub fn cached_project_files(&self) -> usize {
+        self.project_files.len()
     }
 
     fn run_git_lines(&self, cwd: &str, subcommand: &[&str], cancel: &CancelToken) -> Vec<String> {
@@ -293,5 +330,26 @@ impl PluginHost for SystemPluginHost {
 
     fn env(&self, name: &str) -> Option<String> {
         std::env::var(name).ok()
+    }
+
+    fn read_project_file(
+        &self,
+        host_cwd: &str,
+        name: &str,
+        cancel: &CancelToken,
+    ) -> Option<String> {
+        read_project_file(&self.project_files, host_cwd, name, cancel)
+    }
+
+    fn ssh_hosts(&self, cancel: &CancelToken) -> Vec<String> {
+        let home = std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let ssh_dir = match (&self.ssh_dir, &home) {
+            (Some(dir), _) => dir.clone(),
+            (None, Some(home)) => home.join(".ssh"),
+            (None, None) => return Vec::new(),
+        };
+        read_ssh_hosts(&ssh_dir, home.as_deref(), cancel)
     }
 }

@@ -1,0 +1,102 @@
+/// Built-in zdeck completer for SSH host aliases.
+///
+/// Completes the destination of `ssh`, `sftp`, and `scp` from literal `Host`
+/// aliases the host parses out of `~/.ssh/config` (`zdeck.ssh_hosts`). Only alias
+/// names ever reach this plugin; users, keys, and proxy commands never do.
+/// `user@` prefixes are kept, and `scp` destinations end in `:`.
+
+import zdeck
+import std.text
+
+pub const COMMANDS: List<String> = ["ssh", "scp", "sftp"]
+
+pub const READS: List<String> = []
+
+/// Flags whose next word is a value, not a destination.
+const VALUE_FLAGS: List<String> = ["-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-P", "-p", "-Q", "-R", "-S", "-s", "-W", "-w", "-X"]
+
+const WEIGHT: Int = 50
+
+/// Non-flag words after the command, skipping values of `VALUE_FLAGS`.
+fn positionals(words: List<String>) -> List<String> {
+    let mut out: List<String> = []
+    let mut skip = false
+    for word in words.slice(1, words.len()) {
+        if skip {
+            skip = false
+        } else if word.starts_with("-") {
+            skip = VALUE_FLAGS.contains(word)
+        } else {
+            out.push(word)
+        }
+    }
+    out
+}
+
+/// The `user@` prefix (kept verbatim) and the host part being typed.
+record Destination {
+    lead: String,
+    partial: String,
+}
+
+fn split_user(current: String) -> Destination {
+    match text.rsplit_once(current, "@") {
+        Some(parts) => Destination(lead: parts.before + "@", partial: parts.after),
+        None => Destination(lead: "", partial: current),
+    }
+}
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    let Some(tool) = ctx.words.first() else {
+        return []
+    }
+    if !COMMANDS.contains(tool) || ctx.current.starts_with("-") || VALUE_FLAGS.contains(ctx.words.last().unwrap_or("")) {
+        return []
+    }
+    if ctx.current.contains(":") || ctx.current.contains("/") {
+        return []
+    }
+    if tool != "scp" && !positionals(ctx.words).is_empty() {
+        return []
+    }
+    let dest = split_user(ctx.current)
+    let suffix = if tool == "scp" { ":" } else { "" }
+    let matching = zdeck.ssh_hosts().filter(|host| host.starts_with(dest.partial))
+    matching.map(|host| zdeck.Candidate(
+        value: dest.lead + host + suffix,
+        description: Some("ssh config host"),
+        kind: zdeck.Kind::Host,
+        weight: WEIGHT,
+    ))
+}
+
+fn at(words: List<String>, current: String) -> zdeck.Context {
+    zdeck.Context(words: words, current: current, cwd: "/repo")
+}
+
+fn values(rows: List<zdeck.Candidate>) -> List<String> {
+    rows.map(|row| row.value)
+}
+
+test "ssh completes aliases with Kind::Host" {
+    mock zdeck.ssh_hosts = || ["prod-web", "prod-db", "staging"]
+    let rows = complete(at(["ssh"], "prod"))
+    assert_eq(rows |> values, ["prod-web", "prod-db"])
+    assert_eq(rows[0].kind, zdeck.Kind::Host)
+}
+
+test "user prefixes and flags" {
+    mock zdeck.ssh_hosts = || ["prod-web", "staging"]
+    assert_eq(complete(at(["ssh", "-p", "2222"], "deploy@st")) |> values, ["deploy@staging"])
+    assert_eq(complete(at(["ssh", "-i"], "")), [])
+    assert_eq(complete(at(["ssh", "prod-web"], "")), [])
+    assert_eq(complete(at(["sftp"], "")) |> values, ["prod-web", "staging"])
+}
+
+test "scp destinations end with a colon" {
+    mock zdeck.ssh_hosts = || ["prod-web", "staging"]
+    assert_eq(complete(at(["scp", "file.txt"], "st")) |> values, ["staging:"])
+    assert_eq(complete(at(["scp"], "staging:/tmp")), [])
+    assert_eq(complete(at(["scp"], "./local")), [])
+    assert_eq(complete(at(["rsync"], "")), [])
+}

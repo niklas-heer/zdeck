@@ -1,0 +1,160 @@
+/// Built-in zdeck completer for `package.json` scripts.
+///
+/// Completes `npm run <script>` (and `run-script`), plus `pnpm`, `bun`, and
+/// `yarn` both with `run` and in their `<tool> <script>` shorthand. The menu
+/// shows each script's command. Script names are inserted shell-escaped by the
+/// host, so a script named `build; rm -rf ~` can never inject shell syntax.
+
+import zdeck
+import std.data
+import std.json
+import std.text
+
+pub const COMMANDS: List<String> = ["npm", "pnpm", "bun", "yarn"]
+
+pub const READS: List<String> = ["package.json"]
+
+/// Subcommands that run a script.
+const RUN_ALIASES: List<String> = ["run", "run-script", "rum", "urn"]
+
+/// Flags whose next word is a value, not a script.
+const VALUE_FLAGS: List<String> = ["--filter", "-F", "-C", "--dir", "--prefix", "--cwd", "--workspace"]
+
+const MAX_ABOUT: Int = 72
+
+const WEIGHT: Int = 60
+
+/// One script and its command.
+record Script {
+    name: String,
+    command: String,
+}
+
+/// The `scripts` object of a `package.json` document, in document order.
+fn scripts(src: String) -> List<Script> {
+    let Ok(events) = json.events(src) else {
+        return []
+    }
+    let mut out: List<Script> = []
+    let mut depth = 0
+    let mut key = ""
+    let mut in_scripts = false
+    for event in events {
+        match event {
+            data.Event::ObjStart | data.Event::ListStart => {
+                if depth == 1 && key == "scripts" && event == data.Event::ObjStart {
+                    in_scripts = true
+                }
+                depth += 1
+            },
+            data.Event::ObjEnd | data.Event::ListEnd => {
+                depth -= 1
+                if depth <= 1 {
+                    in_scripts = false
+                }
+            },
+            data.Event::Key(name) => {
+                key = name
+            },
+            data.Event::Str(command) => {
+                if in_scripts && depth == 2 {
+                    out.push(Script(name: key, command: command))
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// Non-flag words after the command, skipping values of `VALUE_FLAGS`.
+fn positionals(words: List<String>) -> List<String> {
+    let mut out: List<String> = []
+    let mut skip = false
+    for word in words.slice(1, words.len()) {
+        if skip {
+            skip = false
+        } else if word.starts_with("-") {
+            skip = VALUE_FLAGS.contains(word)
+        } else {
+            out.push(word)
+        }
+    }
+    out
+}
+
+/// Whether the word under the cursor names a script for `tool`.
+fn wants_script(tool: String, words: List<String>) -> Bool {
+    if VALUE_FLAGS.contains(words.last().unwrap_or("")) {
+        return false
+    }
+    let args = positionals(words)
+    match args.len() {
+        0 => tool != "npm",
+        1 => RUN_ALIASES.contains(args[0]),
+        _ => false,
+    }
+}
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    let Some(tool) = ctx.words.first() else {
+        return []
+    }
+    if !COMMANDS.contains(tool) || ctx.current.starts_with("-") || !wants_script(tool, ctx.words) {
+        return []
+    }
+    let Some(src) = zdeck.read_project_file("package.json") else {
+        return []
+    }
+    let matching = scripts(src).filter(|s| s.name.starts_with(ctx.current))
+    matching.map(|s| zdeck.Candidate(
+        value: s.name,
+        description: Some(text.truncate(s.command.trim(), MAX_ABOUT, "…")),
+        kind: zdeck.Kind::Subcommand,
+        weight: WEIGHT,
+    ))
+}
+
+const PACKAGE_JSON: String = r#"{
+  "name": "demo",
+  "version": "1.0.0",
+  "config": {"scripts": {"nested": "not a script"}},
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "vitest run",
+    "build; rm -rf ~": "echo gotcha",
+    "lint": "eslint ."
+  },
+  "dependencies": {"left-pad": "^1.0.0"}
+}"#
+
+fn at(words: List<String>, current: String) -> zdeck.Context {
+    zdeck.Context(words: words, current: current, cwd: "/repo")
+}
+
+fn values(rows: List<zdeck.Candidate>) -> List<String> {
+    rows.map(|row| row.value)
+}
+
+test "npm run lists scripts with their commands" {
+    mock zdeck.read_project_file = |name| if name == "package.json" { Some(PACKAGE_JSON) } else { None }
+    let rows = complete(at(["npm", "run"], ""))
+    assert_eq(rows |> values, ["build", "test", "build; rm -rf ~", "lint"])
+    assert_eq(rows[0].description, Some("tsc -p ."))
+}
+
+test "shorthand works for pnpm bun and yarn but not npm" {
+    mock zdeck.read_project_file = |name| if name == "package.json" { Some(PACKAGE_JSON) } else { None }
+    assert_eq(complete(at(["pnpm"], "t")) |> values, ["test"])
+    assert_eq(complete(at(["bun"], "l")) |> values, ["lint"])
+    assert_eq(complete(at(["yarn", "run"], "b")) |> values, ["build", "build; rm -rf ~"])
+    assert_eq(complete(at(["npm"], "t")), [])
+    assert_eq(complete(at(["pnpm", "--filter", "web", "run"], "l")) |> values, ["lint"])
+}
+
+test "invalid json and other positions yield nothing" {
+    mock zdeck.read_project_file = |name| if name == "package.json" { Some("{\"scripts\": {") } else { None }
+    assert_eq(complete(at(["npm", "run"], "")), [])
+    assert_eq(complete(at(["npm", "install"], "")), [])
+    assert_eq(complete(at(["cargo", "run"], "")), [])
+}

@@ -53,6 +53,7 @@ pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
 fn config(dir: &Path) -> PluginConfig {
     PluginConfig {
         enabled: true,
+        builtins_enabled: false,
         dir: Some(dir.to_path_buf()),
         cache_dir: None,
         policy: CapabilityPolicy::default(),
