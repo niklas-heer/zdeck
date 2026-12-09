@@ -11,8 +11,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -630,24 +630,112 @@ fn cancel_source_stops_an_in_flight_file_walk() {
     assert!(rest.is_empty(), "no batch after cancel_source: {rest:?}");
 }
 
+/// Channel-gated file walk: generation 1 reports that it started, then blocks
+/// until the test releases it, so the test controls exactly when its (stale)
+/// batches are emitted. Every other generation streams `batches` batches at once.
+struct GatedWalk {
+    batches: usize,
+    started_tx: Mutex<mpsc::Sender<()>>,
+    release_rx: Mutex<Receiver<()>>,
+    finished_tx: Mutex<mpsc::Sender<()>>,
+}
+
+impl GatedWalk {
+    fn batch(request: &QueryRequest, index: usize, batches: usize) -> QueryReply {
+        QueryReply {
+            generation: request.generation,
+            source: SourceId::Files,
+            outcome: Ok(QueryData::Files {
+                entries: vec![FileEntry {
+                    path: format!("f{index}"),
+                    is_dir: false,
+                }],
+                done: index + 1 == batches,
+                truncated: false,
+            }),
+        }
+    }
+}
+
+impl Provider for GatedWalk {
+    fn source_id(&self) -> SourceId {
+        SourceId::Files
+    }
+
+    fn run(&self, request: &QueryRequest, _cancel: &CancelToken) -> QueryReply {
+        QueryReply {
+            generation: request.generation,
+            source: SourceId::Files,
+            outcome: Err(QueryError::Unavailable),
+        }
+    }
+
+    fn run_streaming(
+        &self,
+        request: &QueryRequest,
+        _cancel: &CancelToken,
+        emit: &mut dyn FnMut(QueryReply),
+    ) {
+        let gated = request.generation == Generation(1);
+        if gated {
+            self.started_tx
+                .lock()
+                .expect("started lock")
+                .send(())
+                .expect("test waits for start");
+            self.release_rx
+                .lock()
+                .expect("release lock")
+                .recv_timeout(DEADLOCK)
+                .expect("test releases generation 1");
+        }
+        // Deliberately ignores `cancel`: the pool itself must drop stale batches.
+        for index in 0..self.batches {
+            emit(Self::batch(request, index, self.batches));
+        }
+        if gated {
+            let _ = self.finished_tx.lock().expect("finished lock").send(());
+        }
+    }
+}
+
+/// Upper bound for a gated step; only reached if the pool deadlocks.
+const DEADLOCK: Duration = Duration::from_secs(2);
+
 #[test]
 fn newer_file_walk_supersedes_older_walk() {
     let (tx, rx) = mpsc::channel();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (finished_tx, finished_rx) = mpsc::channel();
     let mut pool = ProviderPool::new(2, tx);
-    pool.register(Arc::new(Streamer {
+    pool.register(Arc::new(GatedWalk {
         batches: 3,
-        gap: Duration::from_millis(30),
+        started_tx: Mutex::new(started_tx),
+        release_rx: Mutex::new(release_rx),
+        finished_tx: Mutex::new(finished_tx),
     }));
 
     pool.submit(walk(1));
-    thread::sleep(Duration::from_millis(10));
-    // The overlay is reopened before the first walk finished.
+    started_rx
+        .recv_timeout(DEADLOCK)
+        .expect("generation 1 starts running");
+    // The overlay is reopened while the first walk is still running.
     pool.submit(walk(4));
     // A late submission for an older walk is ignored.
     pool.submit(walk(2));
 
-    let replies = collect(&rx, 4, Duration::from_millis(600));
+    // Generation 4 streams all of its batches while generation 1 is held.
+    let replies = collect(&rx, 3, DEADLOCK);
     assert_eq!(replies.len(), 3, "got {replies:?}");
     assert!(replies.iter().all(|r| r.generation == Generation(4)));
     assert!(replies.last().is_some_and(is_done));
+
+    // Only now let generation 1 try to emit its stale batches.
+    release_tx.send(()).expect("generation 1 waits for release");
+    finished_rx
+        .recv_timeout(DEADLOCK)
+        .expect("generation 1 finishes its late emission");
+    let late: Vec<QueryReply> = rx.try_iter().collect();
+    assert!(late.is_empty(), "stale batches leaked: {late:?}");
 }
