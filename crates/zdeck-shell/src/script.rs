@@ -47,9 +47,9 @@ pub const USER_ZDOTDIR_ENV: &str = "ZDECK_USER_ZDOTDIR";
 
 /// Maximum number of external command names reported in a `names` frame.
 ///
-/// 8192 typical names take roughly 100 KiB, well below
+/// 16,384 typical names take roughly 200-300 KiB, well below
 /// [`crate::codec::MAX_FRAME_BYTES`].
-pub const MAX_COMMANDS: usize = 8192;
+pub const MAX_COMMANDS: usize = 16_384;
 
 /// Maximum number of names answered by one `vars` request.
 ///

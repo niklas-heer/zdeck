@@ -3,13 +3,14 @@
 //! Both providers read directories directly without spawning processes. Entry
 //! reads are capped per directory and check cancellation while they run.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use zdeck_core::{
     Candidate, CandidateKind, CursorContext, CursorPositionKind, QueryData, QueryError, QueryKind,
@@ -20,8 +21,37 @@ use crate::knowledge::CommandKnowledgeIndex;
 use crate::knowledge::shared_path::SharedPath;
 use crate::{CancelToken, Provider};
 
-/// Maximum directory entries read from one directory before truncating.
-const MAX_ENTRIES_PER_DIR: usize = 2000;
+/// Safety ceiling on raw directory entries scanned per directory.
+///
+/// Large system directories like `/usr/bin` routinely hold 3,000-10,000+ entries
+/// in arbitrary filesystem hash order, so scanning must not stop at a small
+/// raw-entry cap before checking whether entries match the query.
+const MAX_SCAN_ENTRIES_PER_DIR: usize = 65_536;
+
+/// Maximum matched filesystem entries returned from one directory in
+/// [`FilesystemProvider`].
+const MAX_MATCHES_PER_DIR: usize = 2000;
+
+/// Minimum raw entry count in a `PATH` directory before its executable list is
+/// cached across keystrokes. Small directories scan in microseconds and stay
+/// uncached so rapid writes within one filesystem timestamp tick are always
+/// visible immediately.
+const PATH_DIR_CACHE_THRESHOLD: usize = 256;
+
+/// Short time-to-live on cached large `PATH` directories so even in-place
+/// `chmod +x` or symlink target updates (which do not bump directory `mtime`)
+/// become visible promptly.
+const PATH_DIR_CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// Maximum number of large `PATH` directories retained in the cache.
+const MAX_CACHED_PATH_DIRS: usize = 64;
+
+#[derive(Debug, Clone)]
+struct CachedPathDir {
+    mtime: Option<SystemTime>,
+    scanned_at: Instant,
+    executables: Arc<[String]>,
+}
 
 /// Unquoted shell characters that must be backslash-escaped in candidate values.
 const SHELL_SPECIAL: &[char] = &[
@@ -118,6 +148,7 @@ pub struct PathCommandsProvider {
     shared_path: Option<SharedPath>,
     home: Option<PathBuf>,
     knowledge: Option<Arc<CommandKnowledgeIndex>>,
+    dir_cache: OnceLock<RwLock<HashMap<PathBuf, CachedPathDir>>>,
 }
 
 impl PathCommandsProvider {
@@ -129,6 +160,7 @@ impl PathCommandsProvider {
             shared_path: None,
             home: None,
             knowledge: None,
+            dir_cache: OnceLock::new(),
         }
     }
 
@@ -144,6 +176,7 @@ impl PathCommandsProvider {
             shared_path: Some(shared_path),
             home,
             knowledge: Some(knowledge),
+            dir_cache: OnceLock::new(),
         }
     }
 
@@ -155,6 +188,7 @@ impl PathCommandsProvider {
             shared_path: None,
             home: None,
             knowledge: None,
+            dir_cache: OnceLock::new(),
         }
     }
 
@@ -167,6 +201,7 @@ impl PathCommandsProvider {
             shared_path: None,
             home: Some(home.into()),
             knowledge: None,
+            dir_cache: OnceLock::new(),
         }
     }
 
@@ -196,12 +231,16 @@ impl PathCommandsProvider {
             return Ok(QueryData::Candidates(Vec::new()));
         }
         let quoted = !matches!(context.in_quotes, QuoteState::None);
-        let prefix = unescape(word, quoted);
+        let query = unescape(word, quoted);
         let home = self.home_dir();
+        let mut seen_dirs = HashSet::new();
         let mut entries = BTreeMap::new();
         for dir in self.search_dirs() {
+            if !seen_dirs.insert(dir.clone()) {
+                continue;
+            }
             let kind = classify_command_dir(&dir, home.as_deref());
-            collect_executables(&dir, &prefix, kind, cancel, &mut entries)?;
+            self.collect_executables(&dir, &query, kind, cancel, &mut entries)?;
         }
         let candidates = entries
             .into_iter()
@@ -343,7 +382,7 @@ fn scan_dir(
         Err(err) => return Err(QueryError::Io(err.to_string())),
     };
     let mut found = Vec::new();
-    for entry in entries.take(MAX_ENTRIES_PER_DIR) {
+    for entry in entries.take(MAX_SCAN_ENTRIES_PER_DIR) {
         if cancel.is_cancelled() {
             return Err(QueryError::Cancelled);
         }
@@ -356,6 +395,9 @@ fn scan_dir(
         }
         let is_dir = is_directory(&entry.path());
         found.push((name, is_dir));
+        if found.len() >= MAX_MATCHES_PER_DIR {
+            break;
+        }
     }
     found.sort();
     Ok(found)
@@ -373,39 +415,151 @@ fn classify_command_dir(dir: &Path, home: Option<&Path>) -> CandidateKind {
     }
 }
 
-/// Adds executable command names in `dir` that start with `prefix` to `entries`.
-///
-/// Existing entries are preserved so the first directory on `PATH` determines the kind.
-fn collect_executables(
-    dir: &Path,
-    prefix: &str,
-    kind: CandidateKind,
-    cancel: &CancelToken,
-    entries: &mut BTreeMap<String, CandidateKind>,
-) -> Result<(), QueryError> {
-    let Ok(dir_entries) = fs::read_dir(dir) else {
-        return Ok(());
-    };
-    let show_hidden = prefix.starts_with('.');
-    for entry in dir_entries.take(MAX_ENTRIES_PER_DIR) {
-        if cancel.is_cancelled() {
-            return Err(QueryError::Cancelled);
+/// Case-insensitive subsequence check used to pre-filter command names before
+/// ranking in `zdeck-core` (`Exact`, `Prefix`, `PrefixIgnoreCase`,
+/// `WordBoundary`, and `Fuzzy`).
+fn matches_query_ignore_case(name: &str, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if name.is_ascii() && query.is_ascii() {
+        let mut hay = name.as_bytes().iter();
+        for needle in query.as_bytes() {
+            if !hay.any(|byte| byte.eq_ignore_ascii_case(needle)) {
+                return false;
+            }
         }
-        let Ok(entry) = entry else { continue };
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if !name.starts_with(prefix) || (name.starts_with('.') && !show_hidden) {
-            continue;
-        }
-        if entries.contains_key(&name) {
-            continue;
-        }
-        if is_executable_file(&entry.path()) {
-            entries.insert(name, kind);
+        return true;
+    }
+    let mut hay = name.chars();
+    for needle in query.chars() {
+        if !hay.any(|ch| ch == needle || ch.to_lowercase().eq(needle.to_lowercase())) {
+            return false;
         }
     }
-    Ok(())
+    true
+}
+
+impl PathCommandsProvider {
+    fn cache(&self) -> &RwLock<HashMap<PathBuf, CachedPathDir>> {
+        self.dir_cache.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    fn cached_executables(&self, dir: &Path, mtime: Option<SystemTime>) -> Option<Arc<[String]>> {
+        self.cache()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(dir)
+            .filter(|entry| entry.mtime == mtime && entry.scanned_at.elapsed() < PATH_DIR_CACHE_TTL)
+            .map(|entry| Arc::clone(&entry.executables))
+    }
+
+    fn store_cached_executables(
+        &self,
+        dir: &Path,
+        mtime: Option<SystemTime>,
+        executables: Vec<String>,
+    ) {
+        let mut guard = self
+            .cache()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_CACHED_PATH_DIRS && !guard.contains_key(dir) {
+            guard.clear();
+        }
+        guard.insert(
+            dir.to_path_buf(),
+            CachedPathDir {
+                mtime,
+                scanned_at: Instant::now(),
+                executables: executables.into(),
+            },
+        );
+    }
+
+    /// Adds executable command names in `dir` that match `query` to `entries`.
+    ///
+    /// Existing entries are preserved so the first directory on `PATH`
+    /// determines the kind.
+    fn collect_executables(
+        &self,
+        dir: &Path,
+        query: &str,
+        kind: CandidateKind,
+        cancel: &CancelToken,
+        entries: &mut BTreeMap<String, CandidateKind>,
+    ) -> Result<(), QueryError> {
+        let show_hidden = query.starts_with('.');
+        let dir_mtime = fs::metadata(dir).ok().and_then(|meta| meta.modified().ok());
+
+        if let Some(cached) = self.cached_executables(dir, dir_mtime) {
+            for name in cached.iter() {
+                if cancel.is_cancelled() {
+                    return Err(QueryError::Cancelled);
+                }
+                if (name.starts_with('.') && !show_hidden)
+                    || !matches_query_ignore_case(name, query)
+                {
+                    continue;
+                }
+                entries.entry(name.clone()).or_insert(kind);
+            }
+            return Ok(());
+        }
+
+        let Ok(dir_entries) = fs::read_dir(dir) else {
+            return Ok(());
+        };
+        let mut raw_count: usize = 0;
+        let mut raw_entries: Vec<(String, PathBuf)> = Vec::new();
+        for entry in dir_entries.take(MAX_SCAN_ENTRIES_PER_DIR) {
+            if cancel.is_cancelled() {
+                return Err(QueryError::Cancelled);
+            }
+            let Ok(entry) = entry else { continue };
+            raw_count = raw_count.saturating_add(1);
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            raw_entries.push((name, entry.path()));
+        }
+
+        if raw_count >= PATH_DIR_CACHE_THRESHOLD {
+            let mut all_executables = Vec::new();
+            for (name, path) in raw_entries {
+                if cancel.is_cancelled() {
+                    return Err(QueryError::Cancelled);
+                }
+                if is_executable_file(&path) {
+                    if (show_hidden || !name.starts_with('.'))
+                        && matches_query_ignore_case(&name, query)
+                    {
+                        entries.entry(name.clone()).or_insert(kind);
+                    }
+                    all_executables.push(name);
+                }
+            }
+            all_executables.sort();
+            self.store_cached_executables(dir, dir_mtime, all_executables);
+            return Ok(());
+        }
+
+        for (name, path) in raw_entries {
+            if cancel.is_cancelled() {
+                return Err(QueryError::Cancelled);
+            }
+            if (name.starts_with('.') && !show_hidden) || !matches_query_ignore_case(&name, query) {
+                continue;
+            }
+            if entries.contains_key(&name) {
+                continue;
+            }
+            if is_executable_file(&path) {
+                entries.insert(name, kind);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Follows symlinks. A broken symlink has no target metadata and is reported as a file.

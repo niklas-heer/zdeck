@@ -517,3 +517,83 @@ fn path_commands_distinguish_user_commands_from_system_commands() {
     let reversed_list = path_complete(&reversed, "", CursorPositionKind::CommandPosition);
     assert_eq!(find(&reversed_list, "shared").kind, CandidateKind::Command);
 }
+
+#[test]
+fn path_commands_discover_executables_beyond_2000_entries_in_one_dir() {
+    let root = TempDir::new().unwrap();
+    let bin = root.path().join("usr_bin");
+    fs::create_dir(&bin).unwrap();
+
+    // Populate >2,000 executables (like /usr/bin on Linux) plus a late-added command.
+    for i in 0..2_500_u32 {
+        let path = bin.join(format!("cmd-{i:04}"));
+        touch(&path);
+        make_executable(&path, 0o755);
+    }
+    let agy = bin.join("agy");
+    touch(&agy);
+    make_executable(&agy, 0o755);
+
+    let provider = PathCommandsProvider::with_dirs(vec![bin.clone()]);
+
+    // Empty query returns every executable (2,501 total, never truncated at 2,000).
+    let all = path_complete(&provider, "", CursorPositionKind::CommandPosition);
+    assert_eq!(all.len(), 2_501);
+    assert!(all.iter().any(|c| c.value == "agy"));
+
+    // Warm-cache query for `agy` and uppercase `AGY` both discover `agy`.
+    let exact = path_complete(&provider, "agy", CursorPositionKind::CommandPosition);
+    assert_eq!(values(&exact), vec!["agy".to_owned()]);
+
+    let upper = path_complete(&provider, "AGY", CursorPositionKind::CommandPosition);
+    assert_eq!(values(&upper), vec!["agy".to_owned()]);
+
+    // FilesystemProvider also finds files past entry #2,000 before capping matches.
+    let fs_list = fs_complete(
+        &FilesystemProvider::new(),
+        &bin,
+        "agy",
+        CursorPositionKind::SubcommandOrArg,
+        QuoteState::None,
+    );
+    assert_eq!(values(&fs_list), vec!["agy".to_owned()]);
+}
+
+#[test]
+fn path_commands_support_case_insensitive_and_fuzzy_subsequence_queries() {
+    let root = TempDir::new().unwrap();
+    let bin = root.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    for name in ["agy", "zdeck", "git-status", "rg"] {
+        let path = bin.join(name);
+        touch(&path);
+        make_executable(&path, 0o755);
+    }
+
+    let provider = PathCommandsProvider::with_dirs(vec![bin]);
+
+    assert_eq!(
+        values(&path_complete(
+            &provider,
+            "AGY",
+            CursorPositionKind::CommandPosition
+        )),
+        vec!["agy".to_owned()]
+    );
+    assert_eq!(
+        values(&path_complete(
+            &provider,
+            "zdk",
+            CursorPositionKind::CommandPosition
+        )),
+        vec!["zdeck".to_owned()]
+    );
+    assert_eq!(
+        values(&path_complete(
+            &provider,
+            "gstat",
+            CursorPositionKind::CommandPosition
+        )),
+        vec!["git-status".to_owned()]
+    );
+}
