@@ -30,6 +30,9 @@ mod problems;
 #[path = "../src/project.rs"]
 mod project;
 #[allow(dead_code)]
+#[path = "../src/report.rs"]
+mod report;
+#[allow(dead_code)]
 #[path = "../src/snapshots.rs"]
 mod snapshots;
 #[allow(dead_code)]
@@ -349,4 +352,30 @@ fn setup_reports_noninteractive_use_and_argument_errors() {
         assert_eq!(output.status.code(), Some(2));
     }
     assert!(stdout(&zdeck(&["--help"])).contains("zdeck setup"));
+}
+
+#[test]
+fn report_commands_accept_a_pipe_whose_reader_has_already_exited() {
+    let home = tempfile::tempdir().unwrap();
+    for args in [
+        &["ask", "list hidden files"][..],
+        &["project", "--json"],
+        &["plugins", "browse"],
+        &["workflow", "list"],
+        &["--help"],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = Command::new(env!("CARGO_BIN_EXE_zdeck"))
+            .args(args)
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        assert!(!stderr(&output).contains("panicked"));
+    }
 }

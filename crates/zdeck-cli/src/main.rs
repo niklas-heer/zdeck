@@ -14,6 +14,7 @@ mod plugins;
 mod problems;
 mod project;
 mod reactor;
+mod report;
 mod settings;
 mod shell;
 mod snapshots;
@@ -151,14 +152,16 @@ fn ask(question: &str) -> ExitCode {
         eprintln!("No confident local match. Try describing the task in different words.");
         return ExitCode::FAILURE;
     }
+    let mut out = String::new();
     for row in rows {
-        println!(
+        let _ = writeln!(
+            out,
             "{}  {}",
             row.command,
             row.description.as_deref().unwrap_or_default()
         );
     }
-    ExitCode::SUCCESS
+    report::write(&out)
 }
 
 fn main() -> ExitCode {
@@ -227,8 +230,7 @@ fn main() -> ExitCode {
         Ok(Command::Tour) => tour::run(),
         Ok(Command::ClearOutput) => match snapshots::clear() {
             Ok(()) => {
-                println!("Cleared saved output. Open sessions retain in-memory output.");
-                ExitCode::SUCCESS
+                report::write("Cleared saved output. Open sessions retain in-memory output.\n")
             }
             Err(error) => {
                 eprintln!("zdeck: {error}");
@@ -242,14 +244,8 @@ fn main() -> ExitCode {
             resume_session(&name, &args)
         }
         Ok(Command::Session(command)) => workflows::run_session(command),
-        Ok(Command::Version) => {
-            println!("zdeck {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
-        }
-        Ok(Command::Help) => {
-            print!("{USAGE}");
-            ExitCode::SUCCESS
-        }
+        Ok(Command::Version) => report::write(concat!("zdeck ", env!("CARGO_PKG_VERSION"), "\n")),
+        Ok(Command::Help) => report::write(USAGE),
         Err(message) => {
             eprintln!("zdeck: {message} (try `zdeck --help`)");
             ExitCode::from(USAGE_ERROR)

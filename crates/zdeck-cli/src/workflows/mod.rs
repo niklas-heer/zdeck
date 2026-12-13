@@ -352,10 +352,7 @@ fn resolve_dir(path: Option<&Path>) -> io::Result<String> {
 
 fn report(result: io::Result<String>) -> ExitCode {
     match result {
-        Ok(text) => {
-            print!("{text}");
-            ExitCode::SUCCESS
-        }
+        Ok(text) => crate::report::write(&text),
         Err(err) => {
             eprintln!("zdeck: {err}");
             ExitCode::FAILURE

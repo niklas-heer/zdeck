@@ -313,14 +313,13 @@ pub fn run(json: bool) -> ExitCode {
     let (config, _) = FileConfig::load_default();
     let report = collect(&cwd, &config);
     if json {
-        println!("{}", render_json(&report));
+        crate::report::write(&format!("{}\n", render_json(&report)))
     } else {
         let style = Style {
             color: std::io::stdout().is_terminal() && !config::no_color_requested(),
         };
-        print!("{}", render_text(&report, style, home().as_deref()));
+        crate::report::write(&render_text(&report, style, home().as_deref()))
     }
-    ExitCode::SUCCESS
 }
 
 fn collect(cwd: &Path, config: &FileConfig) -> Report {

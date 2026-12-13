@@ -536,10 +536,7 @@ pub fn run_browse(options: &BrowseOptions, cfg: &PluginConfig) -> ExitCode {
             .map(|(entry, previews, plan)| entry_json(entry, previews, &plan))
             .collect();
         return match serde_json::to_string_pretty(&json) {
-            Ok(text) => {
-                println!("{text}");
-                ExitCode::SUCCESS
-            }
+            Ok(text) => crate::report::write(&format!("{text}\n")),
             Err(err) => fail("browse", &err.to_string()),
         };
     }
@@ -591,8 +588,7 @@ pub fn run_browse(options: &BrowseOptions, cfg: &PluginConfig) -> ExitCode {
             "Install:                  zdeck plugins install <name>"
         );
     }
-    print!("{}", clean_terminal(&out));
-    ExitCode::SUCCESS
+    crate::report::write(&clean_terminal(&out))
 }
 
 /// Runs `zdeck plugins install`.
@@ -651,8 +647,7 @@ pub fn run_install(options: &InstallOptions, cfg: &PluginConfig) -> ExitCode {
     let new_count = plan.iter().filter(|f| f.state == TargetState::New).count();
     if new_count == 0 {
         eprintln!();
-        println!("{} is already installed; nothing to do.", entry.name);
-        return ExitCode::SUCCESS;
+        return crate::report::write(&format!("{} is already installed.\n", entry.name));
     }
 
     if let Err(code) = confirm_install(entry, options.yes, new_count) {
@@ -661,15 +656,15 @@ pub fn run_install(options: &InstallOptions, cfg: &PluginConfig) -> ExitCode {
 
     match apply_install(&plan) {
         Ok(written) => {
-            println!();
+            let mut out = String::from("\n");
             for path in &written {
-                println!("created {}", path.display());
+                let _ = writeln!(out, "created {}", path.display());
             }
             for file in plan.iter().filter(|f| f.state == TargetState::Same) {
-                println!("kept    {} (already installed)", file.path.display());
+                let _ = writeln!(out, "kept    {} (already installed)", file.path.display());
             }
-            print_next_steps(entry, cfg, opt_in.is_some());
-            ExitCode::SUCCESS
+            next_steps(&mut out, entry, cfg, opt_in.is_some());
+            crate::report::write(&clean_terminal(&out))
         }
         Err(message) => fail(
             "install",
@@ -708,34 +703,44 @@ fn confirm_install(entry: &RegistryEntry, yes: bool, new_count: usize) -> Result
     }
 }
 
-fn print_next_steps(entry: &RegistryEntry, cfg: &PluginConfig, needs_opt_in: bool) {
-    println!();
-    println!("Next steps:");
+fn next_steps(out: &mut String, entry: &RegistryEntry, cfg: &PluginConfig, needs_opt_in: bool) {
+    out.push('\n');
+    let _ = writeln!(out, "Next steps:");
     if !cfg.enabled {
-        println!("  Plugins are disabled. Set [plugins] enabled = true to use them.");
+        let _ = writeln!(
+            out,
+            "  Plugins are disabled. Set [plugins] enabled = true to use them."
+        );
     }
     if needs_opt_in {
-        println!("  Allow the capabilities shown above in your config.");
+        let _ = writeln!(out, "  Allow the capabilities shown above in your config.");
     }
     if entry
         .components_of(ComponentKind::Completer)
         .next()
         .is_some()
     {
-        println!("  Confirm zdeck loads the completer: zdeck plugins list");
+        let _ = writeln!(
+            out,
+            "  Confirm zdeck loads the completer: zdeck plugins list"
+        );
     }
     if let Some(hint) = widget_hint(entry) {
         for line in hint.lines() {
-            println!("  {line}");
+            let _ = writeln!(out, "  {line}");
         }
     }
     for parser in entry.components_of(ComponentKind::DiagnosticParser) {
-        println!(
+        let _ = writeln!(
+            out,
             "  Try the {} parser: <command> 2>&1 | zdeck plugins diagnose --command '<command>'",
             parser.stem()
         );
     }
-    println!("  A running zdeck shell picks up new completers at the next prompt.");
+    let _ = writeln!(
+        out,
+        "  A running zdeck shell picks up new completers at the next prompt."
+    );
 }
 
 #[derive(Serialize)]
@@ -835,22 +840,20 @@ pub fn run_diagnose(options: &DiagnoseOptions, cfg: &PluginConfig) -> ExitCode {
     }
     report.ok = report.errors.is_empty();
 
-    if json {
+    let text = if json {
         match serde_json::to_string_pretty(&report) {
-            Ok(text) => println!("{text}"),
+            Ok(text) => format!("{text}\n"),
             Err(err) => return fail_diag(&err.to_string()),
         }
     } else {
-        print!(
-            "{}",
-            clean_terminal(&render_diagnose(&report, parsers.len()))
-        );
         for error in &report.errors {
             eprintln!("zdeck plugins diagnose: {}: {}", error.parser, error.error);
         }
-    }
+        clean_terminal(&render_diagnose(&report, parsers.len()))
+    };
+    let status = crate::report::write(&text);
     if report.ok {
-        ExitCode::SUCCESS
+        status
     } else {
         ExitCode::from(CHECK_FAILURE)
     }
@@ -1031,7 +1034,7 @@ fn print_json_error(message: &str) {
         ok: false,
         error: message,
     }) {
-        println!("{text}");
+        let _ = crate::report::write(&format!("{text}\n"));
     }
 }
 
