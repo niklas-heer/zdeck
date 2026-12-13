@@ -67,6 +67,8 @@ Commands highlight in real time against your live Zsh aliases, functions, builti
 
 ### Grouped completions, Cobra probing, and a command info panel
 
+Type `tar -t` and look for the example that lists an archive. Change `-t` to `-c` to see how to create one. The panel ranks up to two examples by the subcommand and flags you type or highlight. Press `F1` to show or hide it. Built-in examples work offline.
+
 Completions combine Carapace, live Zsh `compadd`, filesystem paths, Zoxide directories, and safe binary-inspected Cobra `__complete` probing on explicit `Tab` (covering Go CLIs like `kubectl`, `gh`, `helm`, and `docker` without executing untrusted binaries). A side-by-side info panel merges Carapace metadata with local command knowledge: disk-cached `apropos`/`whatis` summaries, local `tldr`/`tealdeer` markdown pages (summaries and examples for commands and subcommands), and resolved binary path, symlink target, or `#!` script doc-comment provenance.
 
 <p align="center">

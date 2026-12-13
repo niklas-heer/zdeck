@@ -166,11 +166,14 @@ impl Deck {
                     .expected_arg
                     .clone()
                     .or_else(|| knowledge.expected_arg.clone()),
-                examples: if carapace.examples.is_empty() {
-                    knowledge.examples.clone()
-                } else {
-                    carapace.examples.clone()
-                },
+                // Rank both sources together. A generic example from one
+                // provider must not hide an exact flag match from the other.
+                examples: carapace
+                    .examples
+                    .iter()
+                    .chain(&knowledge.examples)
+                    .cloned()
+                    .collect(),
             }),
         }
     }

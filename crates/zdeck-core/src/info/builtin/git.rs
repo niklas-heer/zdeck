@@ -48,7 +48,7 @@ const STATUS: CommandSpec = CommandSpec::new("status", "Show the working tree st
         .arg("[<mode>]"),
         FlagSpec::long("--ignored", "Also show ignored files"),
     ])
-    .examples(&["git status -sb", "git status --ignored"]);
+    .examples(&["git status -sb", "git status --ignored", "git status -uall"]);
 
 const CHECKOUT: CommandSpec =
     CommandSpec::new("checkout", "Switch branches or restore working tree files")
@@ -66,6 +66,8 @@ const CHECKOUT: CommandSpec =
         .examples(&[
             "git checkout -b fix/pty-eof",
             "git checkout main -- Cargo.lock",
+            "git checkout --detach HEAD~1",
+            "git checkout -p main -- Cargo.toml",
         ]);
 
 const SWITCH: CommandSpec = CommandSpec::new("switch", "Switch to another branch")
@@ -105,6 +107,8 @@ const COMMIT: CommandSpec = CommandSpec::new("commit", "Record changes to the re
     .examples(&[
         "git commit -m \"fix: handle PTY EOF\"",
         "git commit --amend --no-edit",
+        "git commit -a -m \"chore: update lockfile\"",
+        "git commit -p",
     ]);
 
 const PUSH: CommandSpec = CommandSpec::new("push", "Update remote refs with local commits")
@@ -124,7 +128,12 @@ const PUSH: CommandSpec = CommandSpec::new("push", "Update remote refs with loca
         FlagSpec::both("-d", "--delete", "Delete the named remote refs"),
         FlagSpec::both("-n", "--dry-run", "Show what would be pushed"),
     ])
-    .examples(&["git push -u origin HEAD", "git push --force-with-lease"]);
+    .examples(&[
+        "git push -u origin HEAD",
+        "git push --force-with-lease",
+        "git push --tags",
+        "git push -d origin old-branch",
+    ]);
 
 const PULL: CommandSpec = CommandSpec::new("pull", "Fetch from a remote and integrate changes")
     .args("[<remote>] [<branch>]")
@@ -157,7 +166,12 @@ const REBASE: CommandSpec = CommandSpec::new("rebase", "Reapply commits on top o
             "Stash local changes before and restore after",
         ),
     ])
-    .examples(&["git rebase -i HEAD~3", "git rebase --onto main feature~2"]);
+    .examples(&[
+        "git rebase -i HEAD~3",
+        "git rebase --onto main feature~2",
+        "git rebase --continue",
+        "git rebase --abort",
+    ]);
 
 const LOG: CommandSpec = CommandSpec::new("log", "Show commit history")
     .args("[<revision-range>] [-- <path>...]")
@@ -176,6 +190,8 @@ const LOG: CommandSpec = CommandSpec::new("log", "Show commit history")
     .examples(&[
         "git log --oneline --graph --all",
         "git log -p -- src/main.rs",
+        "git log --stat -n 5",
+        "git log -S \"build_info_view\"",
     ]);
 
 const DIFF: CommandSpec = CommandSpec::new("diff", "Show changes between commits or the worktree")
@@ -188,7 +204,11 @@ const DIFF: CommandSpec = CommandSpec::new("diff", "Show changes between commits
         FlagSpec::long("--word-diff", "Show a word-level diff"),
         FlagSpec::long("--check", "Warn about whitespace errors"),
     ])
-    .examples(&["git diff --staged", "git diff main...HEAD --stat"]);
+    .examples(&[
+        "git diff --staged",
+        "git diff main...HEAD --stat",
+        "git diff --name-only HEAD~1",
+    ]);
 
 const STASH: CommandSpec = CommandSpec::new("stash", "Stash away local changes")
     .args("[push | pop | apply | list | show | drop]")
@@ -199,12 +219,25 @@ const STASH: CommandSpec = CommandSpec::new("stash", "Stash away local changes")
         FlagSpec::both("-k", "--keep-index", "Keep staged changes in the index"),
     ])
     .subcommands(&[
-        CommandSpec::new("push", "Save local changes to a new stash entry").args("[<pathspec>...]"),
-        CommandSpec::new("pop", "Apply the latest stash and drop it").args("[<stash>]"),
-        CommandSpec::new("apply", "Apply a stash without dropping it").args("[<stash>]"),
-        CommandSpec::new("list", "List stash entries"),
-        CommandSpec::new("show", "Show the changes in a stash entry").args("[<stash>]"),
-        CommandSpec::new("drop", "Remove a stash entry").args("[<stash>]"),
+        CommandSpec::new("push", "Save local changes to a new stash entry")
+            .args("[<pathspec>...]")
+            .examples(&[
+                "git stash push -u -m \"wip: info panel\"",
+                "git stash push -p -- src/",
+            ]),
+        CommandSpec::new("pop", "Apply the latest stash and drop it")
+            .args("[<stash>]")
+            .examples(&["git stash pop", "git stash pop stash@{1}"]),
+        CommandSpec::new("apply", "Apply a stash without dropping it")
+            .args("[<stash>]")
+            .examples(&["git stash apply", "git stash apply stash@{0}"]),
+        CommandSpec::new("list", "List stash entries").examples(&["git stash list"]),
+        CommandSpec::new("show", "Show the changes in a stash entry")
+            .args("[<stash>]")
+            .examples(&["git stash show -p", "git stash show stash@{0}"]),
+        CommandSpec::new("drop", "Remove a stash entry")
+            .args("[<stash>]")
+            .examples(&["git stash drop stash@{0}"]),
     ])
     .examples(&["git stash -u -m \"wip: info panel\"", "git stash pop"]);
 
@@ -220,7 +253,12 @@ const BRANCH: CommandSpec = CommandSpec::new("branch", "List, create, or delete 
         FlagSpec::both("-u", "--set-upstream-to", "Set the upstream of a branch").arg("<upstream>"),
         FlagSpec::long("--show-current", "Print the current branch name"),
     ])
-    .examples(&["git branch -vv", "git branch -d fix/pty-eof"]);
+    .examples(&[
+        "git branch -vv",
+        "git branch -d fix/pty-eof",
+        "git branch -a",
+        "git branch --show-current",
+    ]);
 
 const WORKTREE: CommandSpec = CommandSpec::new("worktree", "Manage multiple working trees")
     .args("<add | list | remove | prune>")
@@ -231,10 +269,16 @@ const WORKTREE: CommandSpec = CommandSpec::new("worktree", "Manage multiple work
                 FlagSpec::short("-b", "Create a new branch for the worktree").arg("<new-branch>"),
                 FlagSpec::long("--detach", "Check out with a detached HEAD"),
             ])
-            .examples(&["git worktree add -b feat/x ../repo-feat-x"]),
-        CommandSpec::new("list", "List working trees"),
-        CommandSpec::new("remove", "Remove a working tree").args("<worktree>"),
-        CommandSpec::new("prune", "Prune stale worktree metadata"),
+            .examples(&[
+                "git worktree add -b feat/x ../repo-feat-x",
+                "git worktree add ../hotfix main",
+            ]),
+        CommandSpec::new("list", "List working trees").examples(&["git worktree list"]),
+        CommandSpec::new("remove", "Remove a working tree")
+            .args("<worktree>")
+            .examples(&["git worktree remove ../hotfix"]),
+        CommandSpec::new("prune", "Prune stale worktree metadata")
+            .examples(&["git worktree prune"]),
     ])
     .examples(&["git worktree add ../hotfix main", "git worktree list"]);
 
@@ -244,12 +288,22 @@ const BISECT: CommandSpec = CommandSpec::new(
 )
 .args("<start | good | bad | reset | run>")
 .subcommands(&[
-    CommandSpec::new("start", "Start a bisect session").args("[<bad> [<good>...]]"),
-    CommandSpec::new("good", "Mark a revision as good").args("[<rev>]"),
-    CommandSpec::new("bad", "Mark a revision as bad").args("[<rev>]"),
-    CommandSpec::new("skip", "Skip an untestable revision").args("[<rev>]"),
-    CommandSpec::new("reset", "End the bisect session"),
-    CommandSpec::new("run", "Bisect automatically with a test command").args("<cmd> [<args>...]"),
+    CommandSpec::new("start", "Start a bisect session")
+        .args("[<bad> [<good>...]]")
+        .examples(&["git bisect start HEAD v1.0"]),
+    CommandSpec::new("good", "Mark a revision as good")
+        .args("[<rev>]")
+        .examples(&["git bisect good", "git bisect good v1.0"]),
+    CommandSpec::new("bad", "Mark a revision as bad")
+        .args("[<rev>]")
+        .examples(&["git bisect bad", "git bisect bad HEAD"]),
+    CommandSpec::new("skip", "Skip an untestable revision")
+        .args("[<rev>]")
+        .examples(&["git bisect skip"]),
+    CommandSpec::new("reset", "End the bisect session").examples(&["git bisect reset"]),
+    CommandSpec::new("run", "Bisect automatically with a test command")
+        .args("<cmd> [<args>...]")
+        .examples(&["git bisect run cargo test"]),
 ])
 .examples(&["git bisect start HEAD v1.0", "git bisect run cargo test"]);
 
@@ -332,4 +386,7 @@ const CLONE: CommandSpec = CommandSpec::new("clone", "Clone a repository into a 
             "Initialize submodules after cloning",
         ),
     ])
-    .examples(&["git clone --depth 1 https://github.com/rust-lang/rust"]);
+    .examples(&[
+        "git clone --depth 1 https://github.com/rust-lang/rust",
+        "git clone -b main --recurse-submodules <repo>",
+    ]);

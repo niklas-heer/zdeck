@@ -5,6 +5,7 @@
 //! and curated usage examples for thousands of commands and subcommands
 //! (`<cmd>.md` and `<cmd>-<subcmd>.md`).
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::env;
 use std::fs::OpenOptions;
@@ -21,8 +22,11 @@ const MAX_PAGE_BYTES: usize = 32 * 1024;
 /// Maximum number of parsed pages retained in memory.
 const MAX_CACHED_PAGES: usize = 64;
 
-/// Maximum number of examples extracted from one `tldr` page.
+/// Maximum number of examples returned by [`parse_tldr_markdown`] and [`TldrStore::lookup`].
 const MAX_EXAMPLES: usize = 2;
+
+/// Maximum number of examples retained per cached page for contextual ranking.
+const MAX_PARSED_EXAMPLES: usize = 24;
 
 /// Parsed summary and usage examples from one `tldr` page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,11 +37,38 @@ pub struct TldrPage {
     pub examples: Vec<String>,
 }
 
+/// Internal parsed example carrying its caption and mnemonic flag spellings for ranking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedExample {
+    command: String,
+    description: String,
+    flag_aliases: Vec<String>,
+}
+
+/// Full parsed page cached inside [`TldrStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedTldrPage {
+    summary: String,
+    examples: Vec<ParsedExample>,
+}
+
+/// Result of a contextual lookup against local `tldr` pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TldrLookup {
+    pub summary: String,
+    pub examples: Vec<String>,
+    /// `true` when the page itself matched the requested command/subcommand scope
+    /// (rather than falling back to `<cmd>.md` while subcommands were requested).
+    pub exact_scope: bool,
+    /// `true` when at least one returned example matched the requested subcommands.
+    pub matched_subcommand: bool,
+}
+
 /// Local on-disk `tldr` page cache reader with bounded in-memory memoization.
 #[derive(Debug)]
 pub struct TldrStore {
     roots: Vec<PathBuf>,
-    cache: Mutex<HashMap<String, Option<TldrPage>>>,
+    cache: Mutex<HashMap<String, Option<ParsedTldrPage>>>,
 }
 
 impl TldrStore {
@@ -69,35 +100,59 @@ impl TldrStore {
     ///
     /// When `subcommands` is non-empty, checks `<command>-<sub1>.md` (and
     /// `<command>-<sub1>-<sub2>.md` when present) before falling back to
-    /// `<command>.md`.
+    /// `<command>.md`, ranking examples against the requested subcommands.
     #[must_use]
     pub fn lookup(&self, command: &str, subcommands: &[String]) -> Option<TldrPage> {
+        let found = self.lookup_contextual(command, subcommands, None, MAX_EXAMPLES)?;
+        Some(TldrPage {
+            summary: found.summary,
+            examples: found.examples,
+        })
+    }
+
+    /// Looks up a local `tldr` page and returns up to `max_examples` examples
+    /// ranked by subcommand and optional flag context.
+    #[must_use]
+    pub(crate) fn lookup_contextual(
+        &self,
+        command: &str,
+        subcommands: &[String],
+        flag: Option<&str>,
+        max_examples: usize,
+    ) -> Option<TldrLookup> {
         if self.roots.is_empty() || !is_safe_page_stem(command) {
             return None;
         }
-        let mut keys = Vec::with_capacity(3);
+        let mut keys: Vec<(String, bool)> = Vec::with_capacity(3);
         if let (Some(sub1), Some(sub2)) = (subcommands.first(), subcommands.get(1))
             && is_safe_page_stem(sub1)
             && is_safe_page_stem(sub2)
         {
-            keys.push(format!("{command}-{sub1}-{sub2}"));
+            keys.push((format!("{command}-{sub1}-{sub2}"), subcommands.len() <= 2));
         }
         if let Some(sub1) = subcommands.first()
             && is_safe_page_stem(sub1)
         {
-            keys.push(format!("{command}-{sub1}"));
+            keys.push((format!("{command}-{sub1}"), subcommands.len() <= 1));
         }
-        keys.push(command.to_owned());
+        keys.push((command.to_owned(), subcommands.is_empty()));
 
-        for key in keys {
+        for (key, exact_scope) in keys {
             if let Some(page) = self.lookup_stem(&key) {
-                return Some(page);
+                let (examples, matched_subcommand) =
+                    rank_parsed_examples(&page.examples, subcommands, flag, max_examples);
+                return Some(TldrLookup {
+                    summary: page.summary,
+                    examples,
+                    exact_scope,
+                    matched_subcommand: exact_scope || matched_subcommand,
+                });
             }
         }
         None
     }
 
-    fn lookup_stem(&self, stem: &str) -> Option<TldrPage> {
+    fn lookup_stem(&self, stem: &str) -> Option<ParsedTldrPage> {
         {
             let guard = self
                 .cache
@@ -119,7 +174,7 @@ impl TldrStore {
         parsed
     }
 
-    fn read_from_disk(&self, stem: &str) -> Option<TldrPage> {
+    fn read_from_disk(&self, stem: &str) -> Option<ParsedTldrPage> {
         let filename = format!("{stem}.md");
         let platforms = platform_dirs();
         for root in &self.roots {
@@ -129,7 +184,7 @@ impl TldrStore {
             for platform in platforms {
                 let candidate = root.join(platform).join(&filename);
                 if let Some(src) = read_page_file(&candidate)
-                    && let Some(page) = parse_tldr_markdown(&src)
+                    && let Some(page) = parse_tldr_full(&src)
                 {
                     return Some(page);
                 }
@@ -139,11 +194,28 @@ impl TldrStore {
     }
 }
 
-/// Parses a `tldr` client-specification markdown page into summary + examples.
+/// Parses a `tldr` client-specification markdown page into summary + up to two examples.
 #[must_use]
 pub fn parse_tldr_markdown(src: &str) -> Option<TldrPage> {
+    let parsed = parse_tldr_full(src)?;
+    let examples = parsed
+        .examples
+        .into_iter()
+        .take(MAX_EXAMPLES)
+        .map(|ex| ex.command)
+        .collect();
+    Some(TldrPage {
+        summary: parsed.summary,
+        examples,
+    })
+}
+
+/// Parses a `tldr` page retaining all examples (up to [`MAX_PARSED_EXAMPLES`])
+/// together with their preceding `- Description:` lines for contextual ranking.
+fn parse_tldr_full(src: &str) -> Option<ParsedTldrPage> {
     let mut desc_lines: Vec<String> = Vec::new();
-    let mut examples: Vec<String> = Vec::new();
+    let mut examples: Vec<ParsedExample> = Vec::new();
+    let mut pending_description = String::new();
 
     for raw in src.lines() {
         let line = raw.trim();
@@ -158,12 +230,18 @@ pub fn parse_tldr_markdown(src: &str) -> Option<TldrPage> {
             if desc_lines.len() < 2 {
                 desc_lines.push(text.to_owned());
             }
-        } else if examples.len() < MAX_EXAMPLES
+        } else if let Some(bullet) = line.strip_prefix("- ") {
+            pending_description = sanitize_summary(bullet.trim_end_matches(':'));
+        } else if examples.len() < MAX_PARSED_EXAMPLES
             && let Some(inner) = line.strip_prefix('`').and_then(|s| s.strip_suffix('`'))
         {
-            let formatted = format_tldr_example(inner.trim());
+            let (formatted, flag_aliases) = format_tldr_example_with_aliases(inner.trim());
             if !formatted.is_empty() {
-                examples.push(formatted);
+                examples.push(ParsedExample {
+                    command: formatted,
+                    description: std::mem::take(&mut pending_description),
+                    flag_aliases,
+                });
             }
         }
     }
@@ -172,19 +250,198 @@ pub fn parse_tldr_markdown(src: &str) -> Option<TldrPage> {
     if summary.is_empty() && examples.is_empty() {
         return None;
     }
-    Some(TldrPage { summary, examples })
+    Some(ParsedTldrPage { summary, examples })
 }
 
-/// Replaces `{{placeholder}}` markers with `<placeholder>` and strips control chars.
-fn format_tldr_example(raw: &str) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct TldrRankScore {
+    cmd_subcommand: u16,
+    flag: u16,
+    desc_subcommand: u16,
+    order: Reverse<usize>,
+}
+
+/// Ranks parsed `tldr` examples by subcommand and flag relevance, preserving
+/// original page order on ties.
+fn rank_parsed_examples(
+    examples: &[ParsedExample],
+    subcommands: &[String],
+    flag: Option<&str>,
+    max_examples: usize,
+) -> (Vec<String>, bool) {
+    if examples.is_empty() || max_examples == 0 {
+        return (Vec::new(), false);
+    }
+    let normalized_flag = flag.map(strip_flag_value).filter(|f| f.len() > 1);
+
+    let mut scored: Vec<(TldrRankScore, &str)> = examples
+        .iter()
+        .enumerate()
+        .map(|(idx, ex)| {
+            let cmd_subcommand = subcommand_match_score(&ex.command, subcommands);
+            let flag_score = normalized_flag.map_or(0, |f| example_flag_score(ex, f));
+            let desc_subcommand = if cmd_subcommand == 0 {
+                description_subcommand_score(&ex.description, subcommands)
+            } else {
+                0
+            };
+            let score = TldrRankScore {
+                cmd_subcommand,
+                flag: flag_score,
+                desc_subcommand,
+                order: Reverse(idx),
+            };
+            (score, ex.command.as_str())
+        })
+        .collect();
+
+    scored.sort_by_key(|(score, _)| Reverse(*score));
+
+    let matched_subcommand = !subcommands.is_empty()
+        && scored
+            .first()
+            .is_some_and(|(score, _)| score.cmd_subcommand > 0);
+
+    let mut out: Vec<String> = Vec::with_capacity(max_examples.min(scored.len()));
+    for (_, cmd) in scored {
+        if out.len() >= max_examples {
+            break;
+        }
+        if !out.iter().any(|existing| existing == cmd) {
+            out.push(cmd.to_owned());
+        }
+    }
+    (out, matched_subcommand)
+}
+
+/// Scores how many requested subcommands appear in order after the command word.
+pub(crate) fn subcommand_match_score(example: &str, subcommands: &[String]) -> u16 {
+    if subcommands.is_empty() {
+        return 0;
+    }
+    let positionals: Vec<&str> = example
+        .split_whitespace()
+        .skip(1)
+        .take_while(|tok| *tok != "--")
+        .filter(|tok| !tok.starts_with('-'))
+        .collect();
+    let mut matched: u16 = 0;
+    let mut from: usize = 0;
+    for sub in subcommands {
+        let pos = positionals
+            .get(from..)
+            .and_then(|slice| slice.iter().position(|tok| tok.eq_ignore_ascii_case(sub)));
+        if let Some(offset) = pos {
+            matched = matched.saturating_add(1);
+            from = from.saturating_add(offset).saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    matched.saturating_mul(100)
+}
+
+fn description_subcommand_score(description: &str, subcommands: &[String]) -> u16 {
+    if description.is_empty() || subcommands.is_empty() {
+        return 0;
+    }
+    let Some(first_sub) = subcommands.first() else {
+        return 0;
+    };
+    if first_sub.len() < 2 {
+        return 0;
+    }
+    let matched = description
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_')
+        .any(|word| word.eq_ignore_ascii_case(first_sub));
+    u16::from(matched).saturating_mul(25)
+}
+
+fn example_flag_score(example: &ParsedExample, flag: &str) -> u16 {
+    let mut best = raw_flag_match_score(&example.command, flag);
+    if example.flag_aliases.iter().any(|alias| {
+        alias == flag || (flag.starts_with("--") && flag.len() >= 4 && alias.starts_with(flag))
+    }) {
+        best = best.max(180);
+    }
+    best
+}
+
+/// Scores how well a command example string uses `flag` (exact, bundled short, or prefix).
+pub(crate) fn raw_flag_match_score(example: &str, flag: &str) -> u16 {
+    let raw = strip_flag_value(flag);
+    if raw.len() < 2 || !raw.starts_with('-') {
+        return 0;
+    }
+    let mut best: u16 = 0;
+    let short_bundle = raw
+        .strip_prefix('-')
+        .filter(|rest| !rest.is_empty() && !rest.starts_with('-') && rest.len() <= 6)
+        .filter(|rest| rest.bytes().all(|b| b.is_ascii_alphanumeric()));
+
+    for token in example.split_whitespace().skip(1) {
+        if token == "--" {
+            break;
+        }
+        if !token.starts_with('-') || token.len() < 2 {
+            continue;
+        }
+        let name = strip_flag_value(token);
+        if name == raw {
+            return 220;
+        }
+        if raw.starts_with("--") && raw.len() >= 4 && name.starts_with(raw) {
+            best = best.max(100);
+        }
+        if let Some(wanted) = short_bundle
+            && let Some(tok_rest) = name.strip_prefix('-')
+            && !tok_rest.starts_with('-')
+            && tok_rest.len() <= 6
+            && tok_rest.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            let matched: u16 = wanted
+                .chars()
+                .filter(|ch| tok_rest.contains(*ch))
+                .count()
+                .try_into()
+                .unwrap_or(u16::MAX);
+            if matched > 0 {
+                best = best.max(120_u16.saturating_add(matched.saturating_mul(25)));
+            }
+        }
+    }
+    best
+}
+
+fn strip_flag_value(token: &str) -> &str {
+    token
+        .split_once('=')
+        .filter(|_| token.starts_with("--"))
+        .map_or(token, |(name, _)| name)
+}
+
+/// Replaces `{{placeholder}}` markers with `<placeholder>`, simplifies modern
+/// `tldr` flag-choice syntax `{{[-s|--long]}}` to `-s` while recording every
+/// spelling in `flag_aliases`, and strips control characters.
+fn format_tldr_example_with_aliases(raw: &str) -> (String, Vec<String>) {
     let mut out = String::with_capacity(raw.len());
+    let mut aliases: Vec<String> = Vec::new();
     let mut rest = raw;
     while let Some((before, after_open)) = rest.split_once("{{") {
         push_clean(&mut out, before);
         if let Some((token, after_close)) = after_open.split_once("}}") {
-            out.push('<');
-            push_clean(&mut out, token);
-            out.push('>');
+            if let Some(choice) = parse_flag_choice(token) {
+                push_clean(&mut out, choice.primary);
+                for spelling in choice.all {
+                    if !aliases.iter().any(|existing| existing == spelling) {
+                        aliases.push(spelling.to_owned());
+                    }
+                }
+            } else {
+                out.push('<');
+                push_clean(&mut out, token);
+                out.push('>');
+            }
             rest = after_close;
         } else {
             push_clean(&mut out, "{{");
@@ -193,7 +450,42 @@ fn format_tldr_example(raw: &str) -> String {
         }
     }
     push_clean(&mut out, rest);
-    out.trim().to_owned()
+    (out.trim().to_owned(), aliases)
+}
+
+struct FlagChoice<'a> {
+    primary: &'a str,
+    all: Vec<&'a str>,
+}
+
+/// Parses `tldr` v2.1 flag-choice placeholders such as `[-m|--message]` or
+/// `[-czf|--create --gzip --file]`.
+fn parse_flag_choice(token: &str) -> Option<FlagChoice<'_>> {
+    let inner = token.strip_prefix('[')?.strip_suffix(']')?;
+    if !inner.contains('|') {
+        return None;
+    }
+    let parts: Vec<&str> = inner
+        .split('|')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    if !parts.iter().all(|part| part.starts_with('-')) {
+        return None;
+    }
+    let primary = *parts.first()?;
+    let mut all = Vec::new();
+    for part in parts {
+        for flag in part.split_whitespace() {
+            if flag.starts_with('-') && flag.len() > 1 {
+                all.push(flag);
+            }
+        }
+    }
+    Some(FlagChoice { primary, all })
 }
 
 fn push_clean(out: &mut String, text: &str) {

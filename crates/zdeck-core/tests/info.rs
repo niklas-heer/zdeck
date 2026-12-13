@@ -421,3 +421,163 @@ fn every_cursor_position_yields_well_formed_deterministic_views() {
         }
     }
 }
+
+#[test]
+fn bundled_and_equivalent_flags_rank_matching_examples_first() {
+    let tar_create = info_at_end("tar -c", None, None).expect("tar -c");
+    assert_eq!(
+        tar_create.examples.first().map(String::as_str),
+        Some("tar -czf backup.tar.gz src/")
+    );
+
+    let tar_long = info_at_end("tar --create", None, None).expect("tar --create");
+    assert_eq!(
+        tar_long.examples.first().map(String::as_str),
+        Some("tar -czf backup.tar.gz src/")
+    );
+
+    let tar_bundle = info_at_end("tar -cz", None, None).expect("tar -cz");
+    assert_eq!(
+        tar_bundle.examples.first().map(String::as_str),
+        Some("tar -czf backup.tar.gz src/")
+    );
+
+    let tar_list = info_at_end("tar -t", None, None).expect("tar -t");
+    assert_eq!(
+        tar_list.examples.first().map(String::as_str),
+        Some("tar -tf release.tar.gz")
+    );
+
+    let curl_head = info_at_end("curl -I", None, None).expect("curl -I");
+    assert_eq!(
+        curl_head.examples.first().map(String::as_str),
+        Some("curl -I https://example.com")
+    );
+}
+
+#[test]
+fn previously_typed_flags_still_influence_example_ranking_after_space() {
+    let view = info_at_end("git commit --amend ", None, None).expect("git commit --amend ");
+    assert_eq!(view.active_flag, None);
+    assert_eq!(
+        view.examples.first().map(String::as_str),
+        Some("git commit --amend --no-edit")
+    );
+
+    let rg_files = info_at_end("rg -l ", None, None).expect("rg -l ");
+    assert_eq!(
+        rg_files.examples.first().map(String::as_str),
+        Some("rg -l 'TODO' crates/")
+    );
+}
+
+#[test]
+fn subcommand_specific_builtin_examples_outrank_generic_provider_fallback() {
+    // Simulates a local `tldr` parent-page fallback (`git.md`) that does not
+    // mention `worktree add`.
+    let generic_provider = CommandInfoData {
+        synopsis: String::new(),
+        summary: String::new(),
+        active_flag: None,
+        expected_arg: None,
+        examples: vec!["git --version".to_owned(), "git status".to_owned()],
+    };
+    let view = info_at_end("git worktree add ", None, Some(&generic_provider)).expect("info");
+    assert_eq!(
+        view.examples,
+        vec![
+            "git worktree add -b feat/x ../repo-feat-x".to_owned(),
+            "git worktree add ../hotfix main".to_owned(),
+        ]
+    );
+
+    // When the provider DOES have a matching subcommand example, provider wins
+    // ties on equal subcommand relevance.
+    let specific_provider = CommandInfoData {
+        synopsis: String::new(),
+        summary: String::new(),
+        active_flag: None,
+        expected_arg: None,
+        examples: vec!["git worktree add <path> <branch>".to_owned()],
+    };
+    let view2 = info_at_end("git worktree add ", None, Some(&specific_provider)).expect("info");
+    assert_eq!(
+        view2.examples.first().map(String::as_str),
+        Some("git worktree add <path> <branch>")
+    );
+    assert_eq!(view2.examples.len(), MAX_EXAMPLES);
+}
+
+#[test]
+fn non_builtin_provider_examples_rank_by_subcommand_selection_and_flag() {
+    let npm_provider = CommandInfoData {
+        synopsis: "npm (/usr/bin/npm)".to_owned(),
+        summary: "Node.js package manager".to_owned(),
+        active_flag: None,
+        expected_arg: None,
+        examples: vec![
+            "npm install".to_owned(),
+            "npm test".to_owned(),
+            "npm run dev".to_owned(),
+            "npm run build".to_owned(),
+        ],
+    };
+
+    let run_view = info_at_end("npm run ", None, Some(&npm_provider)).expect("npm run");
+    assert_eq!(
+        run_view.examples,
+        vec!["npm run dev".to_owned(), "npm run build".to_owned()]
+    );
+
+    let selected_run = candidate("run", CandidateKind::Subcommand, None);
+    let preview = info_at_end("npm ", Some(&selected_run), Some(&npm_provider)).expect("preview");
+    assert_eq!(
+        preview.examples,
+        vec!["npm run dev".to_owned(), "npm run build".to_owned()]
+    );
+
+    let ffmpeg_provider = CommandInfoData {
+        synopsis: "ffmpeg".to_owned(),
+        summary: "Convert audio and video".to_owned(),
+        active_flag: None,
+        expected_arg: None,
+        examples: vec![
+            "ffmpeg -i <in.mp4> -c copy <out.mkv>".to_owned(),
+            "ffmpeg -i <video.mp4> -vn <audio.mp3>".to_owned(),
+            "ffmpeg -ss 00:00:10 -i <in.mp4> -t 5 <clip.mp4>".to_owned(),
+        ],
+    };
+    let audio_view = info_at_end("ffmpeg -vn", None, Some(&ffmpeg_provider)).expect("ffmpeg -vn");
+    assert_eq!(
+        audio_view.examples.first().map(String::as_str),
+        Some("ffmpeg -i <video.mp4> -vn <audio.mp3>")
+    );
+    assert!(audio_view.examples.len() <= MAX_EXAMPLES);
+}
+
+#[test]
+fn nested_subcommands_and_aliases_surface_curated_examples() {
+    let stash_pop = info_at_end("git stash pop ", None, None).expect("git stash pop");
+    assert_eq!(
+        stash_pop.examples.first().map(String::as_str),
+        Some("git stash pop")
+    );
+
+    let tmux_new_bg = info_at_end("tmux new -d", None, None).expect("tmux new -d");
+    assert_eq!(
+        tmux_new_bg.examples.first().map(String::as_str),
+        Some("tmux new -d -s bg")
+    );
+
+    let rollout_undo = info_at_end("kubectl rollout undo ", None, None).expect("rollout undo");
+    assert_eq!(
+        rollout_undo.examples,
+        vec!["kubectl rollout undo deploy/api".to_owned()]
+    );
+
+    let gh_checks = info_at_end("gh pr checks ", None, None).expect("gh pr checks");
+    assert_eq!(
+        gh_checks.examples.first().map(String::as_str),
+        Some("gh pr checks")
+    );
+}

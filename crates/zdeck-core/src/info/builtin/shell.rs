@@ -33,7 +33,11 @@ pub static CHMOD: CommandSpec = CommandSpec::new("chmod", "Change file mode bits
         FlagSpec::both("-v", "--verbose", "Report every file processed"),
         FlagSpec::long("--reference", "Copy the mode of <file>").arg("<file>"),
     ])
-    .examples(&["chmod +x script.sh", "chmod -R u=rwX,go=rX public/"]);
+    .examples(&[
+        "chmod +x script.sh",
+        "chmod -R u=rwX,go=rX public/",
+        "chmod 600 ~/.ssh/id_ed25519",
+    ]);
 
 /// `ln`.
 pub static LN: CommandSpec = CommandSpec::new("ln", "Create links between files")

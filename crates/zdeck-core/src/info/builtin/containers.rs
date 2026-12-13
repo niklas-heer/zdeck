@@ -29,6 +29,7 @@ pub static DOCKER: CommandSpec = CommandSpec::new("docker", "Build, run, and man
             .examples(&[
                 "docker run --rm -it ubuntu:24.04 bash",
                 "docker run -d -p 8080:80 --name web nginx",
+                "docker run --rm -v \"$PWD\":/work -w /work alpine sh",
             ]),
         CommandSpec::new("ps", "List containers")
             .flags(&[
@@ -48,7 +49,7 @@ pub static DOCKER: CommandSpec = CommandSpec::new("docker", "Build, run, and man
                 FlagSpec::both("-w", "--workdir", "Working directory inside the container")
                     .arg("<dir>"),
             ])
-            .examples(&["docker exec -it web sh"]),
+            .examples(&["docker exec -it web sh", "docker exec -u root -it web bash"]),
         CommandSpec::new("build", "Build an image from a Dockerfile")
             .args("<context>")
             .flags(&[
@@ -93,13 +94,21 @@ pub static DOCKER: CommandSpec = CommandSpec::new("docker", "Build, run, and man
                         FlagSpec::short("-n", "Number of lines from the end").arg("<n>"),
                     ])
                     .examples(&["docker compose logs -f api"]),
-                CommandSpec::new("ps", "List service containers"),
-                CommandSpec::new("build", "Build or rebuild services").args("[<service>...]"),
+                CommandSpec::new("ps", "List service containers")
+                    .examples(&["docker compose ps", "docker compose ps --all"]),
+                CommandSpec::new("build", "Build or rebuild services")
+                    .args("[<service>...]")
+                    .examples(&[
+                        "docker compose build",
+                        "docker compose build --no-cache api",
+                    ]),
                 CommandSpec::new("exec", "Run a command in a running service")
                     .args("<service> <command>")
                     .examples(&["docker compose exec db psql -U postgres"]),
-                CommandSpec::new("pull", "Pull service images"),
-                CommandSpec::new("restart", "Restart services").args("[<service>...]"),
+                CommandSpec::new("pull", "Pull service images").examples(&["docker compose pull"]),
+                CommandSpec::new("restart", "Restart services")
+                    .args("[<service>...]")
+                    .examples(&["docker compose restart api"]),
             ])
             .examples(&["docker compose up -d", "docker compose logs -f"]),
         CommandSpec::new("logs", "Fetch the logs of a container")
@@ -110,7 +119,10 @@ pub static DOCKER: CommandSpec = CommandSpec::new("docker", "Build, run, and man
                 FlagSpec::long("--since", "Show logs since a timestamp or duration").arg("<time>"),
                 FlagSpec::both("-t", "--timestamps", "Show timestamps"),
             ])
-            .examples(&["docker logs -f --tail 100 web"]),
+            .examples(&[
+                "docker logs -f --tail 100 web",
+                "docker logs --since 10m -t web",
+            ]),
         CommandSpec::new("images", "List images")
             .flags(&[
                 FlagSpec::both("-a", "--all", "Show all images, including intermediates"),
@@ -125,9 +137,15 @@ pub static DOCKER: CommandSpec = CommandSpec::new("docker", "Build, run, and man
                 FlagSpec::both("-v", "--volumes", "Remove anonymous volumes"),
             ])
             .examples(&["docker rm -f web", "docker rm $(docker ps -aq)"]),
-        CommandSpec::new("pull", "Download an image from a registry").args("<image>[:<tag>]"),
-        CommandSpec::new("stop", "Stop running containers").args("<container>..."),
-        CommandSpec::new("rmi", "Remove images").args("<image>..."),
+        CommandSpec::new("pull", "Download an image from a registry")
+            .args("<image>[:<tag>]")
+            .examples(&["docker pull postgres:16-alpine"]),
+        CommandSpec::new("stop", "Stop running containers")
+            .args("<container>...")
+            .examples(&["docker stop web"]),
+        CommandSpec::new("rmi", "Remove images")
+            .args("<image>...")
+            .examples(&["docker rmi myapp:old"]),
     ])
     .examples(&["docker ps -a", "docker run --rm -it alpine sh"]);
 
@@ -154,7 +172,12 @@ pub static KUBECTL: CommandSpec = CommandSpec::new("kubectl", "Control Kubernete
                 FlagSpec::both("-w", "--watch", "Watch for changes"),
                 FlagSpec::long("--show-labels", "Show labels as the last column"),
             ])
-            .examples(&["kubectl get pods -A", "kubectl get deploy api -o yaml"]),
+            .examples(&[
+                "kubectl get pods -A",
+                "kubectl get deploy api -o yaml",
+                "kubectl get pods -n prod -w",
+                "kubectl get svc -l app=api",
+            ]),
         CommandSpec::new("describe", "Show details of a resource")
             .args("<type> [<name>]")
             .flags(NAMESPACE_FLAGS)
@@ -187,7 +210,11 @@ pub static KUBECTL: CommandSpec = CommandSpec::new("kubectl", "Control Kubernete
                 FlagSpec::long("--server-side", "Use server-side apply"),
                 FlagSpec::both("-n", "--namespace", "Namespace to use").arg("<namespace>"),
             ])
-            .examples(&["kubectl apply -f k8s/", "kubectl apply -k overlays/prod"]),
+            .examples(&[
+                "kubectl apply -f k8s/",
+                "kubectl apply -k overlays/prod",
+                "kubectl apply --dry-run=client -f k8s/",
+            ]),
         CommandSpec::new("exec", "Execute a command in a container")
             .args("<pod> -- <command> [<args>...]")
             .flags(&[
@@ -196,7 +223,10 @@ pub static KUBECTL: CommandSpec = CommandSpec::new("kubectl", "Control Kubernete
                 FlagSpec::both("-c", "--container", "Container name").arg("<container>"),
                 FlagSpec::both("-n", "--namespace", "Namespace to use").arg("<namespace>"),
             ])
-            .examples(&["kubectl exec -it api-7d9c -- sh"]),
+            .examples(&[
+                "kubectl exec -it api-7d9c -- sh",
+                "kubectl exec -it api-7d9c -c sidecar -- sh",
+            ]),
         CommandSpec::new("delete", "Delete resources")
             .args("<type> <name> | -f <path>")
             .flags(&[
@@ -227,17 +257,29 @@ pub static KUBECTL: CommandSpec = CommandSpec::new("kubectl", "Control Kubernete
         CommandSpec::new("rollout", "Manage the rollout of a resource")
             .args("<status | restart | undo | history> <resource>")
             .subcommands(&[
-                CommandSpec::new("status", "Show rollout status").args("<resource>"),
-                CommandSpec::new("restart", "Restart a resource").args("<resource>"),
-                CommandSpec::new("undo", "Roll back to a previous revision").args("<resource>"),
-                CommandSpec::new("history", "Show rollout history").args("<resource>"),
+                CommandSpec::new("status", "Show rollout status")
+                    .args("<resource>")
+                    .examples(&["kubectl rollout status deploy/api"]),
+                CommandSpec::new("restart", "Restart a resource")
+                    .args("<resource>")
+                    .examples(&["kubectl rollout restart deploy/api"]),
+                CommandSpec::new("undo", "Roll back to a previous revision")
+                    .args("<resource>")
+                    .examples(&["kubectl rollout undo deploy/api"]),
+                CommandSpec::new("history", "Show rollout history")
+                    .args("<resource>")
+                    .examples(&["kubectl rollout history deploy/api"]),
             ])
             .examples(&["kubectl rollout restart deploy/api"]),
         CommandSpec::new("config", "Modify kubeconfig files")
             .subcommands(&[
-                CommandSpec::new("get-contexts", "List contexts"),
-                CommandSpec::new("current-context", "Print the current context"),
-                CommandSpec::new("use-context", "Switch the current context").args("<context>"),
+                CommandSpec::new("get-contexts", "List contexts")
+                    .examples(&["kubectl config get-contexts"]),
+                CommandSpec::new("current-context", "Print the current context")
+                    .examples(&["kubectl config current-context"]),
+                CommandSpec::new("use-context", "Switch the current context")
+                    .args("<context>")
+                    .examples(&["kubectl config use-context prod-eu"]),
             ])
             .examples(&["kubectl config use-context prod-eu"]),
     ])

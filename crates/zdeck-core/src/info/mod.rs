@@ -9,6 +9,7 @@
 //! The engine is pure: it reads only its arguments and `&'static` tables.
 
 pub mod builtin;
+mod examples;
 pub mod spec;
 
 pub use spec::{CommandSpec, FlagSpec};
@@ -85,7 +86,14 @@ pub fn build_info_view(
         .or_else(|| deepest.and_then(|spec| spec.args))
         .map(str::to_owned);
 
-    let examples = merge_examples(provider, chain, builtin_flag);
+    let examples = examples::rank_and_merge_examples(
+        ctx,
+        selected,
+        command.as_ref(),
+        provider,
+        chain,
+        builtin_flag,
+    );
 
     let has_body = !summary.is_empty()
         || active_flag.is_some()
@@ -104,11 +112,11 @@ pub fn build_info_view(
 }
 
 /// The active command word and the words that follow it, up to the cursor.
-struct CommandWords<'a> {
-    name: String,
-    rest: &'a [String],
+pub(super) struct CommandWords<'a> {
+    pub(super) name: String,
+    pub(super) rest: &'a [String],
     /// Index of the cursor word within `rest`, if the cursor is past the command word.
-    cursor_in_rest: Option<usize>,
+    pub(super) cursor_in_rest: Option<usize>,
 }
 
 /// Result of walking the built-in spec tree along the typed words.
@@ -121,10 +129,10 @@ struct SpecWalk {
 
 /// A flag resolved from a typed token.
 #[derive(Clone, Copy)]
-struct FlagMatch {
-    flag: &'static FlagSpec,
+pub(super) struct FlagMatch {
+    pub(super) flag: &'static FlagSpec,
     /// Whether the flag still expects its value in the next word.
-    needs_value: bool,
+    pub(super) needs_value: bool,
 }
 
 /// Returns the command words up to the cursor, with the highlighted command or
@@ -273,7 +281,7 @@ fn active_builtin_flag(
 /// Handles exact spellings, `--long=value`, bundled short flags (`-xzf`),
 /// attached short values (`-j4`), and, when `allow_prefix` is set, a unique
 /// prefix of a longer spelling (`--all-t` for `--all-targets`).
-fn resolve_flag(
+pub(super) fn resolve_flag(
     chain: &[&'static CommandSpec],
     token: &str,
     allow_prefix: bool,
@@ -359,49 +367,6 @@ fn unique_prefix(chain: &[&'static CommandSpec], prefix: &str) -> Option<&'stati
     found
 }
 
-/// Merges provider and built-in examples, preferring ones that use the active flag.
-fn merge_examples(
-    provider: Option<&CommandInfoData>,
-    chain: &[&'static CommandSpec],
-    active: Option<&'static FlagSpec>,
-) -> Vec<String> {
-    let mut out: Vec<String> = Vec::with_capacity(MAX_EXAMPLES);
-    let mut push = |example: &str| {
-        let example = example.trim();
-        if out.len() < MAX_EXAMPLES && !example.is_empty() && !out.iter().any(|e| e == example) {
-            out.push(example.to_owned());
-        }
-    };
-    for example in provider.map_or(&[][..], |info| info.examples.as_slice()) {
-        push(example);
-    }
-    let builtin = chain
-        .iter()
-        .rev()
-        .map(|spec| spec.examples)
-        .find(|examples| !examples.is_empty())
-        .unwrap_or_default();
-    if let Some(flag) = active {
-        for example in builtin
-            .iter()
-            .filter(|example| example_uses_flag(example, flag))
-        {
-            push(example);
-        }
-    }
-    for example in builtin {
-        push(example);
-    }
-    out
-}
-
-fn example_uses_flag(example: &str, flag: &FlagSpec) -> bool {
-    example.split_whitespace().any(|token| {
-        let name = token.split_once('=').map_or(token, |(name, _)| name);
-        flag.matches(name)
-    })
-}
-
 fn chain_title(chain: &[&'static CommandSpec]) -> Option<String> {
     if chain.is_empty() {
         return None;
@@ -436,16 +401,16 @@ fn non_empty(text: &str) -> Option<&str> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-fn basename(word: &str) -> &str {
+pub(super) fn basename(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
-fn is_flag_token(word: &str) -> bool {
+pub(super) fn is_flag_token(word: &str) -> bool {
     word.len() > 1 && word.starts_with('-')
 }
 
 /// Returns whether `word` is a shell assignment such as `RUST_LOG=debug`.
-fn is_assignment(word: &str) -> bool {
+pub(super) fn is_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, _)| {
         let mut chars = name.chars();
         chars
@@ -484,6 +449,17 @@ mod tests {
             names.dedup();
             assert_eq!(names.len(), total, "{path}: duplicate subcommand names");
             assert!(spec.examples.len() <= 4, "{path}: too many examples");
+            for example in spec.examples {
+                assert!(!example.trim().is_empty(), "{path}: empty example");
+                assert!(
+                    !example.starts_with("$ "),
+                    "{path}: example must not start with '$ ': {example}"
+                );
+                assert!(
+                    !example.chars().any(char::is_control),
+                    "{path}: control char in example: {example:?}"
+                );
+            }
             for sub in spec.subcommands {
                 check(sub, &format!("{path} {}", sub.name));
             }

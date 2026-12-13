@@ -42,6 +42,8 @@ pub static RG: CommandSpec = CommandSpec::new("rg", "Recursively search files fo
     .examples(&[
         "rg -n 'fn build_info_view' crates/",
         "rg -tl -S todo --hidden",
+        "rg -l 'TODO' crates/",
+        "rg -F 'foo(bar)' -g '*.rs'",
     ]);
 
 /// `fd` (fast `find` alternative).
@@ -59,7 +61,12 @@ pub static FD: CommandSpec = CommandSpec::new("fd", "Find entries in the filesys
         FlagSpec::both("-X", "--exec-batch", "Run a command once with all results").arg("<cmd>"),
         FlagSpec::both("-a", "--absolute-path", "Print absolute paths"),
     ])
-    .examples(&["fd -e rs info", "fd -t d -H .git --max-depth 3"]);
+    .examples(&[
+        "fd -e rs info",
+        "fd -t d -H .git --max-depth 3",
+        "fd -H -I '\\.env'",
+        "fd -e md -X wc -l",
+    ]);
 
 /// `curl`.
 pub static CURL: CommandSpec = CommandSpec::new("curl", "Transfer data to or from a URL")
@@ -84,6 +91,8 @@ pub static CURL: CommandSpec = CommandSpec::new("curl", "Transfer data to or fro
     .examples(&[
         "curl -fsSL https://example.com/install.sh",
         "curl -X POST -H 'Content-Type: application/json' -d '{\"a\":1}' localhost:8080",
+        "curl -I https://example.com",
+        "curl -L -o archive.tar.gz https://example.com/app.tar.gz",
     ]);
 
 /// `ssh`.
@@ -106,6 +115,8 @@ pub static SSH: CommandSpec =
         .examples(&[
             "ssh -p 2222 deploy@example.com",
             "ssh -N -L 5432:localhost:5432 db",
+            "ssh -i ~/.ssh/id_ed25519 user@host",
+            "ssh -J bastion internal-host",
         ]);
 
 /// `tar`.
@@ -128,6 +139,8 @@ pub static TAR: CommandSpec = CommandSpec::new("tar", "Create or extract tape ar
     .examples(&[
         "tar -xzf release.tar.gz -C /opt",
         "tar -czf backup.tar.gz src/",
+        "tar -tf release.tar.gz",
+        "tar -xJf archive.tar.xz",
     ]);
 
 /// `rsync`.
@@ -147,6 +160,8 @@ pub static RSYNC: CommandSpec = CommandSpec::new("rsync", "Fast incremental file
     .examples(&[
         "rsync -avz --delete dist/ host:/srv/www/",
         "rsync -avn src/ backup/",
+        "rsync -aP src/ dest/",
+        "rsync -av --exclude target/ . host:~/src/",
     ]);
 
 /// `find`.
@@ -169,6 +184,8 @@ pub static FIND: CommandSpec =
         .examples(&[
             "find . -type f -name '*.rs' -mtime -1",
             "find /tmp -maxdepth 1 -type d",
+            "find . -type f -size +10M",
+            "find . -iname '*.log' -maxdepth 2",
         ]);
 
 /// `systemctl`.
@@ -186,21 +203,39 @@ pub static SYSTEMCTL: CommandSpec = CommandSpec::new(
     FlagSpec::both("-a", "--all", "Show all units or properties"),
 ])
 .subcommands(&[
-    CommandSpec::new("start", "Start units").args("<unit>..."),
-    CommandSpec::new("stop", "Stop units").args("<unit>..."),
-    CommandSpec::new("restart", "Restart units").args("<unit>..."),
-    CommandSpec::new("reload", "Reload unit configuration").args("<unit>..."),
+    CommandSpec::new("start", "Start units")
+        .args("<unit>...")
+        .examples(&["systemctl start docker", "systemctl --user start pipewire"]),
+    CommandSpec::new("stop", "Stop units")
+        .args("<unit>...")
+        .examples(&["systemctl stop docker", "systemctl --user stop pipewire"]),
+    CommandSpec::new("restart", "Restart units")
+        .args("<unit>...")
+        .examples(&[
+            "systemctl restart sshd",
+            "systemctl --user restart pipewire",
+        ]),
+    CommandSpec::new("reload", "Reload unit configuration")
+        .args("<unit>...")
+        .examples(&["systemctl reload nginx"]),
     CommandSpec::new("status", "Show runtime status of units")
         .args("[<unit>...]")
         .examples(&["systemctl status sshd", "systemctl --user status pipewire"]),
     CommandSpec::new("enable", "Enable units to start at boot")
         .args("<unit>...")
         .examples(&["systemctl enable --now docker"]),
-    CommandSpec::new("disable", "Disable units").args("<unit>..."),
-    CommandSpec::new("daemon-reload", "Reload systemd manager configuration"),
-    CommandSpec::new("list-units", "List loaded units")
-        .examples(&["systemctl list-units --failed"]),
-    CommandSpec::new("is-active", "Check whether units are active").args("<unit>..."),
+    CommandSpec::new("disable", "Disable units")
+        .args("<unit>...")
+        .examples(&["systemctl disable --now bluetooth"]),
+    CommandSpec::new("daemon-reload", "Reload systemd manager configuration")
+        .examples(&["systemctl daemon-reload", "systemctl --user daemon-reload"]),
+    CommandSpec::new("list-units", "List loaded units").examples(&[
+        "systemctl list-units --failed",
+        "systemctl list-units -t service",
+    ]),
+    CommandSpec::new("is-active", "Check whether units are active")
+        .args("<unit>...")
+        .examples(&["systemctl is-active sshd"]),
 ])
 .examples(&["systemctl status sshd", "systemctl --user restart pipewire"]);
 
@@ -220,29 +255,34 @@ pub static TMUX: CommandSpec = CommandSpec::new("tmux", "Terminal multiplexer")
                 FlagSpec::short("-c", "Start directory").arg("<dir>"),
                 FlagSpec::short("-A", "Attach if the session already exists"),
             ])
-            .examples(&["tmux new -A -s dev"]),
+            .examples(&["tmux new -A -s dev", "tmux new -d -s bg"]),
         CommandSpec::new("attach-session", "Attach to an existing session")
             .aliases(&["attach", "a"])
             .flags(&[
                 FlagSpec::short("-t", "Target session").arg("<session>"),
                 FlagSpec::short("-d", "Detach other clients"),
             ])
-            .examples(&["tmux attach -t dev"]),
-        CommandSpec::new("list-sessions", "List sessions").aliases(&["ls"]),
+            .examples(&["tmux attach -t dev", "tmux attach -d -t dev"]),
+        CommandSpec::new("list-sessions", "List sessions")
+            .aliases(&["ls"])
+            .examples(&["tmux ls"]),
         CommandSpec::new("kill-session", "Destroy a session")
             .flags(&[FlagSpec::short("-t", "Target session").arg("<session>")])
             .examples(&["tmux kill-session -t dev"]),
-        CommandSpec::new("kill-server", "Kill the server and all sessions"),
+        CommandSpec::new("kill-server", "Kill the server and all sessions")
+            .examples(&["tmux kill-server"]),
         CommandSpec::new("split-window", "Split the current pane")
             .aliases(&["splitw"])
             .flags(&[
                 FlagSpec::short("-h", "Split horizontally (side by side)"),
                 FlagSpec::short("-v", "Split vertically (stacked)"),
                 FlagSpec::short("-c", "Start directory").arg("<dir>"),
-            ]),
+            ])
+            .examples(&["tmux split-window -h", "tmux split-window -v -c \"$PWD\""]),
         CommandSpec::new("new-window", "Create a new window")
             .aliases(&["neww"])
-            .flags(&[FlagSpec::short("-n", "Window name").arg("<name>")]),
+            .flags(&[FlagSpec::short("-n", "Window name").arg("<name>")])
+            .examples(&["tmux new-window -n logs"]),
         CommandSpec::new("source-file", "Execute commands from a file")
             .aliases(&["source"])
             .args("<path>")
@@ -272,13 +312,16 @@ pub static GH: CommandSpec = CommandSpec::new("gh", "Work with GitHub from the c
                     .aliases(&["co"])
                     .args("<number | url | branch>")
                     .examples(&["gh pr checkout 42"]),
-                CommandSpec::new("list", "List pull requests").flags(&[
-                    FlagSpec::both("-s", "--state", "Filter by state").arg("<state>"),
-                    FlagSpec::both("-A", "--author", "Filter by author").arg("<user>"),
-                ]),
+                CommandSpec::new("list", "List pull requests")
+                    .flags(&[
+                        FlagSpec::both("-s", "--state", "Filter by state").arg("<state>"),
+                        FlagSpec::both("-A", "--author", "Filter by author").arg("<user>"),
+                    ])
+                    .examples(&["gh pr list", "gh pr list -A @me -s open"]),
                 CommandSpec::new("view", "View a pull request")
                     .args("[<number | url | branch>]")
-                    .flags(&[FlagSpec::both("-w", "--web", "Open in the browser")]),
+                    .flags(&[FlagSpec::both("-w", "--web", "Open in the browser")])
+                    .examples(&["gh pr view", "gh pr view 42 --web"]),
                 CommandSpec::new("merge", "Merge a pull request")
                     .args("[<number | url | branch>]")
                     .flags(&[
@@ -287,45 +330,65 @@ pub static GH: CommandSpec = CommandSpec::new("gh", "Work with GitHub from the c
                         FlagSpec::both("-d", "--delete-branch", "Delete the branch after merging"),
                         FlagSpec::long("--auto", "Merge automatically when checks pass"),
                     ])
-                    .examples(&["gh pr merge --squash --delete-branch"]),
-                CommandSpec::new("diff", "View changes in a pull request"),
-                CommandSpec::new("checks", "Show CI status for a pull request"),
+                    .examples(&[
+                        "gh pr merge --squash --delete-branch",
+                        "gh pr merge --auto --rebase",
+                    ]),
+                CommandSpec::new("diff", "View changes in a pull request")
+                    .examples(&["gh pr diff", "gh pr diff 42"]),
+                CommandSpec::new("checks", "Show CI status for a pull request")
+                    .examples(&["gh pr checks", "gh pr checks --watch"]),
             ])
             .examples(&["gh pr create --fill", "gh pr checkout 42"]),
         CommandSpec::new("issue", "Manage issues")
             .subcommands(&[
-                CommandSpec::new("create", "Create an issue").flags(&[
-                    FlagSpec::both("-t", "--title", "Issue title").arg("<title>"),
-                    FlagSpec::both("-b", "--body", "Issue body").arg("<body>"),
-                    FlagSpec::both("-l", "--label", "Add labels").arg("<name>"),
-                ]),
-                CommandSpec::new("list", "List issues"),
-                CommandSpec::new("view", "View an issue").args("<number | url>"),
+                CommandSpec::new("create", "Create an issue")
+                    .flags(&[
+                        FlagSpec::both("-t", "--title", "Issue title").arg("<title>"),
+                        FlagSpec::both("-b", "--body", "Issue body").arg("<body>"),
+                        FlagSpec::both("-l", "--label", "Add labels").arg("<name>"),
+                    ])
+                    .examples(&["gh issue create -t \"Bug title\" -l bug"]),
+                CommandSpec::new("list", "List issues").examples(&["gh issue list --assignee @me"]),
+                CommandSpec::new("view", "View an issue")
+                    .args("<number | url>")
+                    .examples(&["gh issue view 42 --web"]),
             ])
             .examples(&["gh issue list --assignee @me"]),
         CommandSpec::new("repo", "Manage repositories")
             .subcommands(&[
-                CommandSpec::new("clone", "Clone a repository").args("<repository> [<directory>]"),
-                CommandSpec::new("view", "View a repository").flags(&[FlagSpec::both(
-                    "-w",
-                    "--web",
-                    "Open in the browser",
-                )]),
-                CommandSpec::new("create", "Create a new repository").args("[<name>]"),
-                CommandSpec::new("fork", "Fork a repository").args("[<repository>]"),
+                CommandSpec::new("clone", "Clone a repository")
+                    .args("<repository> [<directory>]")
+                    .examples(&["gh repo clone cli/cli"]),
+                CommandSpec::new("view", "View a repository")
+                    .flags(&[FlagSpec::both("-w", "--web", "Open in the browser")])
+                    .examples(&["gh repo view --web"]),
+                CommandSpec::new("create", "Create a new repository")
+                    .args("[<name>]")
+                    .examples(&["gh repo create my-repo --private"]),
+                CommandSpec::new("fork", "Fork a repository")
+                    .args("[<repository>]")
+                    .examples(&["gh repo fork cli/cli --clone"]),
             ])
             .examples(&["gh repo clone cli/cli", "gh repo view --web"]),
         CommandSpec::new("run", "View and manage workflow runs")
             .subcommands(&[
-                CommandSpec::new("list", "List recent workflow runs"),
-                CommandSpec::new("view", "View a workflow run").args("[<run-id>]"),
-                CommandSpec::new("watch", "Watch a run until it completes").args("[<run-id>]"),
-                CommandSpec::new("rerun", "Rerun a workflow run").args("[<run-id>]"),
+                CommandSpec::new("list", "List recent workflow runs")
+                    .examples(&["gh run list -L 10"]),
+                CommandSpec::new("view", "View a workflow run")
+                    .args("[<run-id>]")
+                    .examples(&["gh run view --log-failed"]),
+                CommandSpec::new("watch", "Watch a run until it completes")
+                    .args("[<run-id>]")
+                    .examples(&["gh run watch"]),
+                CommandSpec::new("rerun", "Rerun a workflow run")
+                    .args("[<run-id>]")
+                    .examples(&["gh run rerun --failed"]),
             ])
             .examples(&["gh run watch", "gh run view --log-failed"]),
         CommandSpec::new("auth", "Authenticate gh and git with GitHub").subcommands(&[
-            CommandSpec::new("login", "Log in to a GitHub account"),
-            CommandSpec::new("status", "Show authentication status"),
+            CommandSpec::new("login", "Log in to a GitHub account").examples(&["gh auth login"]),
+            CommandSpec::new("status", "Show authentication status").examples(&["gh auth status"]),
         ]),
         CommandSpec::new("api", "Make an authenticated GitHub API request")
             .args("<endpoint>")
@@ -364,10 +427,16 @@ pub static MISE: CommandSpec =
                 .aliases(&["x"])
                 .args("[<tool>@<version>...] -- <command>")
                 .examples(&["mise exec python@3.12 -- python -V"]),
-            CommandSpec::new("ls", "List installed and active tool versions").aliases(&["list"]),
-            CommandSpec::new("upgrade", "Upgrade outdated tools").aliases(&["up"]),
-            CommandSpec::new("doctor", "Diagnose mise setup problems"),
-            CommandSpec::new("trust", "Trust a mise config file").args("[<path>]"),
+            CommandSpec::new("ls", "List installed and active tool versions")
+                .aliases(&["list"])
+                .examples(&["mise ls", "mise ls --current"]),
+            CommandSpec::new("upgrade", "Upgrade outdated tools")
+                .aliases(&["up"])
+                .examples(&["mise upgrade", "mise upgrade --dry-run"]),
+            CommandSpec::new("doctor", "Diagnose mise setup problems").examples(&["mise doctor"]),
+            CommandSpec::new("trust", "Trust a mise config file")
+                .args("[<path>]")
+                .examples(&["mise trust", "mise trust mise.toml"]),
         ])
         .examples(&["mise run check", "mise use rust@stable"]);
 
@@ -391,4 +460,6 @@ pub static JQ: CommandSpec = CommandSpec::new("jq", "Command-line JSON processor
     .examples(&[
         "jq -r '.items[].name' data.json",
         "curl -s api/x | jq '.data | length'",
+        "jq -c '.[] | {id, name}' data.json",
+        "jq -S '.' config.json",
     ]);

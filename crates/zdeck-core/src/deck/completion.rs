@@ -239,6 +239,7 @@ impl Deck {
         };
         let flag = match &ctx.position_kind {
             CursorPositionKind::FlagValue { flag } => Some(flag.clone()),
+            CursorPositionKind::FlagName => ctx.current_word.split('=').next().map(str::to_owned),
             _ => None,
         };
         self.info_query = Some((self.generation, key));

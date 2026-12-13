@@ -41,7 +41,11 @@ pub static CARGO: CommandSpec = CommandSpec::new("cargo", "Rust package manager 
         CommandSpec::new("build", "Compile the current package")
             .aliases(&["b"])
             .flags(BUILD_FLAGS)
-            .examples(&["cargo build --release", "cargo build -p zdeck-core"]),
+            .examples(&[
+                "cargo build --release",
+                "cargo build -p zdeck-core",
+                "cargo build --workspace --all-targets",
+            ]),
         CommandSpec::new("run", "Build and run a binary of the local package")
             .aliases(&["r"])
             .args("[-- <args>...]")
@@ -51,17 +55,26 @@ pub static CARGO: CommandSpec = CommandSpec::new("cargo", "Rust package manager 
             .aliases(&["t"])
             .args("[<filter>] [-- <test-args>...]")
             .flags(TEST_FLAGS)
-            .examples(&["cargo test -p zdeck-core info", "cargo test -- --nocapture"]),
+            .examples(&[
+                "cargo test -p zdeck-core info",
+                "cargo test -- --nocapture",
+                "cargo test --workspace --all-features",
+                "cargo test --doc",
+            ]),
         CommandSpec::new("check", "Analyze the package for errors without building")
             .aliases(&["c"])
             .flags(BUILD_FLAGS)
-            .examples(&["cargo check --workspace --all-targets"]),
+            .examples(&[
+                "cargo check --workspace --all-targets",
+                "cargo check -p zdeck-core --all-features",
+            ]),
         CommandSpec::new("clippy", "Run Clippy lints over the package")
             .args("[-- <lint-flags>...]")
             .flags(CLIPPY_FLAGS)
             .examples(&[
                 "cargo clippy --all-targets --all-features -- -D warnings",
                 "cargo clippy --fix",
+                "cargo clippy --workspace --all-targets -- -D warnings",
             ]),
         CommandSpec::new("fmt", "Format all Rust sources with rustfmt")
             .args("[-- <rustfmt-args>...]")
@@ -98,11 +111,14 @@ pub static CARGO: CommandSpec = CommandSpec::new("cargo", "Rust package manager 
                 FlagSpec::long("--document-private-items", "Include private items"),
                 FlagSpec::both("-p", "--package", "Document the given package").arg("<spec>"),
             ])
-            .examples(&["cargo doc --no-deps --open"]),
+            .examples(&[
+                "cargo doc --no-deps --open",
+                "cargo doc -p zdeck-core --no-deps",
+            ]),
         CommandSpec::new("bench", "Run the benchmarks")
             .args("[<filter>] [-- <bench-args>...]")
             .flags(BUILD_FLAGS)
-            .examples(&["cargo bench -p zdeck-core"]),
+            .examples(&["cargo bench -p zdeck-core", "cargo bench --workspace"]),
         CommandSpec::new("clean", "Remove generated build artifacts")
             .flags(&[
                 FlagSpec::both("-p", "--package", "Clean only the given package").arg("<spec>"),
@@ -120,7 +136,9 @@ pub static CARGO: CommandSpec = CommandSpec::new("cargo", "Rust package manager 
                         "cargo nextest run --workspace",
                         "cargo nextest run -E 'test(info)'",
                     ]),
-                CommandSpec::new("list", "List tests without running them").flags(BUILD_FLAGS),
+                CommandSpec::new("list", "List tests without running them")
+                    .flags(BUILD_FLAGS)
+                    .examples(&["cargo nextest list --workspace"]),
             ])
             .examples(&["cargo nextest run --workspace"]),
         CommandSpec::new("install", "Install a Rust binary")
@@ -131,14 +149,17 @@ pub static CARGO: CommandSpec = CommandSpec::new("cargo", "Rust package manager 
                 FlagSpec::long("--git", "Install from a git repository").arg("<url>"),
                 FlagSpec::long("--force", "Overwrite an existing installation"),
             ])
-            .examples(&["cargo install --locked cargo-nextest"]),
+            .examples(&[
+                "cargo install --locked cargo-nextest",
+                "cargo install --path crates/zdeck-cli",
+            ]),
         CommandSpec::new("new", "Create a new cargo package")
             .args("<path>")
             .flags(&[
                 FlagSpec::long("--lib", "Create a library package"),
                 FlagSpec::long("--bin", "Create a binary package (default)"),
             ])
-            .examples(&["cargo new --lib my-crate"]),
+            .examples(&["cargo new --lib my-crate", "cargo new my-app"]),
     ])
     .examples(&["cargo build --release", "cargo test --workspace"]);
 

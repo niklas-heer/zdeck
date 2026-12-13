@@ -1631,6 +1631,51 @@ fn info_panel_data_is_dropped_when_the_command_changes() {
 }
 
 #[test]
+fn contextual_examples_use_the_typed_flag_across_both_providers() {
+    let mut h = H::new();
+    h.deck = Deck::new(
+        DeckConfig {
+            session_nonce: NONCE.into(),
+            show_info_panel: true,
+            ..DeckConfig::default()
+        },
+        Size::new(90, 24),
+    );
+    h.boot();
+    h.stdin(b"grep --invert-match");
+    let fx = h.feed(Event::Timer(TimerId::COMPLETION_DEBOUNCE));
+    assert!(started_queries(&fx).iter().any(|(src, kind)| {
+        *src == SourceId::CommandKnowledge
+            && matches!(kind, QueryKind::CommandInfo { flag: Some(f), .. } if f == "--invert-match")
+    }));
+    for (provider, example) in [
+        (SourceId::Carapace, "grep pattern file"),
+        (
+            SourceId::CommandKnowledge,
+            "grep --invert-match pattern file",
+        ),
+    ] {
+        h.reply(
+            provider,
+            QueryData::CommandInfo(Some(zdeck_core::CommandInfoData {
+                synopsis: "grep".into(),
+                summary: "Find lines".into(),
+                active_flag: None,
+                expected_arg: None,
+                examples: vec![example.into()],
+            })),
+        );
+    }
+    let DrawerView::InfoOnly(info) = &h.deck.view().drawer else {
+        panic!("missing info panel");
+    };
+    assert_eq!(
+        info.examples,
+        ["grep --invert-match pattern file", "grep pattern file"]
+    );
+}
+
+#[test]
 fn command_knowledge_merges_with_carapace_and_survives_carapace_unavailable() {
     let mut h = H::new();
     h.deck = Deck::new(

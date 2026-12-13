@@ -323,3 +323,164 @@ fn knowledge_provider_merges_tldr_whatis_and_provenance_and_honors_cancel() {
     let cancelled = provider.run(&req, &cancel);
     assert_eq!(cancelled.outcome, Err(QueryError::Cancelled));
 }
+
+#[test]
+fn tldr_ranks_examples_beyond_first_two_by_subcommand_and_flag_choice_syntax() {
+    let dir = tempfile::tempdir().unwrap();
+    let common = dir.path().join("common");
+    fs::create_dir_all(&common).unwrap();
+    fs::write(
+        common.join("npm.md"),
+        "\
+# npm
+
+> JavaScript package manager.
+
+- Create a new package.json:
+
+`npm init`
+
+- Install all dependencies:
+
+`npm install`
+
+- Run a package script:
+
+`npm run {{script_name}}`
+
+- Install a dev dependency:
+
+`npm install {{[-D|--save-dev]}} {{package_name}}`
+",
+    )
+    .unwrap();
+
+    // `TldrStore::lookup` ranks the 3rd example (`npm run`) first when
+    // subcommand `run` is active and still respects the 2-example cap on `TldrPage`.
+    let store = TldrStore::with_roots(vec![dir.path().to_path_buf()]);
+    let page = store.lookup("npm", &["run".to_owned()]).unwrap();
+    assert_eq!(page.examples.len(), 2);
+    assert_eq!(page.examples[0], "npm run <script_name>");
+
+    // `CommandKnowledgeIndex::lookup_info_with_flag` matches `--save-dev` from
+    // `{{[-D|--save-dev]}}` and renders the compact `-D` spelling cleanly.
+    let shared = SharedPath::with_dirs(Vec::new());
+    let index = CommandKnowledgeIndex::for_tests(
+        shared,
+        None,
+        BTreeMap::new(),
+        vec![dir.path().to_path_buf()],
+    );
+    let info = index
+        .lookup_info_with_flag("npm", &[], Some("--save-dev"))
+        .unwrap();
+    assert_eq!(
+        info.examples.first().map(String::as_str),
+        Some("npm install -D <package_name>")
+    );
+}
+
+#[test]
+fn curated_offline_examples_cover_common_commands_when_tldr_pages_absent() {
+    let shared = SharedPath::with_dirs(Vec::new());
+    let summaries = BTreeMap::from([(
+        "npm".to_owned(),
+        "Node package manager from whatis".to_owned(),
+    )]);
+    let index = CommandKnowledgeIndex::for_tests(shared, None, summaries, Vec::new());
+
+    // Top-level keeps whatis summary while supplying curated offline examples.
+    let npm_top = index.lookup_info("npm", &[]).unwrap();
+    assert_eq!(npm_top.summary, "Node package manager from whatis");
+    assert_eq!(
+        npm_top.examples.first().map(String::as_str),
+        Some("npm install")
+    );
+
+    // Subcommand lookup uses curated subcommand summary and examples.
+    let npm_run = index.lookup_info("npm", &["run".to_owned()]).unwrap();
+    assert_eq!(npm_run.summary, "Run a script defined in package.json");
+    assert!(npm_run.examples.iter().all(|ex| ex.starts_with("npm run")));
+
+    // Flag ranking promotes the matching curated example (`go test -race`).
+    let go_race = index
+        .lookup_info_with_flag("go", &["test".to_owned()], Some("-race"))
+        .unwrap();
+    assert_eq!(
+        go_race.examples.first().map(String::as_str),
+        Some("go test -race ./...")
+    );
+
+    // Command aliases (`python3` -> `python`) and subcommand aliases (`jj st` -> `jj status`).
+    let py_c = index
+        .lookup_info_with_flag("python3", &[], Some("-c"))
+        .unwrap();
+    assert_eq!(
+        py_c.examples.first().map(String::as_str),
+        Some("python -c 'print(1 + 1)'")
+    );
+    let jj_st = index.lookup_info("jj", &["st".to_owned()]).unwrap();
+    assert_eq!(jj_st.examples, vec!["jj status"]);
+
+    // Unknown commands still return None.
+    assert!(index.lookup_info("zork-nonexistent", &[]).is_none());
+}
+
+#[test]
+fn local_tldr_page_wins_at_exact_scope_while_curated_fills_missing_subcommands() {
+    let dir = tempfile::tempdir().unwrap();
+    let common = dir.path().join("common");
+    fs::create_dir_all(&common).unwrap();
+    fs::write(
+        common.join("npm.md"),
+        "# npm\n\n> Local tldr npm summary.\n\n`npm init`\n",
+    )
+    .unwrap();
+
+    let shared = SharedPath::with_dirs(Vec::new());
+    let index = CommandKnowledgeIndex::for_tests(
+        shared,
+        None,
+        BTreeMap::new(),
+        vec![dir.path().to_path_buf()],
+    );
+
+    // Exact scope (`npm` with no subcommands): local tldr page is authoritative.
+    let top = index.lookup_info("npm", &[]).unwrap();
+    assert_eq!(top.summary, "Local tldr npm summary");
+    assert_eq!(top.examples, vec!["npm init"]);
+
+    // Missing `npm-run.md` and `npm.md` has no `npm run` example: curated
+    // subcommand examples lead instead of unrelated `npm init`.
+    let sub = index.lookup_info("npm", &["run".to_owned()]).unwrap();
+    assert_eq!(sub.summary, "Run a script defined in package.json");
+    assert_eq!(
+        sub.examples.first().map(String::as_str),
+        Some("npm run dev")
+    );
+}
+
+#[test]
+fn knowledge_provider_forwards_active_flag_for_contextual_ranking() {
+    let shared = SharedPath::with_dirs(Vec::new());
+    let index = CommandKnowledgeIndex::for_tests(shared, None, BTreeMap::new(), Vec::new());
+    let provider = CommandKnowledgeProvider::new(index);
+
+    let req = QueryRequest {
+        generation: Generation(7),
+        source: SourceId::CommandKnowledge,
+        kind: QueryKind::CommandInfo {
+            command: "grep".to_owned(),
+            subcommands: Vec::new(),
+            flag: Some("-v".to_owned()),
+        },
+    };
+    let reply = provider.run(&req, &CancelToken::new());
+    let Ok(QueryData::CommandInfo(Some(info))) = reply.outcome else {
+        panic!("expected grep info");
+    };
+    assert_eq!(
+        info.examples.first().map(String::as_str),
+        Some("grep -v '<pattern>' <file>")
+    );
+}
