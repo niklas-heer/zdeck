@@ -147,7 +147,7 @@ impl Preset {
 
 /// Layout presets, in selector order. `classic` keeps every lane empty, which
 /// selects the original status line.
-pub const PRESETS: [Preset; 4] = [
+pub const PRESETS: [Preset; 6] = [
     Preset {
         name: "classic",
         description: "The original status line: directory and Git left, badges right",
@@ -168,6 +168,20 @@ pub const PRESETS: [Preset; 4] = [
         left: &["directory", "git", "venv"],
         center: &["project", "languages"],
         right: &["exit", "duration", "jobs"],
+    },
+    Preset {
+        name: "remote",
+        description: "Keep SSH, shell and path together with jobs and local time",
+        left: &["ssh", "shell", "directory"],
+        center: &["git"],
+        right: &["jobs", "duration", "clock"],
+    },
+    Preset {
+        name: "toolchain",
+        description: "See language versions and the active environment as you change directories",
+        left: &["directory", "venv"],
+        center: &["languages"],
+        right: &["git", "duration"],
     },
     Preset {
         name: "full",

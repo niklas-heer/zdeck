@@ -4,6 +4,10 @@ Press `F2`, then `Tab` to move the bar below your prompt. Press `Enter` to keep 
 
 For a custom layout, run `zdeck settings` and press `4`. Pick a preset or press `Enter` on a lane and type names separated by commas. The preview uses sample data. Save with `Ctrl-S` and start a new session.
 
+You can also preview all six layouts in `zdeck setup`. **Classic** keeps the original bar. **Minimal** shows the directory, Git and exit status. **Developer** adds project tools and language versions. **Full** includes every built-in segment that needs no extra permission.
+
+Choose **Remote** to keep the SSH indicator and shell name beside your path, with jobs and a clock on the right. **Toolchain** centers language versions and puts the Python environment beside your path. Both layouts keep Git visible when there’s room.
+
 ## Show the shell, project and clock
 
 Add this table to `~/.config/zdeck/config.toml`, or edit the existing table.
