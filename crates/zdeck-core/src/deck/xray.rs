@@ -127,7 +127,11 @@ impl Deck {
         let Some((runner, args)) = command.split_once(' ') else {
             return;
         };
-        let relevant = match runner {
+        let relevant = self.config.task_prefixes.iter().any(|prefix| {
+            command
+                .strip_prefix(prefix)
+                .is_some_and(|tail| tail.starts_with(' '))
+        }) || match runner {
             "just" | "make" => !args.is_empty(),
             "mise" | "npm" | "yarn" | "bun" | "pnpm" => args.starts_with("run "),
             _ => false,

@@ -372,3 +372,57 @@ fn bash_history_filters_work_without_an_external_history_database() {
     wait_buffer(&s, "❯ false");
     assert_not_executed(&s, mark, "recalling a failed command");
 }
+
+fn workspace_tasks(builder: SessionBuilder) {
+    let s = boot(
+        builder
+            .size(118, 28)
+            .file("proj/package.json", r#"{"workspaces":["packages/*"]}"#)
+            .file(
+                "proj/packages/demo app/package.json",
+                r#"{"name":"@example/inventory"}"#,
+            )
+            .file(
+                "proj/packages/demo app/Makefile",
+                "check:\n\t@pwd > ran.txt\n",
+            )
+            .file("proj/maskfile.md", "## docs\n```sh\necho docs\n```\n")
+            .file(
+                "proj/README.md",
+                "## Tasks\n### publish\n```sh\necho publish\n```\n",
+            )
+            .file("proj/Taskfile.yml", "tasks:\n  lint: echo lint\n")
+            .cwd("proj"),
+    );
+    let mark = s.raw_len();
+    s.send_bytes(ALT_T).unwrap();
+    wait_overlay_tasks(&s, &["mask docs", "xc publish", "task lint"]);
+    s.send_bytes(b"inventory").unwrap();
+    wait_single_task(&s, "make check");
+    s.send_bytes(ENTER).unwrap();
+    wait_buffer(&s, "❯ (builtin cd -- './packages/demo app' && make check)");
+    assert_not_executed(&s, mark, "selecting a workspace task");
+    let file = s.home().join("proj/packages/demo app/ran.txt");
+    assert!(!file.exists());
+    let mark = s.raw_len();
+    s.send_bytes(ENTER).unwrap();
+    wait_new_prompt(&s, mark);
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .trim_end()
+            .ends_with("/proj/packages/demo app")
+    );
+    run(&s, "pwd > parent.txt");
+    assert!(s.home().join("proj/parent.txt").exists());
+}
+
+#[test]
+fn zsh_workspace_tasks_stage_then_run_in_the_member_only() {
+    workspace_tasks(Session::builder());
+}
+
+#[test]
+fn bash_workspace_tasks_stage_then_run_in_the_member_only() {
+    workspace_tasks(bash());
+}

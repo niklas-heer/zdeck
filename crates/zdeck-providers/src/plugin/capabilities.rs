@@ -10,10 +10,17 @@ use morrow::{Program, export_reaches, program_schema_json, program_sha256};
 
 use super::bindings;
 pub use super::bindings::{Capability, reachable_capabilities};
+use super::fs_safe::validate_project_file_name;
 use super::iface::COMPLETE_EXPORT;
 
 /// Default environment variables exposed to plugins when `Capability::Env` is enabled.
 pub const DEFAULT_ALLOWED_ENV: &[&str] = &["GIT_DEFAULT_BRANCH"];
+
+/// Most words a `pub const TASK_PREFIX` may declare.
+pub const MAX_TASK_PREFIX_WORDS: usize = 4;
+
+/// Longest single `pub const TASK_PREFIX` word, in bytes.
+const MAX_TASK_PREFIX_WORD_BYTES: usize = 64;
 
 /// Host capability policy enforced statically at load time and dynamically on dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +126,11 @@ pub struct PluginAudit {
     pub commands: Option<Vec<String>>,
     /// Declared static `pub const READS: List<String>` project filenames.
     pub reads: Vec<String>,
+    /// Validated static `pub const TASK_PREFIX: List<String>` command words.
+    ///
+    /// When present, the plugin opts into `Alt-T` project task discovery:
+    /// `complete` runs with these words before an empty current word.
+    pub task_prefix: Option<Vec<String>>,
     /// Canonical Morrow JSON capability manifest (`program_schema_json`).
     pub schema_json: String,
 }
@@ -134,6 +146,11 @@ pub enum AuditError {
         /// Denied qualified extern names, sorted.
         denied: Vec<String>,
     },
+    /// `pub const TASK_PREFIX` is declared but unusable for task discovery.
+    InvalidTaskPrefix {
+        /// Why the declaration was rejected.
+        reason: String,
+    },
 }
 
 impl fmt::Display for AuditError {
@@ -145,6 +162,9 @@ impl fmt::Display for AuditError {
                 "plugin export `{COMPLETE_EXPORT}` may call disallowed host capabilities: {}",
                 denied.join(", ")
             ),
+            Self::InvalidTaskPrefix { reason } => {
+                write!(f, "invalid `pub const TASK_PREFIX`: {reason}")
+            }
         }
     }
 }
@@ -181,6 +201,11 @@ pub fn audit_program(
 
     let commands = bindings::commands(program);
     let reads = bindings::reads(program).unwrap_or_default();
+    let task_prefix = bindings::task_prefix(program);
+    if let Some(prefix) = &task_prefix {
+        validate_task_prefix(prefix, commands.as_deref(), &reads)
+            .map_err(|reason| AuditError::InvalidTaskPrefix { reason })?;
+    }
 
     Ok(PluginAudit {
         sha256: program_sha256(program),
@@ -188,6 +213,68 @@ pub fn audit_program(
         capabilities,
         commands,
         reads,
+        task_prefix,
         schema_json: program_schema_json(program),
     })
+}
+
+/// Checks a declared `pub const TASK_PREFIX` for task discovery.
+///
+/// The prefix must be one to [`MAX_TASK_PREFIX_WORDS`] fixed, simple words
+/// (ASCII letters, digits, `.`, `_`, `:`, `+`, or `-`, never starting with
+/// `-`), its first word must appear in `COMMANDS`, and the plugin must declare
+/// a non-empty `READS` list of valid confined project file names.
+///
+/// # Errors
+///
+/// Returns a human-readable reason when any rule is broken.
+pub fn validate_task_prefix(
+    prefix: &[String],
+    commands: Option<&[String]>,
+    reads: &[String],
+) -> Result<(), String> {
+    let Some(first) = prefix.first() else {
+        return Err(String::from("it must list at least one command word"));
+    };
+    if prefix.len() > MAX_TASK_PREFIX_WORDS {
+        return Err(format!(
+            "it may list at most {MAX_TASK_PREFIX_WORDS} words, found {}",
+            prefix.len()
+        ));
+    }
+    if let Some(word) = prefix.iter().find(|word| !is_simple_word(word)) {
+        return Err(format!(
+            "`{}` is not a simple command word",
+            word.escape_debug()
+        ));
+    }
+    if !commands.is_some_and(|cmds| cmds.iter().any(|cmd| cmd == first)) {
+        return Err(format!(
+            "its first word `{first}` must also appear in `pub const COMMANDS`"
+        ));
+    }
+    if reads.is_empty() {
+        return Err(String::from(
+            "task providers must declare a non-empty `pub const READS`",
+        ));
+    }
+    if let Some(name) = reads
+        .iter()
+        .find(|name| validate_project_file_name(name).is_none())
+    {
+        return Err(format!(
+            "`READS` entry `{}` is not a confined project file name",
+            name.escape_debug()
+        ));
+    }
+    Ok(())
+}
+
+fn is_simple_word(word: &str) -> bool {
+    !word.is_empty()
+        && word.len() <= MAX_TASK_PREFIX_WORD_BYTES
+        && word.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+        && word
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ':' | '+' | '-'))
 }

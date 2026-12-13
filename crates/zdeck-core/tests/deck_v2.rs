@@ -1030,3 +1030,37 @@ fn typed_task_xray_matches_command_directory_and_generation_without_blocking_ent
     assert_eq!(h.deck.view().status.risk, None);
     assert_eq!(submits(&h.stdin(ENTER)), ["mise run deploy"]);
 }
+
+#[test]
+fn task_preview_routing_tracks_plugin_reload_and_recalled_members() {
+    for (command, prefix, expected) in [
+        ("deploy run staging", "deploy run", true),
+        ("deploy runner staging", "deploy run", false),
+        (
+            "(builtin cd -- ./apps/web && task lint)",
+            "(builtin cd --",
+            true,
+        ),
+        ("deno task lint", "deno task", true),
+        ("cargo test", "cargo make", false),
+    ] {
+        let mut h = H::boot(DeckConfig {
+            plugins_enabled: true,
+            ..base_config()
+        });
+        h.deck.set_task_providers(true, vec![prefix.into()]);
+        h.typed(command);
+        let requests = |fx: &[Effect]| {
+            queries(fx).iter().any(|(_,_,kind)|matches!(kind,QueryKind::TaskPreview{command:line,..} if line==command))
+        };
+        assert_eq!(
+            requests(&h.feed(Event::Timer(TimerId::COMPLETION_DEBOUNCE))),
+            expected,
+            "{command}"
+        );
+        h.deck.set_task_providers(true, Vec::new());
+        assert!(!requests(
+            &h.feed(Event::Timer(TimerId::COMPLETION_DEBOUNCE))
+        ));
+    }
+}

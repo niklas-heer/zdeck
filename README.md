@@ -54,7 +54,7 @@ Run `mise run bench-check` to reproduce the microbenchmarks locally with automat
 
 ### Find a project task and jump to a failing line
 
-Press **`Alt-T`** or **`F3`** in a project. Search by command or description across mise, just, Make and package scripts. In this repository, try typing `test-e2e`. Press `Esc` to keep your draft or `Enter` to put `mise run test-e2e` at the prompt. Review the command and press `Enter` again to run it.
+Press **`Alt-T`** or **`F3`** in a project. Search by task, description, package name or path. The picker groups matching commands by workspace member. In this repository, try typing `test-e2e`. Press `Esc` to keep your draft or `Enter` to put `mise run test-e2e` at the prompt. Review the command and press `Enter` again to run it.
 
 Highlight a task to preview its first step. At the prompt, Task X-Ray shows the source file and the declared commands. You can also type the exact command the picker would prepare.
 
@@ -111,7 +111,13 @@ Press `Tab` to mark multiple tokens in source order and `Enter` to insert them a
   <img src="docs/assets/screenshot-output.png" alt="zdeck Alt-O output token picker showing extracted file locations, hex SHAs, IPs, and URLs with multi-select marks while filtering out secret tokens" width="90%">
 </p>
 
-### Zero-config project task completers (built-in Morrow plugins)
+### Project tasks and completions
+
+Use `Alt-T` to see what a project offers, or press `Tab` after a runner such as `just `, `mise run ` or `deno task `. For Markdown projects, zdeck reads Mask commands in `maskfile.md` and xc tasks under a Tasks heading in `README.md`. It also reads Taskfiles, Cargo Make, Poe, Python and Poetry scripts, and literal Gradle task declarations.
+
+In a monorepo, search for `web build` to narrow the list to a package and task. Press `Enter` to review the full command, including the directory change. Running it leaves your shell in the original directory. See [supported task files and workspaces](docs/plugins.md#search-project-tasks-with-alt-t-or-f3) or [add a runner in Morrow](docs/task-providers.md).
+
+### Embedded Morrow plugins
 
 `zdeck` embeds [Morrow](https://github.com/morrow-lang/morrow) (`v1.0.0`), a tiny zero-dependency bytecode VM, and ships seven built-in project completers that compile lazily on first use with zero startup overhead:
 
@@ -122,7 +128,7 @@ Press `Tab` to mark multiple tokens in source order and `Enter` to insert them a
 - **`docker compose`** / **`podman compose`**: completes services from `compose.yaml` / `docker-compose.yml`
 - **`ssh`**, **`scp`**, **`sftp`**: completes literal `Host` aliases parsed safely from `~/.ssh/config` (never exposing keys, users, or `ProxyCommand`)
 
-Project file reads are strictly read-only, confined between your working directory and the enclosing Git repository root, open without following symlinks (`O_NOFOLLOW`), and deny secret files (`.env*`, `.git/**`, `.npmrc`, `.netrc`, keys, and shell history). Disable built-ins at any time with `[plugins] builtins = false`.
+The project reader checks the working directory and its ancestors up to the Git root. The picker can also read declared workspace members. It rejects symlinks and secret files (`.env*`, `.git/**`, `.npmrc`, `.netrc`, keys, and shell history). Disable built-ins at any time with `[plugins] builtins = false`.
 
 <p align="center">
   <img src="docs/assets/screenshot-project-tasks.png" alt="zdeck built-in mise completer showing project tasks and descriptions from mise.toml alongside the contextual info panel" width="90%">

@@ -134,6 +134,12 @@ pub trait PluginHost: Send + Sync {
         self.read_project_file(host_cwd, name, cancel).map(|_| 0)
     }
 
+    /// Anchor workspace traversal at a trusted ancestor. Virtual plugin
+    /// hosts never fall through to the real filesystem.
+    fn workspace_dir(&self, _dir: &str) -> Option<std::os::fd::OwnedFd> {
+        None
+    }
+
     /// Detect a package manager from local lockfile names only. This is
     /// host-side routing metadata, never a new Morrow read capability.
     fn lockfile_runner(&self, _dir: &str) -> Option<&'static str> {
@@ -389,6 +395,10 @@ impl PluginHost for SystemPluginHost {
 
     fn read_local_manifest(&self, dir: &str, name: &str, cancel: &CancelToken) -> Option<String> {
         super::fs_safe::read_local_manifest(&self.project_files, dir, name, cancel)
+    }
+
+    fn workspace_dir(&self, dir: &str) -> Option<std::os::fd::OwnedFd> {
+        super::fs_safe::open_dir(std::path::Path::new(dir))
     }
 
     fn lockfile_runner(&self, dir: &str) -> Option<&'static str> {

@@ -18,8 +18,8 @@
 //! `ssh`/`scp`/`sftp` are compiled lazily on first use and merged after user
 //! plugins, which take precedence on identical candidate values.
 //!
-//! The same built-ins (and only they) also answer [`QueryKind::ProjectTasks`]
-//! for the `Alt-T` task picker ([`tasks`]).
+//! Embedded completers, static parsers and opted-in user plugins supply
+//! [`QueryKind::ProjectTasks`] for the `Alt-T` picker ([`tasks`]).
 
 pub mod bindings;
 pub mod builtins;
@@ -438,24 +438,69 @@ impl PluginProvider {
         Ok(out)
     }
 
-    /// Discovers runnable project tasks for `cwd` with only the built-in
-    /// `mise`, `just`, `make`, and `package.json` completers.
-    ///
-    /// User and repository plugins never run, and no project command executes.
+    /// Whether a built-in or user plugin can supply project tasks.
+    #[must_use]
+    pub fn tasks_enabled(&self) -> bool {
+        self.builtins.is_some() || tasks::custom::enabled(self)
+    }
+
+    /// Additional literal runner prefixes for debounced task previews.
+    #[must_use]
+    pub fn task_prefixes(&self) -> Vec<String> {
+        let mut prefixes: Vec<_> = self
+            .plugins()
+            .iter()
+            .filter_map(|p| p.task_prefix().map(|words| words.join(" ")))
+            .collect();
+        if self.builtins.is_some() {
+            prefixes.extend(tasks::extra::SPECS.iter().map(|s| s.prefix.to_owned()));
+            prefixes.push(String::from("./gradlew"));
+            prefixes.push(String::from("(builtin cd --"));
+        }
+        prefixes
+    }
+
+    /// Lists built-ins first, followed by opted-in user task providers.
     ///
     /// # Errors
     ///
-    /// Returns [`QueryError::Unavailable`] when plugins or built-ins are
-    /// disabled, and [`QueryError::Cancelled`] if cancelled.
+    /// Returns an error when no providers are available or the scan was cancelled.
     pub fn project_tasks(
         &self,
         cwd: &str,
         cancel: &CancelToken,
     ) -> Result<ProjectTasks, QueryError> {
-        let Some(builtins) = &self.builtins else {
+        if !self.tasks_enabled() {
             return Err(QueryError::Unavailable);
-        };
-        builtins.project_tasks(cwd, self.host.as_ref(), cancel)
+        }
+        let mut groups = Vec::new();
+        if let Some(builtins) = &self.builtins {
+            groups.push(builtins.project_tasks(cwd, self.host.as_ref(), cancel)?);
+        }
+        let mut entries = tasks::custom::discover(self, cwd, cancel, None)?;
+        let truncated = entries.len() > MAX_PROJECT_TASKS;
+        entries.truncate(MAX_PROJECT_TASKS);
+        groups.push(ProjectTasks { entries, truncated });
+        Ok(tasks::combine(groups))
+    }
+
+    fn preview_task(
+        &self,
+        cwd: &str,
+        command: &str,
+        cancel: &CancelToken,
+    ) -> Result<Option<zdeck_core::ProjectTask>, QueryError> {
+        if !self.tasks_enabled() {
+            return Err(QueryError::Unavailable);
+        }
+        if let Some(builtins) = &self.builtins
+            && let Some(task) = builtins.preview_task(cwd, command, self.host.as_ref(), cancel)?
+        {
+            return Ok(Some(task));
+        }
+        Ok(tasks::custom::discover(self, cwd, cancel, Some(command))?
+            .into_iter()
+            .find(|task| task.command == command))
     }
 
     fn run_one(
@@ -509,17 +554,13 @@ impl Provider for PluginProvider {
             QueryKind::Complete { context, cwd, .. } => self
                 .complete(context, cwd, cancel)
                 .map(QueryData::Candidates),
-            QueryKind::TaskPreview { cwd, command } => self
-                .builtins
-                .as_ref()
-                .ok_or(QueryError::Unavailable)
-                .and_then(|builtins| {
-                    builtins.preview_task(cwd, command, self.host.as_ref(), cancel)
-                })
-                .map(|task| QueryData::TaskPreview {
-                    cwd: cwd.clone(),
-                    task,
-                }),
+            QueryKind::TaskPreview { cwd, command } => {
+                self.preview_task(cwd, command, cancel)
+                    .map(|task| QueryData::TaskPreview {
+                        cwd: cwd.clone(),
+                        task,
+                    })
+            }
             QueryKind::ProjectTasks { cwd } => {
                 self.project_tasks(cwd, cancel)
                     .map(|found| QueryData::ProjectTasks {

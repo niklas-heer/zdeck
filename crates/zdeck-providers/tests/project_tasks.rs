@@ -1,6 +1,4 @@
-//! Project task discovery for the `Alt-T` picker: only the bundled `mise`,
-//! `just`, `make`, and `package.json` built-ins run, task names become literal
-//! quoted shell input, and work is lazy, bounded, and cancellable.
+//! Project task discovery, literal staging, completion and typed inspection.
 
 #![allow(clippy::expect_used, clippy::panic)]
 
@@ -592,4 +590,297 @@ fn typed_lookup_only_matches_a_canonical_task_in_this_project() {
         };
         assert_eq!(task.is_some(), command == "just build");
     }
+}
+
+fn lookup(provider: &PluginProvider, root: &Path, line: &str) -> Option<ProjectTask> {
+    let request = QueryRequest {
+        generation: Generation(42),
+        source: SourceId::Plugin,
+        kind: QueryKind::TaskPreview {
+            cwd: path_str(root).to_owned(),
+            command: line.to_owned(),
+        },
+    };
+    let Ok(QueryData::TaskPreview { task, .. }) =
+        provider.run(&request, &CancelToken::new()).outcome
+    else {
+        panic!("missing preview reply")
+    };
+    task
+}
+
+#[test]
+fn runner_matrix_shares_commands_across_tab_picker_and_typed_preview() {
+    let repo = repo();
+    let dir = repo.path();
+    for (name, body) in [
+        ("JustFile", "mixed:\n    echo mixed\n"),
+        (
+            "maskfile.md",
+            "# Project\n## db\n### seed (target)\n> Seed database\n```sh\necho seed\n```\n",
+        ),
+        (
+            "README.md",
+            "## Tasks\n### release\nBuild tarball\n```sh\necho release\n```\n",
+        ),
+        (
+            "Taskfile.yaml",
+            "version: '3'\ntasks:\n  verify:\n    cmds: [echo verify]\n",
+        ),
+        ("deno.jsonc", r#"{"tasks":{"dev":"echo dev",},}"#),
+        ("Makefile.toml", "[tasks.deploy]\nscript = 'echo deploy'"),
+        (
+            "pyproject.toml",
+            "[project.scripts]\nserver='app.cli:start'\n[tool.poetry.scripts]\nlegacy='old.cli:start'\n[tool.poe.tasks]\ntest='pytest'",
+        ),
+        (
+            "build.gradle.kts",
+            "tasks.register<Exec>(\"report\") {\n commandLine(\"echo\", \"report\")\n}\n",
+        ),
+    ] {
+        write(dir, name, body);
+    }
+    let provider = builtin_provider();
+    let found = tasks_in(&provider, dir);
+    for cmd in [
+        "just mixed",
+        "mask db seed",
+        "xc release",
+        "task verify",
+        "deno task dev",
+        "cargo make deploy",
+        "uv run server",
+        "poetry run legacy",
+        "poe test",
+        "gradle report",
+    ] {
+        let row = found
+            .entries
+            .iter()
+            .find(|t| t.command == cmd)
+            .unwrap_or_else(|| panic!("{cmd} missing in {found:?}"));
+        assert!(row.preview.is_some(), "{cmd} has no preview");
+        assert_eq!(lookup(&provider, dir, cmd).as_ref(), Some(row));
+        let (prefix, last) = cmd.rsplit_once(' ').expect("task");
+        let text = format!("{prefix} ");
+        let ctx = zdeck_core::syntax::cursor_context(&text, text.len());
+        let items = provider
+            .complete(&ctx, path_str(dir), &CancelToken::new())
+            .expect("tab");
+        assert!(
+            items.iter().any(|item| item.display == last),
+            "{cmd}: {items:?}"
+        );
+    }
+    assert!(lookup(&provider, dir, "mask db seed && false").is_none());
+}
+
+#[test]
+fn workspace_paths_are_quoted_and_recalled_from_root_and_sibling() {
+    let repo = repo();
+    let dir = repo.path();
+    write(
+        dir,
+        "pnpm-workspace.yaml",
+        "packages:\n  - 'packages/*'\n  - '!packages/ignored'\n",
+    );
+    write(
+        dir,
+        "packages/web app's/package.json",
+        r#"{"name":"@demo/ui","scripts":{"dev":"echo ui"}}"#,
+    );
+    write(
+        dir,
+        "packages/api/package.json",
+        r#"{"name":"api","packageManager":"bun@1","scripts":{"serve":"echo api"}}"#,
+    );
+    write(dir, "packages/ignored/Makefile", "hidden: ; touch bad\n");
+    let provider = builtin_provider();
+    for (cwd, base, count) in [
+        (dir.to_owned(), "./", 2),
+        (dir.join("packages/api"), "../../", 2),
+    ] {
+        let found = tasks_in(&provider, &cwd);
+        assert_eq!(found.entries.len(), count, "{found:?}");
+        let web = found
+            .entries
+            .iter()
+            .find(|t| t.command.contains("pnpm"))
+            .expect("inherited runner");
+        assert_eq!(
+            web.workspace.as_deref(),
+            Some("@demo/ui · packages/web app's")
+        );
+        assert_eq!(
+            web.command,
+            format!(r"(builtin cd -- '{base}packages/web app'\''s' && pnpm run dev)")
+        );
+        assert_eq!(lookup(&provider, &cwd, &web.command).as_ref(), Some(web));
+        assert!(
+            found
+                .entries
+                .iter()
+                .any(|t| t.command.contains("bun run serve"))
+        );
+        assert!(lookup(&provider, &cwd, &format!("{} && pwd", web.command)).is_none());
+    }
+}
+
+#[test]
+fn workspace_walk_rejects_symlink_components_traversal_and_nested_repositories() {
+    let repo = repo();
+    let dir = repo.path();
+    let outside = TempDir::new().expect("outside");
+    write(outside.path(), "app/Makefile", "outside: ; echo outside\n");
+    write(
+        dir,
+        "package.json",
+        r#"{"workspaces":{"packages":["libs/**","../outside","/tmp","node_modules/*"]}}"#,
+    );
+    for name in [
+        "libs/local",
+        "libs/.hidden",
+        "libs/vendor/other",
+        "node_modules/tool",
+        "libs/nested/inner",
+    ] {
+        write(dir, &format!("{name}/Makefile"), "check: ; echo check\n");
+    }
+    fs::create_dir(dir.join("libs/nested/.git")).expect("nested");
+    symlink(outside.path(), dir.join("libs/linked")).expect("symlink");
+    symlink(
+        outside.path().join("app/Makefile"),
+        dir.join("libs/Makefile"),
+    )
+    .expect("linked file");
+    let provider = builtin_provider();
+    let found = tasks_in(&provider, dir);
+    assert_eq!(
+        commands(&found),
+        ["(builtin cd -- ./libs/local && make check)"]
+    );
+    for member in [
+        "libs/linked/app",
+        "libs/../libs/local",
+        "libs/.hidden",
+        "libs/nested/inner",
+        "node_modules/tool",
+    ] {
+        assert!(
+            lookup(
+                &provider,
+                dir,
+                &format!("(builtin cd -- ./{member} && make check)")
+            )
+            .is_none()
+        );
+    }
+}
+
+#[test]
+fn cargo_uv_deno_and_gradle_workspaces_discover_declared_packages() {
+    for (file, body) in [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers=['modules/*']\nexclude=['modules/other']",
+        ),
+        (
+            "pyproject.toml",
+            "[tool.uv.workspace]\nmembers=['modules/demo']",
+        ),
+        ("deno.jsonc", r#"{"workspace":["./modules/demo",],}"#),
+        ("settings.gradle.kts", r#"include(":modules:demo")"#),
+    ] {
+        let repo = repo();
+        let dir = repo.path();
+        write(dir, file, body);
+        for name in ["modules/demo", "modules/other"] {
+            write(
+                dir,
+                &format!("{name}/Taskfile.yml"),
+                "tasks:\n  inspect: echo inspect\n",
+            );
+        }
+        let provider = builtin_provider();
+        let found = tasks_in(&provider, dir);
+        assert_eq!(
+            commands(&found),
+            ["(builtin cd -- ./modules/demo && task inspect)"],
+            "{file}"
+        );
+        let row = found.entries.first().expect("member");
+        assert_eq!(lookup(&provider, dir, &row.command).as_ref(), Some(row));
+    }
+}
+
+#[test]
+fn ancestor_tasks_preserve_the_source_directory_and_reject_ambiguous_commands() {
+    let repo = repo();
+    let dir = repo.path();
+    write(dir, "maskfile.md", "## launch\n```sh\necho launch\n```\n");
+    let sub = dir.join("src");
+    fs::create_dir(&sub).expect("src");
+    let provider = builtin_provider();
+    let found = tasks_in(&provider, &sub);
+    let command = "(builtin cd -- .. && mask launch)";
+    assert_eq!(commands(&found), [command]);
+    assert_eq!(
+        lookup(&provider, &sub, command).as_ref(),
+        found.entries.first()
+    );
+    assert!(lookup(&provider, &sub, "(builtin cd -- ../.. && mask launch)").is_none());
+}
+
+#[test]
+fn workspace_scan_stops_at_the_member_budget_and_keeps_local_tasks() {
+    let repo = repo();
+    let dir = repo.path();
+    write(
+        dir,
+        "package.json",
+        r#"{"workspaces":["apps/*"],"scripts":{"root":"echo root"}}"#,
+    );
+    for n in 0..70 {
+        write(
+            dir,
+            &format!("apps/pkg{n:02}/deno.json"),
+            r#"{"tasks":{"check":"echo check"}}"#,
+        );
+    }
+    let found = tasks_in(&builtin_provider(), dir);
+    assert!(found.truncated);
+    assert_eq!(found.entries.len(), 65);
+    assert_eq!(commands(&found).first(), Some(&"npm run root"));
+}
+
+#[test]
+fn executable_local_gradle_wrapper_is_staged_without_running_or_following_links() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = repo();
+    let dir = repo.path();
+    let provider = builtin_provider();
+    write(dir, "build.gradle", "task hello { description = 'Demo' }");
+    let script = dir.join("gradlew");
+    write(dir, "gradlew", "#!/bin/sh\ntouch unexpected\n");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("executable");
+    let found = tasks_in(&provider, dir);
+    assert_eq!(commands(&found), ["./gradlew hello"]);
+    assert_eq!(
+        lookup(&provider, dir, "./gradlew hello").as_ref(),
+        found.entries.first()
+    );
+    assert!(lookup(&provider, dir, "gradle hello").is_some());
+    let ctx = zdeck_core::syntax::cursor_context("./gradlew ", 10);
+    assert!(
+        provider
+            .complete(&ctx, path_str(dir), &CancelToken::new())
+            .expect("complete wrapper")
+            .iter()
+            .any(|c| c.display == "hello")
+    );
+    assert!(!dir.join("unexpected").exists());
+    fs::rename(&script, dir.join("other")).expect("move");
+    symlink("other", script).expect("symlink");
+    assert_eq!(commands(&tasks_in(&provider, dir)), ["gradle hello"]);
+    assert!(lookup(&provider, dir, "./gradlew hello").is_none());
 }

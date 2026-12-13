@@ -20,7 +20,9 @@ use crate::CancelToken;
 use super::bindings;
 use super::capabilities::{AuditError, CapabilityPolicy, PluginAudit, audit_program};
 use super::host::{HostScope, PluginHost, dispatch_host_call};
-use super::iface::{ZDECK_INTERFACE, ZDECK_MODULE, from_morrow_candidates, to_morrow_context};
+use super::iface::{
+    ZDECK_INTERFACE, ZDECK_MODULE, from_morrow_candidates, has_unsafe_chars, to_morrow_context,
+};
 
 /// Default total instruction fuel per completion invocation.
 pub const DEFAULT_FUEL_LIMIT: u64 = 200_000;
@@ -140,6 +142,14 @@ pub struct PluginRunOutcome {
     pub slices: u64,
     /// Number of deferred host calls serviced during the run.
     pub host_calls: u64,
+}
+
+/// Undecoded result of one stepped `complete` call.
+struct RawRun {
+    rows: Vec<bindings::Candidate>,
+    stats: RunStats,
+    slices: u64,
+    host_calls: u64,
 }
 
 /// Failure modes when invoking a loaded plugin.
@@ -439,6 +449,13 @@ impl LoadedPlugin {
         self.audit.commands.as_deref()
     }
 
+    /// Validated `pub const TASK_PREFIX` words, if this plugin opts into
+    /// `Alt-T` project task discovery.
+    #[must_use]
+    pub fn task_prefix(&self) -> Option<&[String]> {
+        self.audit.task_prefix.as_deref()
+    }
+
     /// Returns `true` if this plugin should run for `command`.
     ///
     /// Plugins without `pub const COMMANDS` always match (`true`) for backward
@@ -475,6 +492,46 @@ impl LoadedPlugin {
         limits: &PluginLimits,
         cancel: &CancelToken,
     ) -> Result<PluginRunOutcome, PluginRunError> {
+        let raw = self.run_rows(context, cwd, host, policy, limits, cancel)?;
+        Ok(PluginRunOutcome {
+            candidates: from_morrow_candidates(raw.rows, limits.max_candidates),
+            stats: raw.stats,
+            slices: raw.slices,
+            host_calls: raw.host_calls,
+        })
+    }
+
+    /// Runs `complete(ctx)` like [`Self::run_complete`] but keeps the raw,
+    /// unescaped rows, including the X-Ray-only `script` field, for task
+    /// discovery. Unsafe or empty values are dropped and at most
+    /// `limits.max_candidates` rows are returned. The caller owns redaction.
+    pub(crate) fn run_task_rows(
+        &self,
+        context: &CursorContext,
+        cwd: &str,
+        host: &dyn PluginHost,
+        policy: &CapabilityPolicy,
+        limits: &PluginLimits,
+        cancel: &CancelToken,
+    ) -> Result<Vec<bindings::Candidate>, PluginRunError> {
+        let raw = self.run_rows(context, cwd, host, policy, limits, cancel)?;
+        Ok(raw
+            .rows
+            .into_iter()
+            .filter(|row| !row.value.is_empty() && !has_unsafe_chars(&row.value))
+            .take(limits.max_candidates)
+            .collect())
+    }
+
+    fn run_rows(
+        &self,
+        context: &CursorContext,
+        cwd: &str,
+        host: &dyn PluginHost,
+        policy: &CapabilityPolicy,
+        limits: &PluginLimits,
+        cancel: &CancelToken,
+    ) -> Result<RawRun, PluginRunError> {
         if cancel.is_cancelled() {
             return Err(PluginRunError::Cancelled);
         }
@@ -507,9 +564,8 @@ impl LoadedPlugin {
                 Step::Done(outcome) => {
                     let rows = bindings::decode_complete_return(&outcome.value)
                         .map_err(|err| PluginRunError::Decode(err.message))?;
-                    let candidates = from_morrow_candidates(rows, limits.max_candidates);
-                    return Ok(PluginRunOutcome {
-                        candidates,
+                    return Ok(RawRun {
+                        rows,
                         stats: outcome.stats,
                         slices,
                         host_calls,

@@ -19,6 +19,9 @@ pub record Candidate {
     description: Option<String>,
     kind: Kind,
     weight: Int = 0,
+    /// Literal script shown only in the task X-Ray when this candidate is a
+    /// `TASK_PREFIX` task. Never inserted, executed, or shown in the menu.
+    script: Option<String> = None,
 }
 
 /// The command line being completed.
@@ -53,3 +56,7 @@ expect pub const COMMANDS?: List<String>
 
 /// Project file names this plugin declares it may read via `read_project_file`.
 expect pub const READS?: List<String>
+
+/// Fixed command words (`COMMANDS` entry first) after which `complete` lists
+/// runnable project tasks for the `Alt-T` picker. Requires non-empty `READS`.
+expect pub const TASK_PREFIX?: List<String>

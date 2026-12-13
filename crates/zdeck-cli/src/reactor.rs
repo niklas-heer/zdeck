@@ -168,6 +168,13 @@ pub fn run_interactive(options: &Options) -> ExitCode {
     }
 }
 
+fn preferred_editor() -> Option<String> {
+    ["VISUAL", "EDITOR"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|value| !value.trim().is_empty())
+}
+
 fn run(options: &Options) -> io::Result<i32> {
     if !io::stdin().is_terminal() {
         return Err(io::Error::other(
@@ -228,12 +235,9 @@ fn run(options: &Options) -> io::Result<i32> {
 
     let (plugin_provider, repo_plugins) = build_plugins(&file_cfg, &tx)?;
     deck_config.plugins_enabled = plugin_provider.is_active();
-    deck_config.task_picker_enabled = plugin_provider.builtins().is_some();
-    if let Some(editor) = ["VISUAL", "EDITOR"]
-        .into_iter()
-        .filter_map(|key| std::env::var(key).ok())
-        .find(|value| !value.trim().is_empty())
-    {
+    deck_config.task_picker_enabled = plugin_provider.tasks_enabled();
+    deck_config.task_prefixes = plugin_provider.task_prefixes();
+    if let Some(editor) = preferred_editor() {
         deck_config.output_editor = editor;
     }
 
@@ -954,8 +958,10 @@ impl LoopHandler for Reactor {
                 Ok(None)
             }
             ReactorMsg::PluginReload(provider, status) => {
+                self.deck
+                    .set_task_providers(provider.tasks_enabled(), provider.task_prefixes());
                 self.pool.register(provider);
-                // Task discovery uses only the shared built-ins. Cancelling its
+                // Preserve an open picker’s snapshot. Cancelling its
                 // single reply during a user plugin reload would strand the picker.
                 if !self
                     .deck

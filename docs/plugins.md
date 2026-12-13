@@ -21,7 +21,7 @@ Seven project completers ship inside the `zdeck` binary and compile on demand, s
 | Command | Reads | Completes |
 | --- | --- | --- |
 | `mise` | `mise.toml`, `.mise.toml` | Tasks and descriptions for `mise run`, `mise r`, `mise tasks run`, and shorthand `mise <task>` |
-| `just` | `justfile`, `Justfile`, `.justfile` | Recipes and doc comments |
+| `just` | `justfile`, `Justfile`, `JustFile`, `.justfile` | Recipes and doc comments |
 | `make` | `GNUmakefile`, `Makefile`, `makefile` | Non-special targets and `##` descriptions |
 | `npm`, `pnpm`, `bun`, `yarn` | `package.json` | Scripts with the script command shown as the description |
 | `cargo` | `Cargo.toml` | `--bin`, `-p` / `--package`, and `--features` (including workspace members) |
@@ -30,13 +30,39 @@ Seven project completers ship inside the `zdeck` binary and compile on demand, s
 
 ### Search project tasks with `Alt-T` or `F3`
 
-The picker uses only the embedded mise, just, Make and package script completers. It skips user and repository plugins. When you change directories, a background check looks for task files so the status bar can suggest `Alt-T`. Opening the picker loads up to 512 commands. Filtering works locally.
+Type a command, description, package name or directory to filter up to 512 tasks. Press `Enter` to put the full command at the prompt. Press it again to run the command. Press `Esc` in the picker to keep your draft.
+
+The picker reads mise, just, Make and package scripts using the completers above. The following runners also support the picker, `Tab` completion and X-Ray. You can browse tasks without installing a runner. You need the relevant command on your path when you run one.
+
+| Example command | Project file | What zdeck reads |
+| --- | --- | --- |
+| `mask db seed` | `maskfile.md` or `Maskfile.md` | Nested command headings and fenced scripts. Add required arguments at the prompt. |
+| `xc verify` | `README.md` or `readme.md` | Direct children of the Tasks heading or a heading marked with `<!-- xc-heading -->` |
+| `task check` | `Taskfile.yml`, `Taskfile.yaml`, lowercase and `.dist` variants | Public tasks, local dependencies and commands |
+| `deno task dev` | `deno.json` or `deno.jsonc` | Tasks and local dependencies |
+| `cargo make verify` | `Makefile.toml` | Public, enabled tasks and local aliases |
+| `poe test` | `pyproject.toml` or `poe_tasks.toml` | Poe tasks and local references |
+| `uv run server` | `pyproject.toml` | Python entry points under `[project.scripts]` |
+| `poetry run server` | `pyproject.toml` | Entry points under `[tool.poetry.scripts]` |
+| `gradle report` | `build.gradle` or `build.gradle.kts` | Literal task declarations and recognizable external commands |
+
+The picker prefers an executable `./gradlew` in the current directory when it finds a local Gradle build file. It checks the wrapper’s file mode without running it. Python previews show the entry point. Gradle tasks supplied by plugins, computed names, external includes and template expansion can be missing. A preview only shows what zdeck can read statically. Review the project before running an unfamiliar task.
 
 Each runner uses its nearest task file within the project. For a Makefile one directory up, the picker prepares `make -C .. <target>`. For package scripts, the picker checks `packageManager` in the package and its workspace ancestors. Without a declaration, it looks for the nearest npm, pnpm, Yarn or Bun lockfile. It checks file names only and defaults to npm if the choice is unclear.
 
 The picker shares its 512 rows across runners so a large Makefile leaves room for scripts from other tools. The first step appears below the list. Select a task to see its source in the info panel. X-Ray checks literal commands, including simple local dependencies and npm hooks. A hidden step can still raise a warning.
 
-Press `Enter` to replace the draft or `Esc` to keep it. Review unfamiliar tasks before running them. The picker quotes task names, but a task can run any command its author put in the project file. Disabling built-ins also disables task discovery.
+### Workspace packages
+
+When you open the picker, zdeck looks for the nearest workspace declaration inside the repository. It reads `package.json` workspaces, `pnpm-workspace.yaml` packages, Cargo and uv workspace members, Deno workspaces and simple literal `include` lines in Gradle settings. A directory change alone never walks members.
+
+For example, if `packages/web` contains a build script and the workspace uses pnpm, the row shows `pnpm run build` under the package name. Selecting it prepares `(builtin cd -- ./packages/web && pnpm run build)`. The subshell keeps your current directory intact. Shell hooks can affect the environment inside it. In particular, Zsh can run directory change hooks there, while Bash runs its prompt hook at the next prompt.
+
+Patterns support `*`, `?`, character classes and `**`. Exclusions win. The scan skips symlinks, parent traversal, hidden directories, nested repositories and common dependency and build folders. It checks up to 128 patterns, six directory levels, 2,048 directory entries, 64 members and 4 MiB of member files. The picker reserves room for local tasks. Typing or recalling a generated command checks only its declared member.
+
+### Adding another runner
+
+A [Morrow task provider](task-providers.md) in your own plugin directory can opt in with `TASK_PREFIX`. Built-ins win when two providers suggest the same command. Repository plugins never participate in task discovery. You can disable the bundled parsers with `[plugins] builtins = false` and keep your own providers. Set `[plugins] enabled = false` to disable both.
 
 ### Project file confinement
 

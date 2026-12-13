@@ -33,6 +33,9 @@ pub record Candidate {
     description: Option<String>,
     kind: Kind,
     weight: Int = 0,
+    /// Literal script shown only in the task X-Ray when this candidate is a
+    /// `TASK_PREFIX` task. Never inserted, executed, or shown in the menu.
+    script: Option<String> = None,
 }
 
 /// The command line being completed.
@@ -67,14 +70,18 @@ expect pub const COMMANDS?: List<String>
 
 /// Project file names this plugin declares it may read via `read_project_file`.
 expect pub const READS?: List<String>
+
+/// Fixed command words (`COMMANDS` entry first) after which `complete` lists
+/// runnable project tasks for the `Alt-T` picker. Requires non-empty `READS`.
+expect pub const TASK_PREFIX?: List<String>
 "#;
 
 /// SHA-256 of [`CONTRACT_JSON`]; `morrow bindgen --check` reports when it changes.
 pub const CONTRACT_SHA256: &str =
-    "2191513a4545d966f826ec6720b86c9786a57546da9c89464abf357f3efd0ee1";
+    "e114b25f3c8d0144f1e1c6267c3d02a164166b71a437e435a0d0a94c6c0640d0";
 
 /// Canonical contract manifest, shared with the bindings for every other host language.
-pub const CONTRACT_JSON: &str = "{\"consts\":[{\"name\":\"COMMANDS\",\"optional\":true,\"type\":\"List<String>\"},{\"name\":\"READS\",\"optional\":true,\"type\":\"List<String>\"}],\"contract_version\":1,\"exports\":[{\"name\":\"complete\",\"signature\":\"(zdeck.Context) -> List<zdeck.Candidate>\",\"types\":{\"zdeck.Candidate\":\"record { value: String, description: Option<String>, kind: zdeck.Kind, weight: Int }\",\"zdeck.Context\":\"record { words: List<String>, current: String, cwd: String }\",\"zdeck.Kind\":\"enum { Subcommand, Flag, Branch, File, Directory, Value, Host }\"}}],\"externs\":[{\"name\":\"zdeck.git_branches\",\"signature\":\"(String) -> List<String>\",\"types\":{}},{\"name\":\"zdeck.git_remotes\",\"signature\":\"(String) -> List<String>\",\"types\":{}},{\"name\":\"zdeck.env\",\"signature\":\"(String) -> Option<String>\",\"types\":{}},{\"name\":\"zdeck.read_project_file\",\"signature\":\"(String) -> Option<String>\",\"types\":{}},{\"name\":\"zdeck.ssh_hosts\",\"signature\":\"() -> List<String>\",\"types\":{}}],\"interface\":\"zdeck\"}";
+pub const CONTRACT_JSON: &str = "{\"consts\":[{\"name\":\"COMMANDS\",\"optional\":true,\"type\":\"List<String>\"},{\"name\":\"READS\",\"optional\":true,\"type\":\"List<String>\"},{\"name\":\"TASK_PREFIX\",\"optional\":true,\"type\":\"List<String>\"}],\"contract_version\":1,\"exports\":[{\"name\":\"complete\",\"signature\":\"(zdeck.Context) -> List<zdeck.Candidate>\",\"types\":{\"zdeck.Candidate\":\"record { value: String, description: Option<String>, kind: zdeck.Kind, weight: Int, script: Option<String> }\",\"zdeck.Context\":\"record { words: List<String>, current: String, cwd: String }\",\"zdeck.Kind\":\"enum { Subcommand, Flag, Branch, File, Directory, Value, Host }\"}}],\"externs\":[{\"name\":\"zdeck.git_branches\",\"signature\":\"(String) -> List<String>\",\"types\":{}},{\"name\":\"zdeck.git_remotes\",\"signature\":\"(String) -> List<String>\",\"types\":{}},{\"name\":\"zdeck.env\",\"signature\":\"(String) -> Option<String>\",\"types\":{}},{\"name\":\"zdeck.read_project_file\",\"signature\":\"(String) -> Option<String>\",\"types\":{}},{\"name\":\"zdeck.ssh_hosts\",\"signature\":\"() -> List<String>\",\"types\":{}}],\"interface\":\"zdeck\"}";
 
 /// What a completion candidate inserts.
 ///
@@ -179,6 +186,11 @@ pub struct Candidate {
     pub kind: Kind,
     /// Morrow field `weight: Int`.
     pub weight: i64,
+    /// Literal script shown only in the task X-Ray when this candidate is a
+    /// `TASK_PREFIX` task. Never inserted, executed, or shown in the menu.
+    ///
+    /// Morrow field `script: Option<String>`.
+    pub script: ::std::option::Option<::std::string::String>,
 }
 
 impl ::morrow::IntoValue for Candidate {
@@ -192,6 +204,7 @@ impl ::morrow::IntoValue for Candidate {
                 ::morrow::IntoValue::into_value(self.description)?,
                 ::morrow::IntoValue::into_value(self.kind)?,
                 ::morrow::IntoValue::into_value(self.weight)?,
+                ::morrow::IntoValue::into_value(self.script)?,
             ],
         })
     }
@@ -211,10 +224,10 @@ impl ::morrow::FromValue for Candidate {
                 ::std::format!("expected record `zdeck.Candidate`, found `{type_name}`"),
             ));
         }
-        let [f0, f1, f2, f3] = fields.as_slice() else {
+        let [f0, f1, f2, f3, f4] = fields.as_slice() else {
             return ::std::result::Result::Err(::morrow::ValueConversionError::new(
                 ::std::format!(
-                    "record `zdeck.Candidate` expects 4 fields, found {}",
+                    "record `zdeck.Candidate` expects 5 fields, found {}",
                     fields.len()
                 ),
             ));
@@ -224,6 +237,7 @@ impl ::morrow::FromValue for Candidate {
             description: bindgen_from(f1, "field `zdeck.Candidate.description`")?,
             kind: bindgen_from(f2, "field `zdeck.Candidate.kind`")?,
             weight: bindgen_from(f3, "field `zdeck.Candidate.weight`")?,
+            script: bindgen_from(f4, "field `zdeck.Candidate.script`")?,
         })
     }
 }
@@ -674,7 +688,7 @@ const BINDGEN_EXPORTS: &[BindgenSignature] = &[BindgenSignature {
     types: &[
         (
             "zdeck.Candidate",
-            "record { value: String, description: Option<String>, kind: zdeck.Kind, weight: Int }",
+            "record { value: String, description: Option<String>, kind: zdeck.Kind, weight: Int, script: Option<String> }",
         ),
         (
             "zdeck.Context",
@@ -772,6 +786,7 @@ pub fn instantiate_deferred<S>(
 const BINDGEN_CONSTS: &[(&str, &str, bool)] = &[
     ("COMMANDS", "List<String>", true),
     ("READS", "List<String>", true),
+    ("TASK_PREFIX", "List<String>", true),
 ];
 
 /// Command names the host can use to route requests to this plugin.
@@ -799,6 +814,24 @@ pub fn reads(
     program: &::morrow::Program,
 ) -> ::std::option::Option<::std::vec::Vec<::std::string::String>> {
     let found = program.find_pub_const("READS")?;
+    let ::morrow::PublicConstValue::StringList(indices) = &found.value else {
+        return ::std::option::Option::None;
+    };
+    indices
+        .iter()
+        .map(|&index| program.string(index).map(::std::borrow::ToOwned::to_owned))
+        .collect::<::std::option::Option<_>>()
+}
+
+/// Fixed command words (`COMMANDS` entry first) after which `complete` lists
+/// runnable project tasks for the `Alt-T` picker. Requires non-empty `READS`.
+///
+/// Read `TASK_PREFIX` as `List<String>`. Returns `None` if it is absent or has the wrong type.
+#[must_use]
+pub fn task_prefix(
+    program: &::morrow::Program,
+) -> ::std::option::Option<::std::vec::Vec<::std::string::String>> {
+    let found = program.find_pub_const("TASK_PREFIX")?;
     let ::morrow::PublicConstValue::StringList(indices) = &found.value else {
         return ::std::option::Option::None;
     };

@@ -69,7 +69,7 @@ Bracketed paste always inserts text literally and never submits, even when it co
 | `Down`, `Ctrl-N` | Step newer in History Recall, enter completion menu, or move down in multiline buffer. |
 | `Ctrl-R` | Open multi-token fuzzy history search overlay. |
 | `Ctrl-T` | Open streaming fuzzy file picker overlay. |
-| `Alt-T`, `F3` | Search project tasks by command or description. |
+| `Alt-T`, `F3` | Search project tasks by command, description, package or path. |
 | `Alt-O`, `Ctrl-O` | Open last-command output token picker overlay (`Alt-o` or `Ctrl-O`, safe on macOS where Option-o types `ø`). |
 | `Alt-P` | Open repository plugin trust review overlay (or inspect plugin notices). |
 | `Alt-C` | Open Zoxide directory jump overlay. |

@@ -1,13 +1,11 @@
 //! Project task discovery for the `Alt-T` task picker.
 //!
-//! Runs only the embedded `mise`, `just`, `make`, and `package.json` built-in
-//! completers ([`super::builtins`]) against a synthetic "first task argument"
-//! cursor context, then turns each candidate into complete, literal shell
-//! input such as `just build` or `pnpm run 'build; rm -rf ~'`.
+//! Combines embedded Morrow completers, static manifest parsers and
+//! explicitly opted-in user task providers. Each stages literal shell input.
 //!
 //! Safety rules:
 //!
-//! - User and repository plugins never run, and no project command is executed.
+//! - Repository plugins never participate, and no project command is executed.
 //! - A built-in is compiled only when one of its manifests exists.
 //! - Each built-in only reads the manifests in the nearest directory holding one
 //!   of them, so a `GNUmakefile` in the repository root never shadows a
@@ -17,7 +15,68 @@
 //!   a task named `-rf` can never become an option.
 //! - Results are capped at [`MAX_PROJECT_TASKS`] and report truncation.
 
+pub(super) mod custom;
+pub(super) mod extra;
+mod gradle;
+mod markdown;
+mod python_cargo;
 mod scripts;
+mod structured;
+mod workspace;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Recipe {
+    args: Vec<String>,
+    description: Option<String>,
+    script: Option<String>,
+}
+
+/// Construct a single staged command. Only the runner supplies the prefix.
+fn recipe_task(prefix: &str, recipe: Recipe, source: &str) -> Option<ProjectTask> {
+    if recipe.args.is_empty() || recipe.args.len() > 16 {
+        return None;
+    }
+    let mut command = prefix.to_owned();
+    for arg in recipe.args {
+        if !valid_arg(&arg) {
+            return None;
+        }
+        command.push(' ');
+        command.push_str(&quote_literal_word(&arg)?);
+        if command.len() > 1024 {
+            return None;
+        }
+    }
+    let preview = recipe
+        .script
+        .as_deref()
+        .and_then(|body| scripts::render(source, &[body], false));
+    let description = recipe
+        .description
+        .map(|s| super::iface::sanitize_display(&s))
+        .filter(|s| {
+            !s.is_empty()
+                && !zdeck_core::output::sensitive_script(s)
+                && !preview
+                    .as_ref()
+                    .is_some_and(|p| p.script.contains(scripts::HIDDEN))
+        })
+        .map(|s| s.chars().take(240).collect());
+    Some(ProjectTask {
+        workspace: None,
+        command,
+        description,
+        preview,
+    })
+}
+
+fn valid_arg(arg: &str) -> bool {
+    !arg.trim().is_empty()
+        && !arg.starts_with('-')
+        && arg.len() <= 1024
+        && !arg.contains(['\u{2028}', '\u{2029}', '\u{2065}'])
+        && quote_literal_word(arg).is_some()
+}
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -91,7 +150,7 @@ const TASK_SOURCES: &[TaskSource] = &[
 /// Project tasks found for one working directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectTasks {
-    /// Runnable tasks in source order (mise, just, make, package scripts).
+    /// Runnable tasks in discovery order.
     pub entries: Vec<ProjectTask>,
     /// `true` when tasks were dropped to stay within [`MAX_PROJECT_TASKS`].
     pub truncated: bool,
@@ -100,10 +159,14 @@ pub struct ProjectTasks {
 /// Host view for one built-in that can read only the manifests in the nearest
 /// manifest directory and has no other capability.
 struct ScopedHost {
+    runner: Option<&'static str>,
     files: Vec<(&'static str, String)>,
 }
 
 impl PluginHost for ScopedHost {
+    fn lockfile_runner(&self, _dir: &str) -> Option<&'static str> {
+        self.runner
+    }
     fn git_branches(&self, _cwd: &str, _cancel: &CancelToken) -> Result<Vec<String>, HostError> {
         Err(HostError::new(String::from(
             "unavailable during task discovery",
@@ -134,8 +197,7 @@ impl PluginHost for ScopedHost {
 }
 
 impl BuiltinPlugins {
-    /// Discovers runnable project tasks for `cwd` with the `mise`, `just`,
-    /// `make`, and `package.json` built-ins.
+    /// Discovers runnable tasks for `cwd` without executing project code.
     ///
     /// # Errors
     ///
@@ -146,37 +208,29 @@ impl BuiltinPlugins {
         host: &dyn PluginHost,
         cancel: &CancelToken,
     ) -> Result<ProjectTasks, QueryError> {
-        let mut out = ProjectTasks::default();
-        let mut seen = BTreeSet::new();
+        let mut groups = vec![self.local_tasks(cwd, host, cancel)?];
+        groups.push(combine(workspace::discover(self, cwd, host, cancel, None)?));
+        if cancel.is_cancelled() {
+            return Err(QueryError::Cancelled);
+        }
+        Ok(combine(groups))
+    }
+
+    fn local_tasks(
+        &self,
+        cwd: &str,
+        host: &dyn PluginHost,
+        cancel: &CancelToken,
+    ) -> Result<ProjectTasks, QueryError> {
         let mut groups = Vec::new();
         for source in TASK_SOURCES {
             if cancel.is_cancelled() {
                 return Err(QueryError::Cancelled);
             }
-            let found = self.source_tasks(source, cwd, host, cancel, None)?;
-            out.truncated |= found.truncated;
-            let mut rows = found.entries;
-            rows.retain(|task| seen.insert(task.command.clone()));
-            groups.push(rows);
+            groups.push(self.source_tasks(source, cwd, host, cancel, None)?);
         }
-        // Share the cap across sources, giving unused space to larger
-        // groups. Keep the original runner order in the finished picker.
-        let mut remaining = MAX_PROJECT_TASKS;
-        let mut ordered: Vec<_> = groups.iter_mut().collect();
-        ordered.sort_by_key(|group| group.len());
-        let count = ordered.len();
-        for (i, group) in ordered.into_iter().enumerate() {
-            let quota = remaining
-                .checked_div(count.saturating_sub(i))
-                .unwrap_or_default();
-            if group.len() > quota {
-                group.truncate(quota);
-                out.truncated = true;
-            }
-            remaining = remaining.saturating_sub(group.len());
-        }
-        out.entries = groups.into_iter().flatten().collect();
-        Ok(out)
+        groups.extend(extra::groups(cwd, host, cancel, None)?);
+        Ok(combine(groups))
     }
 
     pub(super) fn preview_task(
@@ -186,6 +240,33 @@ impl BuiltinPlugins {
         host: &dyn PluginHost,
         cancel: &CancelToken,
     ) -> Result<Option<ProjectTask>, QueryError> {
+        if command.starts_with("(builtin cd -- ") {
+            if command.starts_with("(builtin cd -- ..")
+                && command.split_once(" && ").is_some_and(|(path, _)| {
+                    path.trim_start_matches("(builtin cd -- ")
+                        .split('/')
+                        .all(|c| c == "..")
+                })
+            {
+                return Ok(self
+                    .local_tasks(cwd, host, cancel)?
+                    .entries
+                    .into_iter()
+                    .find(|row| row.command == command));
+            }
+            let groups = workspace::discover(self, cwd, host, cancel, Some(command))?;
+            return Ok(groups
+                .into_iter()
+                .flat_map(|group| group.entries)
+                .find(|row| row.command == command));
+        }
+        if let Some(task) = extra::groups(cwd, host, cancel, Some(command))?
+            .into_iter()
+            .flat_map(|group| group.entries)
+            .next()
+        {
+            return Ok(Some(task));
+        }
         let Some((runner, _)) = command.split_once(' ') else {
             return Ok(None);
         };
@@ -244,7 +325,10 @@ impl BuiltinPlugins {
             })
             .take(if source.runner == Runner::Mise { 2 } else { 1 })
             .collect();
-        let scoped = ScopedHost { files };
+        let scoped = ScopedHost {
+            files,
+            runner: None,
+        };
         let prefix = match source.runner {
             Runner::Mise => String::from("mise run"),
             Runner::Just => String::from("just"),
@@ -285,12 +369,16 @@ impl BuiltinPlugins {
         for candidate in candidates.into_iter().take(MAX_PROJECT_TASKS) {
             // `display` holds the raw name; `value` is already escaped for insertion.
             let name = candidate.display;
-            if name.starts_with('-') {
+            if !valid_arg(&name) {
                 continue;
             }
             let Some(quoted) = quote_literal_word(&name) else {
                 continue;
             };
+            let command = format!("{prefix} {quoted}");
+            if command.len() > 1024 {
+                continue;
+            }
             let preview = scripts.preview(&name, depth);
             let description = candidate.description.filter(|text| {
                 !zdeck_core::output::sensitive_script(text)
@@ -300,13 +388,45 @@ impl BuiltinPlugins {
             });
             out.entries.push(ProjectTask {
                 workspace: None,
-                command: format!("{prefix} {quoted}"),
+                command,
                 preview,
                 description,
             });
         }
         Ok(out)
     }
+}
+
+/// Share a fixed result budget while preserving source and package order.
+pub(super) fn combine(sources: Vec<ProjectTasks>) -> ProjectTasks {
+    let mut out = ProjectTasks::default();
+    let mut seen = BTreeSet::new();
+    let mut groups = Vec::new();
+    for mut group in sources {
+        out.truncated |= group.truncated;
+        group.entries.retain(|row| seen.insert(row.command.clone()));
+        if !group.entries.is_empty() {
+            groups.push(group.entries);
+        }
+    }
+    // Share the cap across sources, giving unused space to larger
+    // groups. Keep the original runner order in the finished picker.
+    let mut remaining = MAX_PROJECT_TASKS;
+    let mut ordered: Vec<_> = groups.iter_mut().collect();
+    ordered.sort_by_key(|group| group.len());
+    let count = ordered.len();
+    for (i, group) in ordered.into_iter().enumerate() {
+        let quota = remaining
+            .checked_div(count.saturating_sub(i))
+            .unwrap_or_default();
+        if group.len() > quota {
+            group.truncate(quota);
+            out.truncated = true;
+        }
+        remaining = remaining.saturating_sub(group.len());
+    }
+    out.entries = groups.into_iter().flatten().collect();
+    out
 }
 
 /// Finds the nearest directory holding any of `reads`.
@@ -423,5 +543,11 @@ pub fn has_task_manifest(cwd: &str, host: &dyn PluginHost) -> bool {
                 .any(|source| source.builtin == spec.name)
         })
         .flat_map(|spec| spec.reads)
+        .chain(extra::SPECS.iter().flat_map(|s| s.files).filter(|file| {
+            !matches!(
+                **file,
+                "README.md" | "readme.md" | "pyproject.toml" | "build.gradle" | "build.gradle.kts"
+            )
+        }))
         .any(|name| host.project_file_depth(cwd, name, &cancel).is_some())
 }

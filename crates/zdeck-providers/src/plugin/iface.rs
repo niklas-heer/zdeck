@@ -94,7 +94,7 @@ pub fn from_morrow_candidates(
 
 /// Returns `true` if `text` contains ASCII/Unicode control characters or
 /// bidirectional/zero-width spoof characters.
-fn has_unsafe_chars(text: &str) -> bool {
+pub(crate) fn has_unsafe_chars(text: &str) -> bool {
     text.chars().any(is_unsafe_char)
 }
 

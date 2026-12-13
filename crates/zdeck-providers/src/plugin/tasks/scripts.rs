@@ -157,44 +157,52 @@ impl Scripts {
         if self.npm_hooks {
             self.collect(&format!("post{name}"), &mut seen, &mut steps);
         }
-        let mut lines = Vec::new();
-        let mut remaining = MAX_SCRIPT_BYTES;
-        let mut hidden_risk = None;
-        for body in steps {
-            let Some(left) = remaining.checked_sub(body.len()) else {
-                lines.push(String::from("[preview limit reached]"));
-                break;
-            };
-            remaining = left;
-            let start = lines.len();
-            lines.extend(
-                body.lines()
-                    .map(sanitize_display)
-                    .filter(|line| !line.is_empty()),
-            );
-            // Filter what the user would see as well as the raw source.
-            // A hidden character can split a credential key in the file.
-            if sensitive_script(body) || lines.iter().skip(start).any(|line| sensitive_script(line))
-            {
-                // Never send raw secrets or rule explanations (which can
-                // contain arguments) back to the UI. Retain severity only.
-                let risks =
-                    zdeck_core::xray::analyze_risk(body, &zdeck_core::ShellNames::default(), None);
-                hidden_risk = hidden_risk.max(zdeck_core::xray::highest_severity(&risks));
-                lines.truncate(start);
-                lines.push(HIDDEN.to_owned());
-            }
-        }
-        if seen.len() >= MAX_STEPS {
-            lines.push(String::from("[preview limit reached]"));
-        }
-        if lines.is_empty() {
-            return None;
-        }
-        Some(TaskPreview {
-            source: format!("{}{file}", "../".repeat(depth)),
-            hidden_risk,
-            script: lines.join("\n"),
-        })
+        render(
+            &format!("{}{file}", "../".repeat(depth)),
+            &steps,
+            seen.len() >= MAX_STEPS,
+        )
     }
+}
+
+/// All providers use the same redaction and preview limits.
+pub(super) fn render(source: &str, steps: &[&str], truncated: bool) -> Option<TaskPreview> {
+    let mut lines = Vec::new();
+    let mut remaining = MAX_SCRIPT_BYTES;
+    let mut hidden_risk = None;
+    for &body in steps {
+        let Some(left) = remaining.checked_sub(body.len()) else {
+            lines.push(String::from("[preview limit reached]"));
+            break;
+        };
+        remaining = left;
+        let start = lines.len();
+        lines.extend(
+            body.lines()
+                .map(sanitize_display)
+                .filter(|line| !line.is_empty()),
+        );
+        // Filter what the user would see as well as the raw source.
+        // A hidden character can split a credential key in the file.
+        if sensitive_script(body) || lines.iter().skip(start).any(|line| sensitive_script(line)) {
+            // Never send raw secrets or rule explanations (which can
+            // contain arguments) back to the UI. Retain severity only.
+            let risks =
+                zdeck_core::xray::analyze_risk(body, &zdeck_core::ShellNames::default(), None);
+            hidden_risk = hidden_risk.max(zdeck_core::xray::highest_severity(&risks));
+            lines.truncate(start);
+            lines.push(HIDDEN.to_owned());
+        }
+    }
+    if truncated {
+        lines.push(String::from("[preview limit reached]"));
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(TaskPreview {
+        source: sanitize_display(source),
+        hidden_risk,
+        script: lines.join("\n"),
+    })
 }

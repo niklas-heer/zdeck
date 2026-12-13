@@ -14,6 +14,12 @@ use crate::proto::{Effect, Mode, OverlayKind, PluginStatus, TrustDecision};
 const NO_PENDING_HINT: &str = "no repository plugins awaiting review";
 
 impl Deck {
+    /// Update task discovery for the next picker or typed command on plugin reload.
+    pub fn set_task_providers(&mut self, enabled: bool, prefixes: Vec<String>) {
+        self.config.task_picker_enabled = enabled;
+        self.config.task_prefixes = prefixes;
+    }
+
     /// Applies a plugin status snapshot from the host.
     ///
     /// An open `Trust` overlay is rebuilt (selection back on `Deny`) when the

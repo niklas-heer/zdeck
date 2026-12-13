@@ -56,7 +56,7 @@ pub const BUILTIN_SPECS: &[BuiltinSpec] = &[
     BuiltinSpec {
         name: "builtin_just",
         commands: &["just"],
-        reads: &["justfile", "Justfile", ".justfile"],
+        reads: &["justfile", "Justfile", "JustFile", ".justfile"],
         source: include_str!("../../plugins/just.mr"),
     },
     BuiltinSpec {
@@ -211,7 +211,7 @@ impl BuiltinPlugins {
         let Some(command) = command else {
             return Ok(Vec::new());
         };
-        let mut out = Vec::new();
+        let mut out = super::tasks::extra::complete(command, context, cwd, host, cancel)?;
         for idx in builtin_indices_for(command) {
             if cancel.is_cancelled() {
                 return Err(QueryError::Cancelled);

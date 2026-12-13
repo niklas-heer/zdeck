@@ -1047,7 +1047,7 @@ pub enum QueryData {
         cwd: String,
         task: Option<ProjectTask>,
     },
-    /// Commands from the built-in project task completers.
+    /// Commands from enabled task providers.
     ProjectTasks {
         /// Commands and descriptions in discovery order.
         entries: Vec<ProjectTask>,
@@ -1850,8 +1850,10 @@ pub struct DeckConfig {
     /// Whether sandboxed Morrow completer plugins are loaded and should be
     /// queried on completions.
     pub plugins_enabled: bool,
-    /// Whether project task discovery via the bundled completers is enabled.
+    /// Whether the host can supply project tasks.
     pub task_picker_enabled: bool,
+    /// Additional literal prefixes that trigger a task preview.
+    pub task_prefixes: Vec<String>,
     /// Preferred editor name for output actions, checked against a fixed allowlist.
     pub output_editor: String,
     /// Whether bounded in-memory capture of the last foreground command's output
@@ -1901,6 +1903,7 @@ impl Default for DeckConfig {
             abort_via_ctrl_c: false,
             plugins_enabled: false,
             task_picker_enabled: true,
+            task_prefixes: Vec::new(),
             output_editor: String::from("vim"),
             output_capture: true,
             output_capture_bytes: 131_072,

@@ -1,7 +1,7 @@
 /// Built-in zdeck completer for `just` recipes.
 ///
 /// Completes the first recipe argument of `just` from the nearest `justfile`,
-/// `Justfile`, or `.justfile`. A recipe's description is its preceding `#` doc
+/// `Justfile`, `JustFile`, or `.justfile`. A recipe's description is its preceding `#` doc
 /// comment or `[doc(...)]` attribute, falling back to its parameter list. Private
 /// recipes (`_name` or `[private]`) are hidden; aliases are offered too.
 
@@ -10,7 +10,7 @@ import std.text
 
 pub const COMMANDS: List<String> = ["just"]
 
-pub const READS: List<String> = ["justfile", "Justfile", ".justfile"]
+pub const READS: List<String> = ["justfile", "Justfile", "JustFile", ".justfile"]
 
 /// Flags whose next word is a value, not a recipe.
 const VALUE_FLAGS: List<String> = ["-f", "--justfile", "-d", "--working-directory", "-c", "--command", "--set", "--shell", "--shell-arg", "--color", "--chooser", "--dotenv-filename", "--dotenv-path", "--list-heading", "--list-prefix", "--dump-format"]

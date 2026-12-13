@@ -199,7 +199,7 @@ The `decisions/` directory holds the accepted architecture and tooling decisions
 - Rendering the inline UI through a custom `DeckBackend`.
 - Using dedicated OS threads without an async runtime.
 - Supporting tiered Bash 3.2 to 5.3 through one unified `eval` submit path.
-- Shipping zero-config built-in project completers as embedded Morrow plugins with confined file reads.
+- Shipping embedded Morrow completers and [static task parsers](../decisions/2026-12-13_174052161_discover-declared-workspace-tasks-without-invoking-runners.md) with confined file reads.
 - Keeping live command X-Ray strictly advisory so `Enter` is never blocked.
 - Gating `.zdeck/plugins/*.mr` repository plugins behind hash-pinned, non-modal trust review.
 - Enriching command completions and the info panel from non-executing local sources (`apropos`/`whatis`, local `tldr`, live `$PATH` provenance, and shell builtin summaries).
