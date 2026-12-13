@@ -23,17 +23,18 @@
   <img src="docs/assets/demo.gif" alt="In Zsh, Alt-T reveals a cleanup warning and a build task. After make check fails, Alt-O and Ctrl-E prepare nvim at the Rust error. Ctrl-R finds the failed command again." width="90%">
 </p>
 
-**[Install zdeck](#install-and-quickstart)** and run `zdeck`. The current source follows your Bash or Zsh login shell. It also works when only one of them is installed. On older releases, use `zdeck --shell auto`.
+**[Install zdeck](#install-and-quickstart)** and run `zdeck`. zdeck 0.5 follows your Bash or Zsh login shell. It also works when only one of them is installed. On older releases, use `zdeck --shell auto`.
 
 On your first launch, [guided setup](docs/configuration.md#guided-setup) helps you choose a shell, theme, status bar and history preferences. **Press P to try your prompt before saving.** Pick a sample task, see a test fail and find the line that broke. Practice commands never run. Press **F5** to return to setup or **Esc** from setup to start with defaults. Run **`zdeck setup`** to revisit your choices.
 
-**Press `F4` or `Alt-K` to find an action.** Try `tasks`, `failed` or `status bar`. Run `zdeck tour` to practice on sample data. [Build from source](#from-source-cargo) for the latest features.
+**Press `F4` or `Alt-K` to find an action.** Try `tasks`, `failed` or `status bar`. Type [`next`](docs/keybindings.md#suggested-commands) to see what you can do in this directory. Run `zdeck tour` to practice on sample data.
 
 ## Try it in a minute
 
 1. Type `tar -` and press `Tab`. Browse flags and examples. Press `Ctrl-C` to clear the line.
 2. Run `false`. Press `F4`, type `failed` and press `Enter`. Pick the command with `Enter` to edit it. Press `Ctrl-C` to cancel.
-3. Change directories. Start typing a command, press `Alt-C` and jump back. Your draft comes with you.
+3. In a Git repository, press `F4`, type `next` and press `Enter`. If you have staged changes, select `git diff --staged`. Press `Enter` to review the command, then `Ctrl-C` to clear it.
+4. Change directories. Start typing a command, press `Alt-C` and jump back. Your draft comes with you.
 
 To search runs after a restart, turn on **Save history** under **Behavior** in `zdeck settings`. [Local history](docs/configuration.md#local-history) starts off. Shell history and Atuin have their own settings.
 
@@ -47,7 +48,7 @@ When you run a command, your shell takes over. Pipelines, job control and full-s
 
 ## Measured performance
 
-These measurements come from the v0.4 release binary on Linux `x86_64` with Morrow 0.8. The current source uses Morrow 1.0.
+These measurements come from the v0.4 release binary on Linux `x86_64` with Morrow 0.8. zdeck 0.5 uses Morrow 1.0.
 
 | Metric | zdeck v0.4 | Notes |
 | --- | ---: | --- |
@@ -130,6 +131,8 @@ Use `Alt-T` to see what a project offers, or press `Tab` after a runner such as 
 In a monorepo, search for `web build` to narrow the list to a package and task. Press `Enter` to review the full command, including the directory change. Running it leaves your shell in the original directory. See [supported task files and workspaces](docs/plugins.md#search-project-tasks-with-alt-t-or-f3) or [add a runner in Morrow](docs/task-providers.md).
 
 ### Embedded Morrow plugins
+
+**Upgrading to 0.5?** zdeck recompiles `.mr` plugins automatically. [Rebuild precompiled `.mrb` plugins](docs/task-providers.md) against the new interface.
 
 `zdeck` embeds [Morrow](https://github.com/morrow-lang/morrow) (`v1.0.0`), a tiny zero-dependency bytecode VM, and ships seven built-in project completers that compile lazily on first use with zero startup overhead:
 

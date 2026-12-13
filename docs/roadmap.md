@@ -6,7 +6,7 @@ On a fresh machine, you should get a useful prompt, completions, history search 
 
 Optional tools should improve the same experience. For example, `Ctrl-R` should open one history search with the same filters and shortcuts whether or not you use Atuin.
 
-## First install priorities in the current source
+## First install priorities in 0.5
 
 | Priority | What works | How to test it |
 | --- | --- | --- |
@@ -24,7 +24,7 @@ Run the same exercise in Bash and Zsh with no zdeck config, custom startup files
 
 Give someone an unfamiliar project with a broken build. Can they find the task, understand what it runs and open the failing line? Watch where they pause and use the first missed shortcut to improve the tour or hint.
 
-## Implemented on main
+## Included in 0.5
 
 | Priority | What you can do | How to try it |
 | --- | --- | --- |
@@ -35,6 +35,7 @@ Give someone an unfamiliar project with a broken build. Can they find the task, 
 | 5 | Practice without running commands | Run `zdeck tour` or [watch the recorded session](assets/demo.gif). |
 | 6 | Develop a completer locally | [Preview a Morrow 1.0 plugin](plugins.md#preview-completions-with-plugins-try) with a mock host and inspect the line it would insert. [Add your runner](task-providers.md) to the task picker. |
 | 7 | See which shell and project you’re in | Press `F2`, then `Tab` to preview a bottom bar. [Add a Morrow widget or Starship](status-bar.md). |
+| 8 | [Choose the next command](keybindings.md#suggested-commands) | Press `F4` and search for `next`. Review a correction or inspect staged changes. |
 
 ## Project task performance and preview limits
 
