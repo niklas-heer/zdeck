@@ -1,11 +1,9 @@
-<p align="center">
-  <img src="docs/assets/header.png" alt="zdeck - A flight deck for Zsh" width="100%">
-</p>
+<h1 align="center">zdeck</h1>
 
 <p align="center">
-  <strong>A fast inline IDE interface for your real Zsh or Bash session.</strong><br>
-  Keep your <code>.zshrc</code> or <code>.bashrc</code>, aliases, functions, hooks, and full-screen terminal apps.<br>
-  Find a task, check what it runs and jump to a failing line. Keep your Zsh or Bash setup.
+  <strong>One install for a great Bash or Zsh experience.</strong><br>
+  Get completions, searchable history, project tasks and a customizable prompt in one place.<br>
+  Keep your shell, aliases, functions and startup files.
 </p>
 
 <p align="center">
@@ -25,13 +23,17 @@
   <img src="docs/assets/demo.gif" alt="In Zsh, Alt-T reveals a cleanup warning and a build task. After make check fails, Alt-O and Ctrl-E prepare nvim at the Rust error. Ctrl-R finds the failed command again." width="90%">
 </p>
 
-**Try it in a sample project.** Run `zdeck tour` to practice the shortcuts. The tour uses sample data and never starts a shell. Press `Ctrl-C` to leave at any time.
+**[Install zdeck](#install-and-quickstart)** and run `zdeck --shell auto` to follow your Bash or Zsh login shell. You can also choose `zdeck --shell bash` or `zdeck --shell zsh` explicitly. Plain `zdeck` defaults to Zsh.
 
-The tour and task previews are available [from source](#from-source-cargo).
+Try `Ctrl-T` to find a file or `Ctrl-R` to search history. The [source build](#from-source-cargo) includes the tour, task previews and programmable status bar. Run `zdeck tour` to practice on sample data without running any commands.
 
 ## Why zdeck
 
-`zdeck` runs Zsh or Bash inside a persistent pseudo-terminal (PTY) and draws a compact interactive prompt at the bottom of your terminal. While you edit a command, `zdeck` owns the prompt. Once you press `Enter`, `zdeck` steps aside and hands the raw terminal to your shell. Full-screen tools like `vim`, `btop`, `less`, and `ssh` behave as before, along with pipelines and job control.
+On a fresh machine, you can start using zdeck without editing `.bashrc` or `.zshrc`. Get suggestions as you type, check what a flag does and search for the command you ran earlier. Pick a theme with `F2`.
+
+In a new project, press `Alt-T` to see what you can run. If a test fails, `Alt-O` lets you pick a source location from its output. You can do all of this without installing a plugin manager or a separate history or prompt tool.
+
+When you run a command, your shell takes over. Pipelines, job control and full-screen programs like `vim` and `less` work as usual. If you already use [other shell tools](#ecosystem-integrations), zdeck can use them too.
 
 ## Measured performance
 
@@ -224,7 +226,9 @@ Run `zdeck doctor --shell bash` to inspect your installed Bash version, active t
 
 ### Ecosystem integrations
 
-`zdeck` needs only `zsh` or `bash` on your `PATH`. Optional tools turn on automatically when present:
+Start with Bash or Zsh. zdeck includes its own prompt, editor, fuzzy file search and Morrow runtime. You’ll still need the tools that run your project’s commands. For example, zdeck can show a Makefile target before you install Make.
+
+These integrations add to the built-in features. Today, the `Alt-C` directory picker requires Zoxide. Starship runs only if you [enable it](docs/status-bar.md#use-starship-with-morrow).
 
 | Tool | Required | What it adds |
 | --- | --- | --- |
@@ -233,7 +237,8 @@ Run `zdeck doctor --shell bash` to inspect your installed Bash version, active t
 | `apropos` / `tldr` | Optional | Disk-cached OS man-page summaries (`whatis`) and local `tldr`/`tealdeer` examples for thousands of installed commands |
 | Cobra CLIs | Optional | Binary-inspected, trust-checked `__complete` completions on explicit `Tab` |
 | `atuin` | Optional | Cross-session history search (`Ctrl-R`), recall enrichment (`Up`), relative ages, and cwd-aware ghost text |
-| `zoxide` | Optional | Frecency-ranked directory completions for `cd` and the `Alt-C` overlay |
+| `zoxide` | Optional | Directory suggestions for `cd` and `Alt-C` jumps ranked by how often and recently you visited |
+| `starship` | Optional | Show the first visible line of your Starship prompt in the status bar |
 | `git` | Optional | Branch, dirty count, ahead/behind badges (`core.fsmonitor=false`), and fast `.gitignore`-aware `Ctrl-T` file walks |
 | Omarchy | Optional | Automatic palette sync from `colors.toml` with live inotify reload on theme switches |
 
@@ -270,7 +275,7 @@ In a NixOS flake, add `inputs.zdeck.url = "github:niklas-heer/zdeck";` and use `
 
 ### From source (Cargo)
 
-You need `zsh` and a stable Rust toolchain (pinned in [rust-toolchain.toml](rust-toolchain.toml)).
+Use Bash or Zsh and the [pinned Rust toolchain](rust-toolchain.toml).
 
 ```sh
 # Install zdeck into ~/.cargo/bin
@@ -279,8 +284,8 @@ cargo install --path crates/zdeck-cli
 # Practice the shortcuts on sample data
 zdeck tour
 
-# Start zdeck in your current terminal
-zdeck
+# Follow your Bash or Zsh login shell
+zdeck --shell auto
 
 # Open the interactive settings UI with live theme preview
 zdeck settings
@@ -333,7 +338,7 @@ Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](h
 | `Alt-T`, `F3` | Search project tasks and press `Enter` to edit the selected command |
 | `Alt-O`, `Ctrl-O` | Pick from the last output. `Enter` inserts quoted tokens. `Ctrl-E` prepares an editor or Git command |
 | `Alt-P` | Open non-modal repository plugin trust review (or view plugin notices) |
-| `Alt-C` | Open interactive directory jump (preserves your draft line) |
+| `Alt-C` | Jump to a directory with Zoxide and keep your draft |
 | `Alt-.` | Insert the last argument from recent history (press repeatedly to cycle older commands) |
 | `F1` | Show or hide the contextual info panel |
 | `F2` | Open live theme switcher (`Up`/`Down` preview, `Enter` saves, `Esc` reverts) |

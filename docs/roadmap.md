@@ -1,6 +1,27 @@
 # zdeck roadmap
 
-The first minute in an unfamiliar project should answer three questions. What can I run? What will it do? If it fails, where do I look?
+Our goal is for zdeck to be the first and last thing you need to install for a great Bash or Zsh experience.
+
+On a fresh machine, you should get a useful prompt, completions, history search and directory navigation right away. If you’ve spent years tuning your shell, your aliases and functions should still work. Either way, you should be able to start without editing a startup file.
+
+Optional tools should improve the same experience. For example, `Ctrl-R` should open one history search with the same filters and shortcuts whether or not you use Atuin.
+
+## Priorities for the next release
+
+These are proposed changes. Test each one with only zdeck, a shell and standard system utilities.
+
+| Priority | What to improve | How to tell it works |
+| --- | --- | --- |
+| 1 | Start in the right shell | On a machine with only Bash, plain `zdeck` starts Bash. Test the same with Zsh. Respect explicit choices and preserve existing setups. Today the default is Zsh and `--shell auto` follows `$SHELL`. |
+| 2 | Make `Alt-C` useful without Zoxide | Visit two directories, then jump back by typing part of a name. Keep the draft intact. Let Zoxide add results when available. |
+| 3 | Recall failed commands after a restart | Today `@here @failed` works within a session. Offer local history with directory and exit status across sessions without requiring Atuin. Give users control over what gets saved, excluded and deleted. |
+| 4 | Improve built-in completions and help | Type `tar -`, complete a flag and see a matching example without installing a completion engine. Use Carapace and local manuals to expand coverage when present. |
+
+## How to test a fresh install
+
+Run the same exercise in Bash and Zsh with no zdeck config, custom startup files or optional integrations. Repeat it with the user’s existing shell setup. Check that each shortcut still does the same job and that each result appears only once.
+
+Give someone an unfamiliar project with a broken build. Can they find the task, understand what it runs and open the failing line? Watch where they pause and use the first missed shortcut to improve the tour or hint.
 
 ## Implemented on main
 
@@ -14,8 +35,7 @@ The first minute in an unfamiliar project should answer three questions. What ca
 | 6 | Develop a completer locally | [Preview a Morrow 1.0 plugin](plugins.md#preview-completions-with-plugins-try) with a mock host and inspect the line it would insert. [Add your runner](task-providers.md) to the task picker. |
 | 7 | See which shell and project you’re in | Press `F2`, then `Tab` to preview a bottom bar. [Add a Morrow widget or Starship](status-bar.md). |
 
-## Recommended next steps
+## Project task follow-ups
 
-1. **Check the first minute with new users.** Give someone an unfamiliar project with a broken build. Watch where they pause between opening the picker and preparing the editor. Use the first missed shortcut to improve the tour or hint.
-2. **Measure discovery on large projects.** Track time to the first task list on a cold and warm cache. Include a large monorepo and a fast directory change. Keep measuring typing latency during the scan.
-3. **Show where a preview stops.** Point to the source file when X-Ray skips an import, generated step or unresolved dependency. Keep [task previews advisory](architecture.md#task-previews).
+- **Measure discovery on large projects.** Track time to the first task list on a cold and warm cache. Include a large monorepo and a fast directory change. Keep measuring typing latency during the scan.
+- **Show where a preview stops.** Point to the source file when X-Ray skips an import, generated step or unresolved dependency. Keep [task previews advisory](architecture.md#task-previews).
