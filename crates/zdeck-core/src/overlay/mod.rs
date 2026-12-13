@@ -462,7 +462,7 @@ impl OverlayState {
         self.truncated = truncated;
         self.empty_hint = tasks
             .is_empty()
-            .then(|| "No tasks found in mise, just, make or package.json".into());
+            .then(|| "No project tasks found here · try another directory".into());
         self.tasks = tasks.into_iter().map(TaskRow::from).collect();
         self.refresh_from(anchor);
     }

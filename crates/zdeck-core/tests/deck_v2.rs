@@ -926,6 +926,44 @@ fn deploy_task() -> zdeck_core::ProjectTask {
 }
 
 #[test]
+fn incomplete_task_points_to_its_source_before_and_after_selection() {
+    let mut h = H::boot(DeckConfig {
+        show_info_panel: true,
+        ..base_config()
+    });
+    let generation = queries(&h.stdin(b"\x1bt"))[0].0;
+    let mut task = deploy_task();
+    task.preview
+        .as_mut()
+        .unwrap()
+        .script
+        .push_str("\n[preview incomplete: imports skipped]");
+    h.reply(
+        generation,
+        SourceId::Plugin,
+        QueryData::ProjectTasks {
+            entries: vec![task],
+            truncated: false,
+        },
+    );
+    let DrawerView::Overlay(view) = &h.deck.view().drawer else {
+        panic!("expected tasks")
+    };
+    let footer = view.footer_hint.as_deref().unwrap();
+    assert!(footer.contains("Partial · mise.toml · imports skipped"));
+    assert_eq!(
+        h.deck.view().status.risk,
+        Some(zdeck_core::RiskSeverity::Danger)
+    );
+    assert_eq!(submits(&h.stdin(ENTER)), Vec::<String>::new());
+    let DrawerView::InfoOnly(info) = &h.deck.view().drawer else {
+        panic!("expected preview")
+    };
+    assert!(info.title.starts_with("Partial · mise.toml"));
+    assert!(info.summary.contains("imports skipped"));
+}
+
+#[test]
 fn task_xray_scans_past_the_description_and_only_stages_the_runner() {
     let mut h = H::boot(DeckConfig {
         show_info_panel: true,

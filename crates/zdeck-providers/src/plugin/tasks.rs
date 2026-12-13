@@ -29,6 +29,7 @@ struct Recipe {
     args: Vec<String>,
     description: Option<String>,
     script: Option<String>,
+    stops: scripts::PreviewStops,
 }
 
 /// Construct a single staged command. Only the runner supplies the prefix.
@@ -47,10 +48,8 @@ fn recipe_task(prefix: &str, recipe: Recipe, source: &str) -> Option<ProjectTask
             return None;
         }
     }
-    let preview = recipe
-        .script
-        .as_deref()
-        .and_then(|body| scripts::render(source, &[body], false));
+    let steps: Vec<&str> = recipe.script.as_deref().into_iter().collect();
+    let preview = scripts::render(source, &steps, recipe.stops);
     let description = recipe
         .description
         .map(|s| super::iface::sanitize_display(&s))

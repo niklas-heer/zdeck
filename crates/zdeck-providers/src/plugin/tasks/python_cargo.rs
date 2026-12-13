@@ -23,20 +23,19 @@ use std::collections::BTreeSet;
 use toml::{Table, Value};
 
 use super::Recipe;
+use super::scripts::{PreviewStops, contains_pair};
 
 /// Maximum literal steps collected for one recipe.
 const MAX_STEPS: usize = 32;
 /// Maximum nesting of references, aliases, `extend` chains, and inline tasks.
 const MAX_DEPTH: usize = 16;
-/// Marker appended when a step was dropped because a bound was reached.
-const TRUNCATED: &str = "# [steps truncated]";
 
 /// Steps collected while walking one recipe.
 #[derive(Default)]
 struct Walk<'a> {
     seen: BTreeSet<&'a str>,
     steps: Vec<String>,
-    truncated: bool,
+    stops: PreviewStops,
 }
 
 impl<'a> Walk<'a> {
@@ -45,7 +44,7 @@ impl<'a> Walk<'a> {
             return;
         }
         if self.steps.len() >= MAX_STEPS {
-            self.truncated = true;
+            self.stops.mark(PreviewStops::TRUNCATED);
             return;
         }
         self.steps.push(step.trim_end().to_owned());
@@ -55,17 +54,17 @@ impl<'a> Walk<'a> {
     /// bound was reached, so callers stop without re-expanding it.
     fn enter(&mut self, name: &'a str, depth: usize) -> bool {
         if depth > MAX_DEPTH || self.seen.len() >= MAX_STEPS {
-            self.truncated = true;
+            self.stops.mark(PreviewStops::TRUNCATED);
             return false;
         }
         self.seen.insert(name)
     }
 
-    fn finish(mut self) -> Option<String> {
-        if self.truncated {
-            self.steps.push(TRUNCATED.to_owned());
-        }
-        (!self.steps.is_empty()).then(|| self.steps.join("\n"))
+    fn finish(self) -> (Option<String>, PreviewStops) {
+        (
+            (!self.steps.is_empty()).then(|| self.steps.join("\n")),
+            self.stops,
+        )
     }
 }
 
@@ -109,6 +108,7 @@ pub(super) fn cargo_make(text: &str) -> Vec<Recipe> {
     let Some(tasks) = doc.get("tasks").and_then(Value::as_table) else {
         return Vec::new();
     };
+    let file_includes = doc.contains_key("extend");
     let make = CargoMake { tasks };
     tasks
         .iter()
@@ -116,11 +116,16 @@ pub(super) fn cargo_make(text: &str) -> Vec<Recipe> {
         .take(super::MAX_PROJECT_TASKS.saturating_add(1))
         .map(|(name, _)| {
             let mut walk = Walk::default();
+            if file_includes {
+                walk.stops.mark(PreviewStops::INCLUDES);
+            }
             make.expand(name, &mut walk, 0);
+            let (script, stops) = walk.finish();
             Recipe {
                 args: vec![name.clone()],
                 description: make.description(name),
-                script: walk.finish(),
+                script,
+                stops,
             }
         })
         .collect()
@@ -168,12 +173,40 @@ impl<'a> CargoMake<'a> {
         None
     }
 
+    fn has_unresolved_extend(&self, name: &str) -> bool {
+        let mut current = name;
+        for _ in 0..=MAX_DEPTH {
+            let Some(task) = self.tasks.get(current).and_then(Value::as_table) else {
+                return true;
+            };
+            let Some(parent) = task.get("extend").and_then(Value::as_str) else {
+                return false;
+            };
+            if parent == name {
+                return false;
+            }
+            if !self.tasks.contains_key(parent) {
+                return true;
+            }
+            current = parent;
+        }
+        false
+    }
+
     fn expand(&self, name: &str, walk: &mut Walk<'a>, depth: usize) {
         let Some((key, _)) = self.tasks.get_key_value(name) else {
+            walk.stops.mark(PreviewStops::UNRESOLVED);
             return;
         };
         if is_true(self.field(name, "disabled")) || !walk.enter(key, depth) {
             return;
+        }
+        if self.has_unresolved_extend(name) {
+            walk.stops.mark(PreviewStops::UNRESOLVED);
+        }
+        if self.field(name, "condition").is_some() || self.field(name, "condition_script").is_some()
+        {
+            walk.stops.mark(PreviewStops::RUNNER_EXPANSION);
         }
         let next = depth.saturating_add(1);
         if let Some(alias) = self.alias(name) {
@@ -186,8 +219,14 @@ impl<'a> CargoMake<'a> {
             }
         }
         if let Some(command) = self.field(name, "command").and_then(Value::as_str) {
+            if has_cargo_make_expansion(command, true) {
+                walk.stops.mark(PreviewStops::RUNNER_EXPANSION);
+            }
             let mut line = command.to_owned();
             for arg in self.field(name, "args").map_or_else(Vec::new, strings) {
+                if has_cargo_make_expansion(arg, true) {
+                    walk.stops.mark(PreviewStops::RUNNER_EXPANSION);
+                }
                 line.push(' ');
                 line.push_str(&display_arg(arg));
             }
@@ -202,15 +241,22 @@ impl<'a> CargoMake<'a> {
 
     fn dependency(&self, dep: &Value, walk: &mut Walk<'a>, depth: usize) {
         if let Some(name) = dep.as_str() {
+            if has_cargo_make_expansion(name, true) {
+                walk.stops.mark(PreviewStops::RUNNER_EXPANSION);
+            }
             self.expand(name, walk, depth);
             return;
         }
         let Some(name) = dep.get("name").and_then(Value::as_str) else {
+            walk.stops.mark(PreviewStops::UNRESOLVED);
             return;
         };
         match dep.get("path").and_then(Value::as_str) {
             // Another makefile or directory: name it, never read it.
-            Some(path) => walk.push(&format!("# dependency: {name} ({path})")),
+            Some(path) => {
+                walk.stops.mark(PreviewStops::INCLUDES);
+                walk.push(&format!("# dependency: {name} ({path})"));
+            }
             None => self.expand(name, walk, depth),
         }
     }
@@ -219,37 +265,61 @@ impl<'a> CargoMake<'a> {
         if let Some(name) = run.as_str() {
             self.expand(name, walk, depth);
         } else if let Some(names) = run.get("name") {
-            for name in strings(names) {
+            let list = strings(names);
+            if list.is_empty() {
+                walk.stops.mark(PreviewStops::UNRESOLVED);
+            }
+            for name in list {
                 self.expand(name, walk, depth);
             }
         } else if let Some(candidates) = run.as_array() {
             // Conditional routing: only the first matching entry runs, which
             // depends on the environment. List the candidates literally.
+            walk.stops.mark(PreviewStops::RUNNER_EXPANSION);
             let names: Vec<&str> = candidates
                 .iter()
                 .filter_map(|entry| entry.get("name").and_then(Value::as_str))
                 .collect();
-            if !names.is_empty() {
+            if names.is_empty() {
+                walk.stops.mark(PreviewStops::UNRESOLVED);
+            } else {
                 walk.push(&format!("# run_task (first match): {}", names.join(", ")));
             }
+        } else {
+            walk.stops.mark(PreviewStops::UNRESOLVED);
         }
     }
+}
+
+fn has_cargo_make_expansion(text: &str, include_dollar_var: bool) -> bool {
+    contains_pair(text, "%{", "}")
+        || contains_pair(text, "@{", "}")
+        || (include_dollar_var && contains_pair(text, "${", "}"))
 }
 
 fn push_script(script: &Value, walk: &mut Walk<'_>) {
     if let Some(table) = script.as_table() {
         if let Some(file) = table.get("file").and_then(Value::as_str) {
+            walk.stops.mark(PreviewStops::INCLUDES);
             walk.push(&format!("# script file: {file}"));
             return;
         }
         for part in ["pre", "main", "post"] {
             if let Some(value) = table.get(part) {
-                walk.push(&strings(value).join("\n"));
+                let text = strings(value).join("\n");
+                if has_cargo_make_expansion(&text, false) {
+                    walk.stops.mark(PreviewStops::RUNNER_EXPANSION);
+                }
+                walk.push(&text);
             }
         }
         return;
     }
-    walk.push(&strings(script).join("\n"));
+    let text = strings(script).join("\n");
+    if has_cargo_make_expansion(&text, false) {
+        walk.stops.mark(PreviewStops::RUNNER_EXPANSION);
+    }
+    walk.push(&text);
 }
 
 // ---------------------------------------------------------------------------
@@ -282,6 +352,7 @@ pub(super) fn poe(text: &str) -> Vec<Recipe> {
     let Some(tasks) = root.get("tasks").and_then(Value::as_table) else {
         return Vec::new();
     };
+    let file_includes = root.contains_key("include") || root.contains_key("include_script");
     let option =
         |key: &str, default: &'static str| root.get(key).and_then(Value::as_str).unwrap_or(default);
     let poe = Poe {
@@ -295,11 +366,16 @@ pub(super) fn poe(text: &str) -> Vec<Recipe> {
         .take(super::MAX_PROJECT_TASKS.saturating_add(1))
         .map(|(name, task)| {
             let mut walk = Walk::default();
+            if file_includes {
+                walk.stops.mark(PreviewStops::INCLUDES);
+            }
             poe.expand(name, &mut walk, 0);
+            let (script, stops) = walk.finish();
             Recipe {
                 args: vec![name.clone()],
                 description: task.get("help").and_then(Value::as_str).map(str::to_owned),
-                script: walk.finish(),
+                script,
+                stops,
             }
         })
         .collect()
@@ -315,6 +391,7 @@ impl<'a> Poe<'a> {
     fn expand(&self, invocation: &str, walk: &mut Walk<'a>, depth: usize) {
         let Some((key, task)) = invoked(invocation).and_then(|name| self.tasks.get_key_value(name))
         else {
+            walk.stops.mark(PreviewStops::UNRESOLVED);
             return;
         };
         if walk.enter(key, depth) {
@@ -326,7 +403,7 @@ impl<'a> Poe<'a> {
     /// for items inside a sequence or parallel group.
     fn task(&self, task: &'a Value, item_type: Option<&str>, walk: &mut Walk<'a>, depth: usize) {
         if depth > MAX_DEPTH {
-            walk.truncated = true;
+            walk.stops.mark(PreviewStops::TRUNCATED);
             return;
         }
         match task {
@@ -370,6 +447,7 @@ impl<'a> Poe<'a> {
                 self.items(items, item_type, walk, next);
             }
             ("switch", Value::Array(cases)) => {
+                walk.stops.mark(PreviewStops::RUNNER_EXPANSION);
                 if let Some(control) = table.get("control") {
                     self.task(control, None, walk, next);
                 }
@@ -378,15 +456,24 @@ impl<'a> Poe<'a> {
                 }
             }
             // `cmd` may also be written as an argument array.
-            ("cmd", Value::Array(_)) => walk.push(
-                &strings(body)
+            ("cmd", Value::Array(_)) => {
+                let joined = strings(body)
                     .into_iter()
                     .map(display_arg)
                     .collect::<Vec<_>>()
-                    .join(" "),
-            ),
-            (_, Value::String(text)) => self.typed(kind, text, walk, next),
-            _ => {}
+                    .join(" ");
+                if table.contains_key("args") && contains_pair(&joined, "${", "}") {
+                    walk.stops.mark(PreviewStops::RUNNER_EXPANSION);
+                }
+                walk.push(&joined);
+            }
+            (_, Value::String(text)) => {
+                if kind == "cmd" && table.contains_key("args") && contains_pair(text, "${", "}") {
+                    walk.stops.mark(PreviewStops::RUNNER_EXPANSION);
+                }
+                self.typed(kind, text, walk, next);
+            }
+            _ => walk.stops.mark(PreviewStops::UNRESOLVED),
         }
     }
 
@@ -444,6 +531,7 @@ fn entry_points(text: &str, path: &[&str]) -> Vec<Recipe> {
                 args: vec![name.clone()],
                 description: None,
                 script: (!reference.trim().is_empty()).then(|| reference.to_owned()),
+                stops: PreviewStops::default(),
             })
         })
         .collect()
@@ -523,9 +611,21 @@ script = { file = "scripts/run.sh" }
             script(&recipes, "wrapped"),
             "echo pre\necho main\necho post"
         );
+        assert!(
+            find(&recipes, "build")
+                .unwrap()
+                .stops
+                .has(PreviewStops::INCLUDES)
+        );
+        assert!(
+            find(&recipes, "external")
+                .unwrap()
+                .stops
+                .has(PreviewStops::INCLUDES)
+        );
         assert_eq!(
-            script(&recipes, "external"),
-            "# script file: scripts/run.sh"
+            find(&recipes, "format").unwrap().stops,
+            PreviewStops::default()
         );
     }
 
@@ -587,6 +687,16 @@ run_task = [{ name = "base", condition = { platforms = ["linux"] } }, { name = "
             script(&recipes, "choose"),
             "# run_task (first match): base, other"
         );
+        assert!(
+            find(&recipes, "choose")
+                .unwrap()
+                .stops
+                .has(PreviewStops::RUNNER_EXPANSION)
+        );
+        assert_eq!(
+            find(&recipes, "chain").unwrap().stops,
+            PreviewStops::default()
+        );
     }
 
     #[test]
@@ -628,9 +738,10 @@ extend = "x"
             .unwrap();
         }
         let recipes = cargo_make(&text);
-        let body = script(&recipes, "t0");
-        assert!(body.ends_with(TRUNCATED));
-        assert!(body.lines().count() <= MAX_STEPS + 1);
+        let t0 = find(&recipes, "t0").unwrap();
+        assert!(t0.stops.has(PreviewStops::TRUNCATED));
+        let body = t0.script.as_deref().unwrap_or_default();
+        assert!(body.lines().count() <= MAX_STEPS);
     }
 
     #[test]
@@ -699,6 +810,16 @@ shell = "make build"
         assert_eq!(
             script(&recipes, "build"),
             "sys.platform\nbuild.bat\nmake build"
+        );
+        assert!(
+            find(&recipes, "build")
+                .unwrap()
+                .stops
+                .has(PreviewStops::RUNNER_EXPANSION)
+        );
+        assert_eq!(
+            find(&recipes, "test").unwrap().stops,
+            PreviewStops::default()
         );
     }
 

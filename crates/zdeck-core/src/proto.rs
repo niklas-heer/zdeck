@@ -1091,6 +1091,19 @@ pub struct TaskPreview {
     pub script: String,
 }
 
+impl TaskPreview {
+    /// Keep a worker's final boundary notice visible even if the body is clipped.
+    #[must_use]
+    pub fn boundary(&self) -> Option<&str> {
+        let last = self.script.lines().next_back()?;
+        if last == "[preview limit reached]" {
+            return Some("preview limit reached");
+        }
+        last.strip_prefix("[preview incomplete: ")?
+            .strip_suffix(']')
+    }
+}
+
 /// Kind of token extracted from the last foreground command's output (`Alt-O`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OutputTokenKind {

@@ -15,6 +15,7 @@
 use std::collections::BTreeSet;
 
 use super::Recipe;
+use super::scripts::PreviewStops;
 
 /// Maximum nesting depth for interpolated `${ ... }` expressions in the lexer.
 const MAX_INTERP_DEPTH: usize = 32;
@@ -29,6 +30,11 @@ pub(super) fn gradle(text: &str) -> Vec<Recipe> {
     let tokens = Lexer::new(text).lex();
     let mut parser = Parser::new(&tokens);
     parser.parse_scope(Scope::TopLevel, tokens.len());
+    if parser.has_script_imports {
+        for recipe in &mut parser.recipes {
+            recipe.stops.mark(PreviewStops::IMPORTS);
+        }
+    }
     parser.recipes
 }
 
@@ -653,15 +659,19 @@ struct TaskBody {
     description_tainted: bool,
     exec_spec: ExecSpec,
     extra_commands: Vec<String>,
+    stops: PreviewStops,
 }
 
 impl TaskBody {
-    fn into_recipe(self, name: String) -> Recipe {
+    fn into_recipe(mut self, name: String) -> Recipe {
         let description = if self.description_tainted {
             None
         } else {
             self.description
         };
+        if self.exec_spec.tainted {
+            self.stops.mark(PreviewStops::RUNNER_EXPANSION);
+        }
         let mut commands = Vec::new();
         if let Some(cmd) = self.exec_spec.render() {
             commands.push(cmd);
@@ -672,6 +682,7 @@ impl TaskBody {
             args: vec![name],
             description,
             script,
+            stops: self.stops,
         }
     }
 }
@@ -681,6 +692,7 @@ struct Parser<'a> {
     pos: usize,
     seen: BTreeSet<String>,
     recipes: Vec<Recipe>,
+    has_script_imports: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -690,6 +702,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             seen: BTreeSet::new(),
             recipes: Vec::new(),
+            has_script_imports: false,
         }
     }
 
@@ -734,6 +747,8 @@ impl<'a> Parser<'a> {
                 self.skip_decl_with_body(limit);
             } else if matches!(tok.ident_str(), Some("import" | "package")) {
                 self.skip_statement(limit);
+            } else if scope == Scope::TopLevel && self.try_parse_apply_from(limit) {
+                // Handled.
             } else if is_control_keyword(tok) {
                 self.skip_control_statement(limit);
             } else if matches!(tok.ident_str(), Some("val" | "var" | "def")) {
@@ -751,6 +766,50 @@ impl<'a> Parser<'a> {
             if self.pos == start {
                 self.pos = self.pos.saturating_add(1);
             }
+        }
+    }
+
+    /// Detects top-level `apply(from = ...)` / `apply(from: ...)` / `apply from: ...`
+    /// script plugin imports.
+    fn try_parse_apply_from(&mut self, limit: usize) -> bool {
+        if !self.peek(limit).is_some_and(|t| t.is_ident("apply")) {
+            return false;
+        }
+        let saved = self.pos;
+        self.bump(limit);
+        let (is_from, consumed_call) = if self
+            .peek(limit)
+            .is_some_and(|t| t.kind == TokenKind::LParen)
+        {
+            let matched = self
+                .take_balanced(&TokenKind::LParen, &TokenKind::RParen, limit)
+                .is_some_and(|(open, close)| {
+                    split_top_level_args(self.tokens, open, close)
+                        .into_iter()
+                        .any(|(start, end)| {
+                            split_named_arg(self.tokens, start, end)
+                                .is_some_and(|(key, _, _)| key == "from")
+                        })
+                });
+            (matched, true)
+        } else {
+            let matched = self
+                .peek(limit)
+                .is_some_and(|t| !t.newline_before && t.is_ident("from"))
+                && self
+                    .peek_at(1, limit)
+                    .is_some_and(|t| matches!(t.kind, TokenKind::Colon | TokenKind::Eq));
+            (matched, false)
+        };
+        if is_from {
+            self.has_script_imports = true;
+            if !consumed_call {
+                self.skip_statement(limit);
+            }
+            true
+        } else {
+            self.pos = saved;
+            false
         }
     }
 
@@ -1024,6 +1083,11 @@ impl<'a> Parser<'a> {
         let mut body = TaskBody {
             description: parsed.map_description,
             description_tainted: parsed.map_description_tainted,
+            stops: if parsed.map_has_deps {
+                PreviewStops::UNRESOLVED
+            } else {
+                PreviewStops::default()
+            },
             ..TaskBody::default()
         };
         if let Some((b_start, b_end)) = body_range {
@@ -1312,11 +1376,16 @@ impl<'a> Parser<'a> {
         let mut body = TaskBody {
             description: parsed.map_description,
             description_tainted: parsed.map_description_tainted,
+            stops: if parsed.map_has_deps {
+                PreviewStops::UNRESOLVED
+            } else {
+                PreviewStops::default()
+            },
             ..TaskBody::default()
         };
         if let Some((b_start, b_end)) = parsed.body_range {
             if is_left_shift {
-                self.parse_action_body(b_start, b_end, &mut body.extra_commands);
+                self.parse_action_body(b_start, b_end, &mut body.extra_commands, &mut body.stops);
             } else {
                 self.parse_task_body(b_start, b_end, parsed.task_type, &mut body);
             }
@@ -1357,7 +1426,22 @@ impl<'a> Parser<'a> {
                         self.pos = saved;
                         break;
                     };
-                    self.parse_action_body(b_start, b_end, &mut body.extra_commands);
+                    self.parse_action_body(
+                        b_start,
+                        b_end,
+                        &mut body.extra_commands,
+                        &mut body.stops,
+                    );
+                }
+                "dependsOn" | "setDependsOn" | "finalizedBy" => {
+                    self.bump(limit);
+                    body.stops.mark(PreviewStops::UNRESOLVED);
+                    if self
+                        .peek(limit)
+                        .is_some_and(|t| t.kind == TokenKind::LParen)
+                    {
+                        let _ = self.take_balanced(&TokenKind::LParen, &TokenKind::RParen, limit);
+                    }
                 }
                 _ => {
                     self.pos = saved;
@@ -1422,14 +1506,14 @@ impl<'a> Parser<'a> {
         let saved = self.pos;
 
         // Check `val/var/def x = <shell/exec call>` or `x = <shell/exec call>`.
-        if self.try_parse_assigned_shell_call(&mut body.extra_commands, limit) {
+        if self.try_parse_assigned_shell_call(&mut body.extra_commands, &mut body.stops, limit) {
             return true;
         }
         self.pos = saved;
 
         // Check direct shell / exec calls (`exec { ... }`, `providers.exec { ... }`,
         // `'...'.execute()`, `ProcessBuilder(...)`, `Runtime.getRuntime().exec(...)`).
-        if self.try_parse_shell_or_exec_expr(&mut body.extra_commands, limit) {
+        if self.try_parse_shell_or_exec_expr(&mut body.extra_commands, &mut body.stops, limit) {
             return true;
         }
         self.pos = saved;
@@ -1486,10 +1570,21 @@ impl<'a> Parser<'a> {
                 body.exec_spec.set_args(args, replace);
                 true
             }
+            "dependsOn" | "setDependsOn" | "finalizedBy" => {
+                self.bump(limit);
+                body.stops.mark(PreviewStops::UNRESOLVED);
+                self.skip_statement(limit);
+                true
+            }
             "doFirst" | "doLast" => {
                 self.bump(limit);
                 if let Some((b_start, b_end)) = self.try_take_action_or_block(limit) {
-                    self.parse_action_body(b_start, b_end, &mut body.extra_commands);
+                    self.parse_action_body(
+                        b_start,
+                        b_end,
+                        &mut body.extra_commands,
+                        &mut body.stops,
+                    );
                     true
                 } else {
                     self.pos = saved;
@@ -1503,7 +1598,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_action_body(&mut self, start: usize, end: usize, commands: &mut Vec<String>) {
+    fn parse_action_body(
+        &mut self,
+        start: usize,
+        end: usize,
+        commands: &mut Vec<String>,
+        stops: &mut PreviewStops,
+    ) {
         let saved = self.pos;
         self.pos = start;
         let _ = self.parse_lambda_param(end);
@@ -1521,9 +1622,10 @@ impl<'a> Parser<'a> {
             ) {
                 self.skip_decl_with_body(end);
             } else if is_control_keyword(tok) {
+                stops.mark(PreviewStops::RUNNER_EXPANSION);
                 self.skip_control_statement(end);
-            } else if self.try_parse_assigned_shell_call(commands, end)
-                || self.try_parse_shell_or_exec_expr(commands, end)
+            } else if self.try_parse_assigned_shell_call(commands, stops, end)
+                || self.try_parse_shell_or_exec_expr(commands, stops, end)
             {
                 // Handled.
             } else {
@@ -1593,7 +1695,12 @@ impl<'a> Parser<'a> {
     }
 
     /// Handles `val/var/def x = <shell/exec call>` or `x = <shell/exec call>`.
-    fn try_parse_assigned_shell_call(&mut self, commands: &mut Vec<String>, limit: usize) -> bool {
+    fn try_parse_assigned_shell_call(
+        &mut self,
+        commands: &mut Vec<String>,
+        stops: &mut PreviewStops,
+        limit: usize,
+    ) -> bool {
         let saved = self.pos;
         if self
             .peek(limit)
@@ -1629,23 +1736,33 @@ impl<'a> Parser<'a> {
         }
         self.bump(limit);
 
-        if self.try_parse_shell_or_exec_expr(commands, limit) {
+        if self.try_parse_shell_or_exec_expr(commands, stops, limit) {
             return true;
         }
         self.pos = saved;
         false
     }
 
-    fn try_parse_shell_or_exec_expr(&mut self, commands: &mut Vec<String>, limit: usize) -> bool {
-        self.try_parse_exec_call(commands, limit)
-            || self.try_parse_groovy_execute(commands, limit)
-            || self.try_parse_process_builder(commands, limit)
-            || self.try_parse_runtime_exec(commands, limit)
+    fn try_parse_shell_or_exec_expr(
+        &mut self,
+        commands: &mut Vec<String>,
+        stops: &mut PreviewStops,
+        limit: usize,
+    ) -> bool {
+        self.try_parse_exec_call(commands, stops, limit)
+            || self.try_parse_groovy_execute(commands, stops, limit)
+            || self.try_parse_process_builder(commands, stops, limit)
+            || self.try_parse_runtime_exec(commands, stops, limit)
     }
 
     /// Parses `exec { ... }`, `project.exec { ... }`, `providers.exec { ... }`,
     /// `project.providers.exec { ... }`, and `<ident>.exec { ... }`.
-    fn try_parse_exec_call(&mut self, commands: &mut Vec<String>, limit: usize) -> bool {
+    fn try_parse_exec_call(
+        &mut self,
+        commands: &mut Vec<String>,
+        stops: &mut PreviewStops,
+        limit: usize,
+    ) -> bool {
         let saved = self.pos;
         let mut saw_exec = false;
 
@@ -1676,6 +1793,8 @@ impl<'a> Parser<'a> {
 
         if let Some(cmd) = self.parse_exec_block(b_start, b_end) {
             commands.push(cmd);
+        } else {
+            stops.mark(PreviewStops::RUNNER_EXPANSION);
         }
         // Skip chained calls such as `.standardOutput.asText.get()` or `.assertNormalExitValue()`.
         self.skip_method_chain(limit);
@@ -1683,16 +1802,25 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses Groovy `'cmd'.execute()` and `['cmd', 'arg'].execute()`.
-    fn try_parse_groovy_execute(&mut self, commands: &mut Vec<String>, limit: usize) -> bool {
+    fn try_parse_groovy_execute(
+        &mut self,
+        commands: &mut Vec<String>,
+        stops: &mut PreviewStops,
+        limit: usize,
+    ) -> bool {
         let saved = self.pos;
-        let cmd = match self.peek(limit).map(|t| &t.kind) {
+        let (cmd, dynamic) = match self.peek(limit).map(|t| &t.kind) {
             Some(TokenKind::Str {
                 value,
                 dynamic: false,
             }) => {
                 let trimmed = value.trim().to_owned();
                 self.bump(limit);
-                (!trimmed.is_empty()).then_some(trimmed)
+                ((!trimmed.is_empty()).then_some(trimmed), false)
+            }
+            Some(TokenKind::Str { dynamic: true, .. }) => {
+                self.bump(limit);
+                (None, true)
             }
             Some(TokenKind::LBracket) => {
                 let Some((open, close)) =
@@ -1701,7 +1829,10 @@ impl<'a> Parser<'a> {
                     self.pos = saved;
                     return false;
                 };
-                parse_static_string_args(self.tokens, open, close).and_then(|v| format_argv(&v))
+                let parsed = parse_static_string_args(self.tokens, open, close)
+                    .and_then(|v| format_argv(&v));
+                let is_dynamic = parsed.is_none();
+                (parsed, is_dynamic)
             }
             _ => return false,
         };
@@ -1726,13 +1857,20 @@ impl<'a> Parser<'a> {
         let _ = self.take_balanced(&TokenKind::LParen, &TokenKind::RParen, limit);
         if let Some(cmd) = cmd {
             commands.push(cmd);
+        } else if dynamic {
+            stops.mark(PreviewStops::RUNNER_EXPANSION);
         }
         self.skip_method_chain(limit);
         true
     }
 
     /// Parses `[new] [java.lang.]ProcessBuilder(...)[...].start()`.
-    fn try_parse_process_builder(&mut self, commands: &mut Vec<String>, limit: usize) -> bool {
+    fn try_parse_process_builder(
+        &mut self,
+        commands: &mut Vec<String>,
+        stops: &mut PreviewStops,
+        limit: usize,
+    ) -> bool {
         let saved = self.pos;
         if self.peek(limit).is_some_and(|t| t.is_ident("new")) {
             self.bump(limit);
@@ -1780,9 +1918,11 @@ impl<'a> Parser<'a> {
             }
         }
 
-        if started && !mutated {
-            if let Some(cmd) = argv.and_then(|v| format_argv(&v)) {
+        if started {
+            if !mutated && let Some(cmd) = argv.and_then(|v| format_argv(&v)) {
                 commands.push(cmd);
+            } else {
+                stops.mark(PreviewStops::RUNNER_EXPANSION);
             }
             self.skip_method_chain(limit);
             return true;
@@ -1793,7 +1933,12 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses `[java.lang.]Runtime.getRuntime().exec(...)`.
-    fn try_parse_runtime_exec(&mut self, commands: &mut Vec<String>, limit: usize) -> bool {
+    fn try_parse_runtime_exec(
+        &mut self,
+        commands: &mut Vec<String>,
+        stops: &mut PreviewStops,
+        limit: usize,
+    ) -> bool {
         let saved = self.pos;
         if !self.consume_optional_java_lang_ident("Runtime", limit) {
             self.pos = saved;
@@ -1839,7 +1984,11 @@ impl<'a> Parser<'a> {
                 });
             if let Some(cmd) = cmd {
                 commands.push(cmd);
+            } else {
+                stops.mark(PreviewStops::RUNNER_EXPANSION);
             }
+        } else {
+            stops.mark(PreviewStops::RUNNER_EXPANSION);
         }
         self.skip_method_chain(limit);
         true
@@ -2470,6 +2619,7 @@ struct ParsedCallArgs {
     task_type: TaskType,
     map_description: Option<String>,
     map_description_tainted: bool,
+    map_has_deps: bool,
     body_range: Option<(usize, usize)>,
 }
 
@@ -2550,7 +2700,21 @@ fn apply_map_option(
                 out.map_description_tainted = true;
             }
         }
+        "dependsOn" | "finalizedBy" => {
+            out.map_has_deps = true;
+        }
         _ => {}
+    }
+}
+
+/// Splits a Groovy map entry (`key: value`) or Kotlin named arg (`key = value`).
+fn split_named_arg(tokens: &[Token], start: usize, end: usize) -> Option<(&str, usize, usize)> {
+    let key = tokens.get(start)?.ident_str()?;
+    let sep = tokens.get(start.checked_add(1)?)?;
+    if matches!(sep.kind, TokenKind::Colon | TokenKind::Eq) {
+        Some((key, start.saturating_add(2), end))
+    } else {
+        None
     }
 }
 
@@ -2948,13 +3112,28 @@ const fn is_bare_shell_char(ch: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Recipe, gradle};
+    use super::{PreviewStops, Recipe, gradle};
 
     fn recipe(name: &str, description: Option<&str>, script: Option<&str>) -> Recipe {
         Recipe {
             args: vec![name.to_owned()],
             description: description.map(str::to_owned),
             script: script.map(str::to_owned),
+            stops: PreviewStops::default(),
+        }
+    }
+
+    fn recipe_with_stops(
+        name: &str,
+        description: Option<&str>,
+        script: Option<&str>,
+        stops: PreviewStops,
+    ) -> Recipe {
+        Recipe {
+            args: vec![name.to_owned()],
+            description: description.map(str::to_owned),
+            script: script.map(str::to_owned),
+            stops,
         }
     }
 
@@ -3290,13 +3469,14 @@ mod tests {
             }
         "#;
 
+        let expansion = PreviewStops::RUNNER_EXPANSION;
         assert_eq!(
             gradle(src),
             vec![
-                recipe("partialDynamicExec", None, None),
-                recipe("concatDescAndDynamicArgs", None, None),
-                recipe("conditionalArgs", None, None),
-                recipe("conditionalExec", None, None),
+                recipe_with_stops("partialDynamicExec", None, None, expansion),
+                recipe_with_stops("concatDescAndDynamicArgs", None, None, expansion),
+                recipe_with_stops("conditionalArgs", None, None, expansion),
+                recipe_with_stops("conditionalExec", None, None, expansion),
                 recipe("runApp", None, None),
             ]
         );
@@ -3497,12 +3677,13 @@ mod tests {
 
         assert_eq!(
             gradle(src),
-            vec![recipe(
+            vec![recipe_with_stops(
                 "shellVariants",
                 None,
                 Some(
                     "sh -c 'echo one'\nsh -c 'echo two'\nsh -c 'echo three'\nsh -c 'echo four'\nsh -c 'echo five'"
-                )
+                ),
+                PreviewStops::RUNNER_EXPANSION,
             )]
         );
     }

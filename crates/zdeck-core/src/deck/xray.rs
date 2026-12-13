@@ -272,7 +272,11 @@ impl Deck {
             && let Some(preview) = self.task_preview()
         {
             return Some(InfoView {
-                title: format!("Task X-Ray · {}", preview.source),
+                title: if preview.boundary().is_some() {
+                    format!("Partial · {} · Task X-Ray", preview.source)
+                } else {
+                    format!("Task X-Ray · {}", preview.source)
+                },
                 summary: preview.script.lines().collect::<Vec<_>>().join("  →  "),
                 risk,
                 ..InfoView::default()

@@ -12,6 +12,7 @@ use serde_json::Value as Json;
 use serde_yaml_ng::Value as Yaml;
 
 use super::Recipe;
+use super::scripts::{PreviewStops, contains_pair};
 
 /// go-task default Taskfile names, in the order `task` searches them.
 pub(super) const TASKFILE_NAMES: &[&str] = &[
@@ -40,6 +41,7 @@ struct Task {
     deps: Vec<String>,
     steps: Vec<Step>,
     deferred: Vec<Step>,
+    stops: PreviewStops,
 }
 
 /// A command line or a call to another task.
@@ -52,6 +54,8 @@ enum Step {
 struct Graph<'a> {
     tasks: &'a BTreeMap<String, Task>,
     aliases: &'a BTreeMap<String, String>,
+    include_namespaces: &'a BTreeSet<String>,
+    flattened_includes: bool,
     /// Runner words used to render calls that do not resolve locally.
     runner: &'static str,
 }
@@ -64,47 +68,81 @@ impl Graph<'_> {
             .map(|(key, task)| (key.as_str(), task))
     }
 
-    fn script(&self, name: &str) -> Option<String> {
+    fn script(&self, name: &str) -> (Option<String>, PreviewStops) {
         let mut seen = BTreeSet::new();
         let mut lines = Vec::new();
-        self.expand(name, &mut seen, &mut lines);
+        let mut stops = PreviewStops::default();
+        if self.flattened_includes {
+            stops.mark(PreviewStops::INCLUDES);
+        }
+        self.expand(name, &mut seen, &mut lines, &mut stops);
         if seen.len() >= MAX_EXPANDED || lines.len() >= MAX_STEPS {
             lines.truncate(MAX_STEPS);
-            lines.push(String::from("[preview limit reached]"));
+            stops.mark(PreviewStops::TRUNCATED);
         }
         let lines: Vec<String> = lines.into_iter().filter(|line| !line.is_empty()).collect();
-        (!lines.is_empty()).then(|| lines.join("\n"))
+        ((!lines.is_empty()).then(|| lines.join("\n")), stops)
     }
 
-    fn expand<'n>(&'n self, name: &'n str, seen: &mut BTreeSet<&'n str>, lines: &mut Vec<String>) {
+    fn expand<'n>(
+        &'n self,
+        name: &'n str,
+        seen: &mut BTreeSet<&'n str>,
+        lines: &mut Vec<String>,
+        stops: &mut PreviewStops,
+    ) {
         let Some((key, task)) = self.resolve(name) else {
             lines.push(format!("{} {name}", self.runner));
+            stops.mark(PreviewStops::UNRESOLVED);
+            if self.flattened_includes
+                || name
+                    .split_once(':')
+                    .is_some_and(|(ns, _)| self.include_namespaces.contains(ns))
+                || !self.include_namespaces.is_empty()
+            {
+                stops.mark(PreviewStops::INCLUDES);
+            }
+            if contains_pair(name, "{{", "}}") {
+                stops.mark(PreviewStops::RUNNER_EXPANSION);
+            }
             return;
         };
-        if seen.len() >= MAX_EXPANDED || lines.len() >= MAX_STEPS || !seen.insert(key) {
+        if seen.len() >= MAX_EXPANDED || lines.len() >= MAX_STEPS {
+            stops.mark(PreviewStops::TRUNCATED);
             return;
         }
+        if !seen.insert(key) {
+            return;
+        }
+        stops.merge(task.stops);
         for dep in &task.deps {
             if lines.len() >= MAX_STEPS {
+                stops.mark(PreviewStops::TRUNCATED);
                 return;
             }
-            self.expand(dep, seen, lines);
+            self.expand(dep, seen, lines, stops);
         }
         for step in task.steps.iter().chain(&task.deferred) {
             if lines.len() >= MAX_STEPS {
+                stops.mark(PreviewStops::TRUNCATED);
                 return;
             }
             match step {
                 Step::Command(command) => {
+                    let available = MAX_STEPS.saturating_sub(lines.len());
+                    let total = command.lines().count();
+                    if total > available {
+                        stops.mark(PreviewStops::TRUNCATED);
+                    }
                     lines.extend(
                         command
                             .lines()
-                            .take(MAX_STEPS.saturating_sub(lines.len()))
+                            .take(available)
                             .map(str::trim)
                             .map(String::from),
                     );
                 }
-                Step::Call(callee) => self.expand(callee, seen, lines),
+                Step::Call(callee) => self.expand(callee, seen, lines, stops),
             }
         }
     }
@@ -115,10 +153,12 @@ impl Graph<'_> {
             .take(super::MAX_PROJECT_TASKS.saturating_add(1))
             .filter_map(|name| {
                 let task = self.tasks.get(name)?;
+                let (script, stops) = self.script(name);
                 Some(Recipe {
                     args: vec![name.clone()],
                     description: task.description.clone(),
-                    script: self.script(name),
+                    script,
+                    stops,
                 })
             })
             .collect()
@@ -137,6 +177,18 @@ pub(super) fn task(text: &str) -> Vec<Recipe> {
     let Some(entries) = doc.get("tasks").and_then(Yaml::as_mapping) else {
         return Vec::new();
     };
+    let mut include_namespaces = BTreeSet::new();
+    let mut flattened_includes = false;
+    if let Some(includes) = doc.get("includes").and_then(Yaml::as_mapping) {
+        for (key, value) in includes {
+            if let Some(ns) = yaml_key(key) {
+                include_namespaces.insert(ns);
+            }
+            if value.get("flatten").and_then(Yaml::as_bool) == Some(true) {
+                flattened_includes = true;
+            }
+        }
+    }
     let mut tasks = BTreeMap::new();
     let mut aliases = BTreeMap::new();
     let mut order = Vec::new();
@@ -156,6 +208,8 @@ pub(super) fn task(text: &str) -> Vec<Recipe> {
     Graph {
         tasks: &tasks,
         aliases: &aliases,
+        include_namespaces: &include_namespaces,
+        flattened_includes,
         runner: "task",
     }
     .recipes(&order)
@@ -187,7 +241,14 @@ fn task_ref(value: &str) -> String {
 fn taskfile_task(value: &Yaml) -> (Task, bool, Vec<String>) {
     let mut task = Task::default();
     match value {
-        Yaml::String(_) | Yaml::Number(_) => task.steps.extend(yaml_text(value).map(Step::Command)),
+        Yaml::String(_) | Yaml::Number(_) => {
+            if let Some(cmd) = yaml_text(value) {
+                if contains_pair(&cmd, "{{", "}}") {
+                    task.stops.mark(PreviewStops::RUNNER_EXPANSION);
+                }
+                task.steps.push(Step::Command(cmd));
+            }
+        }
         Yaml::Sequence(items) => taskfile_cmds(items, &mut task),
         Yaml::Mapping(map) => {
             task.description = map
@@ -196,19 +257,47 @@ fn taskfile_task(value: &Yaml) -> (Task, bool, Vec<String>) {
                 .map(str::trim)
                 .filter(|text| !text.is_empty())
                 .map(str::to_owned);
+            if let Some(vars) = map.get("vars").and_then(Yaml::as_mapping)
+                && vars.values().any(|val| val.get("sh").is_some())
+            {
+                task.stops.mark(PreviewStops::RUNNER_EXPANSION);
+            }
             if let Some(deps) = map.get("deps").and_then(Yaml::as_sequence) {
-                task.deps.extend(deps.iter().filter_map(|dep| {
-                    dep.as_str()
+                for dep in deps {
+                    if dep.get("for").is_some() {
+                        task.stops.mark(PreviewStops::RUNNER_EXPANSION);
+                    }
+                    if let Some(name) = dep
+                        .as_str()
                         .or_else(|| dep.get("task").and_then(Yaml::as_str))
-                        .map(task_ref)
-                }));
+                    {
+                        if contains_pair(name, "{{", "}}") {
+                            task.stops.mark(PreviewStops::RUNNER_EXPANSION);
+                        }
+                        task.deps.push(task_ref(name));
+                    } else {
+                        task.stops.mark(PreviewStops::UNRESOLVED);
+                    }
+                }
             }
             match map.get("cmds") {
                 Some(Yaml::Sequence(items)) => taskfile_cmds(items, &mut task),
-                Some(other) => task.steps.extend(yaml_text(other).map(Step::Command)),
+                Some(other) => {
+                    if let Some(cmd) = yaml_text(other) {
+                        if contains_pair(&cmd, "{{", "}}") {
+                            task.stops.mark(PreviewStops::RUNNER_EXPANSION);
+                        }
+                        task.steps.push(Step::Command(cmd));
+                    } else {
+                        task.stops.mark(PreviewStops::UNRESOLVED);
+                    }
+                }
                 None => {}
             }
             if let Some(cmd) = map.get("cmd").and_then(yaml_text) {
+                if contains_pair(&cmd, "{{", "}}") {
+                    task.stops.mark(PreviewStops::RUNNER_EXPANSION);
+                }
                 task.steps.push(Step::Command(cmd));
             }
             let internal = map.get("internal").and_then(Yaml::as_bool) == Some(true);
@@ -229,14 +318,41 @@ fn taskfile_cmds(items: &[Yaml], task: &mut Task) {
     for item in items {
         match item {
             Yaml::Mapping(map) => {
+                if map.contains_key("for") {
+                    task.stops.mark(PreviewStops::RUNNER_EXPANSION);
+                }
                 if let Some(step) = taskfile_step(item) {
+                    note_taskfile_step_expansion(&step, &mut task.stops);
                     task.steps.push(step);
-                } else if let Some(deferred) = map.get("defer").and_then(taskfile_step) {
-                    task.deferred.push(deferred);
+                } else if let Some(deferred_val) = map.get("defer") {
+                    if let Some(deferred) = taskfile_step(deferred_val) {
+                        note_taskfile_step_expansion(&deferred, &mut task.stops);
+                        task.deferred.push(deferred);
+                    } else {
+                        task.stops.mark(PreviewStops::UNRESOLVED);
+                    }
+                } else {
+                    task.stops.mark(PreviewStops::UNRESOLVED);
                 }
             }
-            other => task.steps.extend(taskfile_step(other)),
+            other => {
+                if let Some(step) = taskfile_step(other) {
+                    note_taskfile_step_expansion(&step, &mut task.stops);
+                    task.steps.push(step);
+                } else {
+                    task.stops.mark(PreviewStops::UNRESOLVED);
+                }
+            }
         }
+    }
+}
+
+fn note_taskfile_step_expansion(step: &Step, stops: &mut PreviewStops) {
+    let text = match step {
+        Step::Command(text) | Step::Call(text) => text.as_str(),
+    };
+    if contains_pair(text, "{{", "}}") {
+        stops.mark(PreviewStops::RUNNER_EXPANSION);
     }
 }
 
@@ -290,9 +406,13 @@ pub(super) fn deno(text: &str) -> Vec<Recipe> {
         order.push(name.clone());
         tasks.insert(name.clone(), task);
     }
+    let empty_aliases = BTreeMap::new();
+    let empty_includes = BTreeSet::new();
     Graph {
         tasks: &tasks,
-        aliases: &BTreeMap::new(),
+        aliases: &empty_aliases,
+        include_namespaces: &empty_includes,
+        flattened_includes: false,
         runner: "deno task",
     }
     .recipes(&order)
@@ -449,12 +569,17 @@ tasks:
                  echo built {{.GREETING}}\necho {{.ITEM}}\ntask docs:serve\nrm -rf tmp"
             )
         );
+        assert!(build.stops.has(PreviewStops::INCLUDES));
+        assert!(build.stops.has(PreviewStops::UNRESOLVED));
+        assert!(build.stops.has(PreviewStops::RUNNER_EXPANSION));
+        assert_eq!(find(&recipes, "lint").stops, PreviewStops::default());
         assert!(
             find(&recipes, "default")
                 .script
                 .as_deref()
                 .is_some_and(|s| s.contains("go build"))
         );
+        assert!(find(&recipes, "default").stops.has(PreviewStops::INCLUDES));
     }
 
     #[test]
@@ -514,9 +639,10 @@ tasks:
             );
         }
         let recipes = task(&text);
-        let script = find(&recipes, "t0").script.clone().unwrap_or_default();
-        assert!(script.ends_with("[preview limit reached]"));
-        assert!(script.lines().count() <= MAX_STEPS + 1);
+        let t0 = find(&recipes, "t0");
+        assert!(t0.stops.has(PreviewStops::TRUNCATED));
+        let script = t0.script.clone().unwrap_or_default();
+        assert!(script.lines().count() <= MAX_STEPS);
     }
 
     #[test]
@@ -543,6 +669,9 @@ tasks:
             build.script.as_deref(),
             Some("deno check main.ts\ndeno task missing\ndeno compile main.ts")
         );
+        assert!(build.stops.has(PreviewStops::UNRESOLVED));
+        assert!(!build.stops.has(PreviewStops::INCLUDES));
+        assert_eq!(find(&recipes, "dev").stops, PreviewStops::default());
         assert_eq!(
             find(&recipes, "all").script.as_deref(),
             Some(

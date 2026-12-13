@@ -156,7 +156,7 @@ impl Deck {
             }
             if self.config.xray_preview
                 && let Some(task) = self.highlighted_task()
-                && let Some(hint) = task_footer(&task.script, self.size.cols)
+                && let Some(hint) = task_footer(task, self.size.cols)
             {
                 view.footer_hint = Some(hint);
             }
@@ -241,9 +241,15 @@ impl Deck {
 
 /// Show the first declared line and make additional steps visible even on a
 /// narrow terminal. Leave room for the drawer border and surrounding padding.
-fn task_footer(script: &str, cols: u16) -> Option<String> {
+fn task_footer(preview: &crate::TaskPreview, cols: u16) -> Option<String> {
     use unicode_width::UnicodeWidthStr;
-    let mut lines = script.lines();
+    if let Some(reason) = preview.boundary() {
+        return Some(format!(
+            "Partial · {} · {reason} · Enter edit",
+            preview.source
+        ));
+    }
+    let mut lines = preview.script.lines();
     let first = lines.next()?;
     let count = lines.count();
     let suffix = if count == 0 {

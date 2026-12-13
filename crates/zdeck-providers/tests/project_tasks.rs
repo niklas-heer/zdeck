@@ -471,8 +471,16 @@ description = "Check everything"
             "mise.toml",
             "cargo build\necho ready\ngit reset --hard",
         ),
-        ("just test", "justfile", "cargo build\necho {{name}}"),
-        ("make check", "Makefile", "echo preparing\necho $(NAME)"),
+        (
+            "just test",
+            "justfile",
+            "cargo build\necho {{name}}\n[preview incomplete: runner expansion]",
+        ),
+        (
+            "make check",
+            "Makefile",
+            "echo preparing\necho $(NAME)\n[preview incomplete: runner expansion]",
+        ),
         (
             "npm run lint",
             "package.json",
@@ -883,4 +891,267 @@ fn executable_local_gradle_wrapper_is_staged_without_running_or_following_links(
     symlink("other", script).expect("symlink");
     assert_eq!(commands(&tasks_in(&provider, dir)), ["gradle hello"]);
     assert!(lookup(&provider, dir, "./gradlew hello").is_none());
+}
+
+fn assert_benign_previews(dir: &Path, cases: &[(&str, &str, &str)]) {
+    let provider = builtin_provider();
+    let found = tasks_in(&provider, dir);
+    for &(command, source, expected) in cases {
+        let task = found
+            .entries
+            .iter()
+            .find(|t| t.command == command)
+            .unwrap_or_else(|| panic!("{command} missing in {found:?}"));
+        let preview = task.preview.as_ref().expect("preview");
+        assert_eq!(preview.source, source, "{command}");
+        assert_eq!(preview.script, expected, "{command}");
+        assert_eq!(lookup(&provider, dir, command).as_ref(), Some(task));
+        let risks = zdeck_core::xray::analyze_risk(
+            &preview.script,
+            &zdeck_core::ShellNames::default(),
+            None,
+        );
+        assert!(risks.is_empty(), "{command} unexpected risks: {risks:?}");
+    }
+}
+
+#[test]
+fn builtin_previews_label_includes_imports_unresolved_steps_and_runner_expansion() {
+    let repo = repo();
+    let dir = repo.path();
+    write(
+        dir,
+        "mise.toml",
+        r#"
+[task_config]
+includes = ["tasks"]
+
+[tasks.ship]
+file = "scripts/ship.sh"
+
+[tasks.release]
+depends = ["missing"]
+run = "echo {{arg(name='env')}}"
+"#,
+    );
+    write(
+        dir,
+        "justfile",
+        "import 'common.just'\n\nmod sub\n\nalias d := sub::deploy\n\nbuild:\n    cargo build\n\nship: missing_dep\n    echo {{env}}\n",
+    );
+    write(
+        dir,
+        "Makefile",
+        "include rules.mk\n\n%.o: %.c\n\tcc -c $<\n\ndeploy: missing_target\n\techo $$HOME\n\nlink: main.o\n\tcc -o app main.o\n\nempty_remote: remote_step\n",
+    );
+    write(
+        dir,
+        "package.json",
+        r#"{"packageManager":"pnpm@9","scripts":{"prebuild":"echo pre","build":"vite build","plain":"echo plain"}}"#,
+    );
+
+    assert_benign_previews(
+        dir,
+        &[
+            (
+                "mise run ship",
+                "mise.toml",
+                "[preview incomplete: includes skipped]",
+            ),
+            (
+                "mise run release",
+                "mise.toml",
+                "echo {{arg(name='env')}}\n[preview incomplete: includes skipped, unresolved steps, runner expansion]",
+            ),
+            (
+                "just build",
+                "justfile",
+                "cargo build\n[preview incomplete: imports skipped]",
+            ),
+            (
+                "just ship",
+                "justfile",
+                "echo {{env}}\n[preview incomplete: imports skipped, unresolved steps, runner expansion]",
+            ),
+            (
+                "just d",
+                "justfile",
+                "[preview incomplete: imports skipped, unresolved steps]",
+            ),
+            (
+                "make deploy",
+                "Makefile",
+                // Escaped `$$HOME` is shell syntax, not Make expansion.
+                "echo $$HOME\n[preview incomplete: includes skipped, unresolved steps]",
+            ),
+            (
+                "make link",
+                "Makefile",
+                "cc -o app main.o\n[preview incomplete: includes skipped, unresolved steps, runner expansion]",
+            ),
+            (
+                "make empty_remote",
+                "Makefile",
+                "[preview incomplete: includes skipped, unresolved steps]",
+            ),
+            (
+                "pnpm run build",
+                "package.json",
+                "vite build\n[preview incomplete: runner expansion]",
+            ),
+            ("pnpm run plain", "package.json", "echo plain"),
+        ],
+    );
+}
+
+#[test]
+fn extra_parser_previews_label_includes_imports_unresolved_steps_and_runner_expansion() {
+    let repo = repo();
+    let dir = repo.path();
+    for (file, body) in [
+        (
+            "Taskfile.yml",
+            "version: '3'\nincludes:\n  docs: ./docs/Taskfile.yml\ntasks:\n  site:\n    cmds:\n      - task: docs:serve\n      - for: [a, b]\n        cmd: echo {{.ITEM}}\n  plain:\n    cmds: [echo plain]\n",
+        ),
+        (
+            "deno.json",
+            r#"{"tasks":{"check":{"command":"deno check","dependencies":["missing"]},"plain":"deno test"}}"#,
+        ),
+        (
+            "Makefile.toml",
+            "extend = 'base.toml'\n[tasks.ext]\nscript = { file = 'scripts/ext.sh' }\n[tasks.cond]\nrun_task = [{ name = 'missing', condition = { platforms = ['linux'] } }]\n",
+        ),
+        (
+            "pyproject.toml",
+            "[tool.poe]\ninclude = 'extra.toml'\n[tool.poe.tasks]\nrun = { ref = 'remote' }\n",
+        ),
+        (
+            "README.md",
+            "## Tasks\n\n### unresolved\nRequires: does-not-exist\n",
+        ),
+        (
+            "build.gradle.kts",
+            "apply(from = \"shared.gradle.kts\")\ntasks.register<Exec>(\"deploy\") {\n  dependsOn(\"build\")\n  commandLine(\"sh\", \"-c\", dynamicCmd)\n}\n",
+        ),
+    ] {
+        write(dir, file, body);
+    }
+
+    assert_benign_previews(
+        dir,
+        &[
+            (
+                "task site",
+                "Taskfile.yml",
+                "task docs:serve\necho {{.ITEM}}\n[preview incomplete: includes skipped, unresolved steps, runner expansion]",
+            ),
+            ("task plain", "Taskfile.yml", "echo plain"),
+            (
+                "deno task check",
+                "deno.json",
+                "deno task missing\ndeno check\n[preview incomplete: unresolved steps]",
+            ),
+            ("deno task plain", "deno.json", "deno test"),
+            (
+                "cargo make ext",
+                "Makefile.toml",
+                "# script file: scripts/ext.sh\n[preview incomplete: includes skipped]",
+            ),
+            (
+                "cargo make cond",
+                "Makefile.toml",
+                "# run_task (first match): missing\n[preview incomplete: includes skipped, runner expansion]",
+            ),
+            (
+                "poe run",
+                "pyproject.toml",
+                "[preview incomplete: includes skipped, unresolved steps]",
+            ),
+            (
+                "xc unresolved",
+                "README.md",
+                "[preview incomplete: unresolved steps]",
+            ),
+            (
+                "gradle deploy",
+                "build.gradle.kts",
+                "[preview incomplete: imports skipped, unresolved steps, runner expansion]",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn incomplete_preview_notes_preserve_warnings_redaction_and_workspace_sources() {
+    let repo = repo();
+    let dir = repo.path();
+    write(
+        dir,
+        "Makefile",
+        "include secret_canary.mk\n\ndanger: missing_dep\n\trm -rf /\n\nredacted: missing_dep\n\tTOKEN=secret_canary rm -rf /\n",
+    );
+    write(dir, "package.json", r#"{"workspaces":["packages/*"]}"#);
+    write(
+        dir,
+        "packages/web/justfile",
+        "import 'common.just'\n\ncheck:\n    echo {{target}}\n",
+    );
+
+    let provider = builtin_provider();
+    let found = tasks_in(&provider, dir);
+    // Secret value in `include secret_canary.mk` or in redacted body never leaks.
+    assert!(!format!("{found:?}").contains("secret_canary"));
+
+    let danger = found
+        .entries
+        .iter()
+        .find(|t| t.command == "make danger")
+        .expect("danger task");
+    let danger_preview = danger.preview.as_ref().expect("danger preview");
+    assert_eq!(danger_preview.source, "Makefile");
+    assert!(danger_preview.script.contains("rm -rf /"));
+    assert!(
+        danger_preview
+            .script
+            .contains("[preview incomplete: includes skipped, unresolved steps]")
+    );
+    let risks = zdeck_core::xray::analyze_risk(
+        &danger_preview.script,
+        &zdeck_core::ShellNames::default(),
+        None,
+    );
+    assert_eq!(
+        zdeck_core::xray::highest_severity(&risks),
+        Some(zdeck_core::RiskSeverity::Danger)
+    );
+
+    let redacted = found
+        .entries
+        .iter()
+        .find(|t| t.command == "make redacted")
+        .expect("redacted task");
+    assert!(redacted.description.is_none());
+    let redacted_preview = redacted.preview.as_ref().expect("redacted preview");
+    assert_eq!(redacted_preview.source, "Makefile");
+    assert_eq!(
+        redacted_preview.hidden_risk,
+        Some(zdeck_core::RiskSeverity::Danger)
+    );
+    assert_eq!(
+        redacted_preview.script,
+        "[sensitive script hidden]\n[preview incomplete: includes skipped, unresolved steps]"
+    );
+
+    let web = found
+        .entries
+        .iter()
+        .find(|t| t.command == "(builtin cd -- ./packages/web && just check)")
+        .expect("workspace task");
+    let web_preview = web.preview.as_ref().expect("workspace preview");
+    assert_eq!(web_preview.source, "./packages/web/justfile");
+    assert_eq!(
+        web_preview.script,
+        "echo {{target}}\n[preview incomplete: imports skipped, runner expansion]"
+    );
+    assert_eq!(lookup(&provider, dir, &web.command).as_ref(), Some(web));
 }

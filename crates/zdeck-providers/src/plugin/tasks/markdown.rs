@@ -31,6 +31,7 @@ use std::iter::Peekable;
 use std::str::Lines;
 
 use super::Recipe;
+use super::scripts::PreviewStops;
 
 /// Maximum recipes emitted from a single Markdown document.
 const MAX_RECIPES: usize = 1024;
@@ -42,8 +43,6 @@ const MAX_DEP_DEPTH: usize = 50;
 const MAX_STEPS: usize = 128;
 /// Maximum bytes collected into one expanded `xc` preview.
 const MAX_SCRIPT_BYTES: usize = 32_768;
-/// Marker appended when `xc` dependency expansion hits a bound.
-const LIMIT_MARKER: &str = "[preview limit reached]";
 /// HTML comment marking a custom `xc` tasks root heading on the next line.
 const XC_HEADING_MARKER: &str = "<!-- xc-heading -->";
 
@@ -436,6 +435,7 @@ impl<'a> MaskParser<'a> {
             args: cmd.args,
             description: cmd.description,
             script: cmd.script,
+            stops: PreviewStops::default(),
         });
     }
 
@@ -500,11 +500,15 @@ pub(super) fn xc(text: &str) -> Vec<Recipe> {
     tasks
         .iter()
         .enumerate()
-        .map(|(idx, task)| Recipe {
-            args: vec![task.name.clone()],
-            description: (!task.description_lines.is_empty())
-                .then(|| task.description_lines.join(" ")),
-            script: expand_xc_script(&tasks, idx),
+        .map(|(idx, task)| {
+            let (script, stops) = expand_xc_script(&tasks, idx);
+            Recipe {
+                args: vec![task.name.clone()],
+                description: (!task.description_lines.is_empty())
+                    .then(|| task.description_lines.join(" ")),
+                script,
+                stops,
+            }
         })
         .collect()
 }
@@ -573,6 +577,7 @@ struct XcTask {
     name: String,
     description_lines: Vec<String>,
     depends_on: Vec<String>,
+    deps_truncated: bool,
     script: Option<String>,
     has_dir: bool,
     malformed: bool,
@@ -584,6 +589,7 @@ impl XcTask {
             name,
             description_lines: Vec::new(),
             depends_on: Vec::new(),
+            deps_truncated: false,
             script: None,
             has_dir: false,
             malformed: false,
@@ -756,8 +762,13 @@ fn parse_xc_attribute(line: &str, task: &mut XcTask) -> XcAttrStatus {
     if key.eq_ignore_ascii_case("req") || key.eq_ignore_ascii_case("requires") {
         for item in raw_val.split(',') {
             let dep = trim_xc(item);
-            if !dep.is_empty() && task.depends_on.len() < MAX_EXPANDED {
+            if dep.is_empty() {
+                continue;
+            }
+            if task.depends_on.len() < MAX_EXPANDED {
                 task.depends_on.push(dep.to_owned());
+            } else {
+                task.deps_truncated = true;
             }
         }
         XcAttrStatus::Valid
@@ -816,7 +827,7 @@ struct XcExpand<'a> {
     seen: Vec<usize>,
     lines: Vec<&'a str>,
     bytes: usize,
-    truncated: bool,
+    stops: PreviewStops,
 }
 
 impl<'a> XcExpand<'a> {
@@ -825,23 +836,28 @@ impl<'a> XcExpand<'a> {
             return;
         }
         if depth >= MAX_DEP_DEPTH || self.seen.len() >= MAX_EXPANDED {
-            self.truncated = true;
+            self.stops.mark(PreviewStops::TRUNCATED);
             return;
         }
         let Some(task) = tasks.get(idx) else {
             return;
         };
         self.seen.push(idx);
+        if task.deps_truncated {
+            self.stops.mark(PreviewStops::TRUNCATED);
+        }
         for dep in &task.depends_on {
             if let Some(dep_idx) = find_xc_task(tasks, dep) {
                 self.visit(tasks, dep_idx, depth.saturating_add(1));
+            } else {
+                self.stops.mark(PreviewStops::UNRESOLVED);
             }
         }
         if let Some(script) = task.script.as_deref() {
             for line in script.lines() {
                 let next_bytes = self.bytes.saturating_add(line.len()).saturating_add(1);
                 if self.lines.len() >= MAX_STEPS || next_bytes > MAX_SCRIPT_BYTES {
-                    self.truncated = true;
+                    self.stops.mark(PreviewStops::TRUNCATED);
                     return;
                 }
                 self.bytes = next_bytes;
@@ -850,22 +866,15 @@ impl<'a> XcExpand<'a> {
         }
     }
 
-    fn finish(self) -> Option<String> {
-        if self.lines.is_empty() && !self.truncated {
-            return None;
-        }
-        let mut out = self.lines.join("\n");
-        if self.truncated {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(LIMIT_MARKER);
-        }
-        Some(out)
+    fn finish(self) -> (Option<String>, PreviewStops) {
+        (
+            (!self.lines.is_empty()).then(|| self.lines.join("\n")),
+            self.stops,
+        )
     }
 }
 
-fn expand_xc_script(tasks: &[XcTask], idx: usize) -> Option<String> {
+fn expand_xc_script(tasks: &[XcTask], idx: usize) -> (Option<String>, PreviewStops) {
     let mut state = XcExpand::default();
     state.visit(tasks, idx, 0);
     state.finish()
@@ -875,7 +884,7 @@ fn expand_xc_script(tasks: &[XcTask], idx: usize) -> Option<String> {
 mod tests {
     use std::fmt::Write as _;
 
-    use super::{LIMIT_MARKER, MAX_RECIPES, MAX_STEPS, Recipe, mask, xc};
+    use super::{MAX_RECIPES, MAX_STEPS, PreviewStops, Recipe, mask, xc};
 
     fn find_by_args<'a>(recipes: &'a [Recipe], args: &[&str]) -> &'a Recipe {
         recipes
@@ -1537,7 +1546,13 @@ echo styled
             Some("echo d\necho c\necho a")
         );
         // Commandless task whose dependency does not exist locally.
-        assert_eq!(find_by_args(&recipes, &["missing-only"]).script, None);
+        let missing = find_by_args(&recipes, &["missing-only"]);
+        assert_eq!(missing.script, None);
+        assert!(missing.stops.has(PreviewStops::UNRESOLVED));
+        assert_eq!(
+            find_by_args(&recipes, &["all"]).stops,
+            PreviewStops::default()
+        );
 
         let styled = find_by_args(&recipes, &["styled-name"]);
         assert_eq!(
@@ -1679,12 +1694,10 @@ echo never ends
             );
         }
         let recipes = xc(&chain);
-        let script = find_by_args(&recipes, &["t0"])
-            .script
-            .as_deref()
-            .unwrap_or_default();
-        assert!(script.ends_with(LIMIT_MARKER));
-        assert!(script.lines().count() <= MAX_STEPS.saturating_add(1));
+        let t0 = find_by_args(&recipes, &["t0"]);
+        assert!(t0.stops.has(PreviewStops::TRUNCATED));
+        let script = t0.script.as_deref().unwrap_or_default();
+        assert!(script.lines().count() <= MAX_STEPS);
 
         let mut many = String::from("## Tasks\n\n");
         let total = MAX_RECIPES.saturating_add(50);

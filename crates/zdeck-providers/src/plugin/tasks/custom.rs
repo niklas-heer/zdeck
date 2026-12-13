@@ -94,6 +94,7 @@ pub(in crate::plugin) fn discover(
                 args: vec![row.value],
                 description: row.description,
                 script: row.script,
+                stops: super::scripts::PreviewStops::default(),
             };
             let Some(task) = recipe_task(&prefix, recipe, &source) else {
                 continue;

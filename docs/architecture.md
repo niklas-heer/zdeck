@@ -173,7 +173,7 @@ Blocking reads stay on their own threads, so a slow provider or a slow PTY read 
 
 The plugin worker gives each built-in completer and the task preview parser the same snapshot of the nearest project files. It never asks a runner to execute or expand a task. For steps that look like they contain credentials, the worker keeps only a placeholder and the highest warning level. It discards the raw text and any explanation that could quote an argument.
 
-The picker passes the selected preview to the prompt. Typed commands use a debounced lookup instead. The core drops late replies if the command, directory or generation changed. See the [decision on task previews](../decisions/2026-12-13_165951961_preview-declared-task-commands-without-running-them.md) for the limits.
+If static inspection skips a step, the picker flags the preview as partial and names the source file. The picker passes the selected preview to the prompt. Typed commands use a debounced lookup instead. The core drops late replies if the command, directory or generation changed. See the [decision on task previews](../decisions/2026-12-13_165951961_preview-declared-task-commands-without-running-them.md) for the limits.
 
 ### Practice and plugin development
 
