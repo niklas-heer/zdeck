@@ -183,11 +183,14 @@ impl OverlayState {
                 output_row(token, selected, self.marked.contains(token.value.as_str()))
             }),
             OverlayKind::Tasks => self.tasks.get(raw).map(|row| OverlayRowView {
-                primary: single_line(&row.task.command),
-                secondary: row.task.description.as_deref().map(single_line),
+                primary: row.display_command.clone(),
+                secondary: row.description.clone(),
                 selected,
                 match_indices: Vec::new(),
-                meta: RowMeta::default(),
+                meta: RowMeta {
+                    label: row.workspace.clone(),
+                    ..RowMeta::default()
+                },
                 marked: false,
                 is_dir: false,
             }),
@@ -312,7 +315,7 @@ fn format_duration(ms: u64) -> String {
 }
 
 /// Replaces control characters, such as newlines in multi-line commands, with spaces.
-fn single_line(text: &str) -> String {
+pub(super) fn single_line(text: &str) -> String {
     text.chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect()

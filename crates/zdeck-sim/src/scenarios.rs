@@ -378,6 +378,7 @@ pub fn project_tasks() -> Vec<ProjectTask> {
     PROJECT_TASKS
         .iter()
         .map(|(command, description)| ProjectTask {
+            workspace: None,
             preview: None,
             command: (*command).to_owned(),
             description: description.map(str::to_owned),
@@ -1165,6 +1166,7 @@ fn deliver_late_tasks_reply(world: &mut SimWorld, checker: &mut InvariantChecker
         source: SourceId::Plugin,
         outcome: Ok(QueryData::ProjectTasks {
             entries: vec![ProjectTask {
+                workspace: None,
                 preview: None,
                 command: LATE_TASK_MARKER.to_owned(),
                 description: None,

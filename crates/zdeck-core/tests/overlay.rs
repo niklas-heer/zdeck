@@ -3,7 +3,7 @@
 use zdeck_core::overlay::matcher::OverlayMatcher;
 use zdeck_core::overlay::{OverlayAccept, OverlayState, file_seed, quote_for_insert, quote_word};
 use zdeck_core::proto::{
-    ByteSpan, DirectoryEntry, FileEntry, Generation, HistoryEntry, OverlayKind,
+    ByteSpan, DirectoryEntry, FileEntry, Generation, HistoryEntry, OverlayKind, ProjectTask,
 };
 
 fn hist(command: &str) -> HistoryEntry {
@@ -1246,4 +1246,215 @@ fn filter_changes_keep_the_selection_contract() {
     overlay.clear_query();
     assert_eq!(overlay.visible_count(), 5);
     assert_eq!(overlay.history_unknown(), 0);
+}
+
+// --- Project tasks overlay (`Alt-T` / `F3`) --------------------------------
+
+fn project_task(workspace: Option<&str>, command: &str, description: Option<&str>) -> ProjectTask {
+    ProjectTask {
+        workspace: workspace.map(str::to_owned),
+        command: command.to_owned(),
+        preview: None,
+        description: description.map(str::to_owned),
+    }
+}
+
+fn task_overlay(entries: Vec<ProjectTask>) -> OverlayState {
+    let mut overlay = OverlayState::tasks(true);
+    overlay.set_tasks(entries, false);
+    overlay
+}
+
+#[test]
+fn tasks_strip_generated_workspace_subshell_for_display_and_accept_full_command() {
+    let entries = vec![
+        project_task(
+            Some("web · packages/web"),
+            "(builtin cd -- ./packages/web && npm run build)",
+            Some("Build web app"),
+        ),
+        project_task(
+            Some("my app · packages/my app"),
+            "(builtin cd -- './packages/my app' && pnpm run 'test:ui')",
+            None,
+        ),
+        project_task(
+            Some("it's app · packages/it's app"),
+            "(builtin cd -- './packages/it'\\''s app' && npm run dev)",
+            None,
+        ),
+        // Local tasks never strip even when their command looks like a cd subshell.
+        project_task(
+            None,
+            "(builtin cd -- ./scripts && sh run.sh)",
+            Some("Local script"),
+        ),
+        // Compound or non-subshell workspace commands are never stripped.
+        project_task(
+            Some("web · packages/web"),
+            "(builtin cd -- ./packages/web && npm run a) && (npm run b)",
+            None,
+        ),
+        project_task(
+            Some("web · packages/web"),
+            "(builtin cd -- ./packages/web && npm run a) || true",
+            None,
+        ),
+        project_task(
+            Some("web · packages/web"),
+            "pnpm --filter web run lint",
+            None,
+        ),
+    ];
+
+    let mut overlay = task_overlay(entries);
+    let view = overlay.to_view(10);
+    let displayed: Vec<(&str, Option<&str>)> = view
+        .rows
+        .iter()
+        .map(|row| (row.primary.as_str(), row.meta.label.as_deref()))
+        .collect();
+    assert_eq!(
+        displayed,
+        vec![
+            ("npm run build", Some("web · packages/web")),
+            ("pnpm run 'test:ui'", Some("my app · packages/my app")),
+            ("npm run dev", Some("it's app · packages/it's app")),
+            ("(builtin cd -- ./scripts && sh run.sh)", None),
+            (
+                "(builtin cd -- ./packages/web && npm run a) && (npm run b)",
+                Some("web · packages/web"),
+            ),
+            (
+                "(builtin cd -- ./packages/web && npm run a) || true",
+                Some("web · packages/web"),
+            ),
+            ("pnpm --filter web run lint", Some("web · packages/web")),
+        ]
+    );
+
+    // Accepting every stripped workspace row still inserts the full original command.
+    assert_eq!(
+        overlay.accept(),
+        Some(OverlayAccept::ReplaceBuffer(
+            "(builtin cd -- ./packages/web && npm run build)".to_owned()
+        ))
+    );
+    overlay.select_next(10);
+    assert_eq!(
+        overlay.accept(),
+        Some(OverlayAccept::ReplaceBuffer(
+            "(builtin cd -- './packages/my app' && pnpm run 'test:ui')".to_owned()
+        ))
+    );
+    overlay.select_next(10);
+    assert_eq!(
+        overlay.accept(),
+        Some(OverlayAccept::ReplaceBuffer(
+            "(builtin cd -- './packages/it'\\''s app' && npm run dev)".to_owned()
+        ))
+    );
+}
+
+#[test]
+fn tasks_search_by_workspace_label_command_and_description() {
+    let mut overlay = task_overlay(vec![
+        project_task(None, "just test", Some("Run workspace tests")),
+        project_task(
+            Some("web · packages/web"),
+            "(builtin cd -- ./packages/web && npm run build)",
+            Some("Bundle frontend assets"),
+        ),
+        project_task(
+            Some("packages/api"),
+            "(builtin cd -- ./packages/api && pnpm run test)",
+            Some("Run API suite"),
+        ),
+    ]);
+
+    // Search by workspace path matches only the api workspace task and accepts the full command.
+    overlay.insert_str("packages/api");
+    let view = overlay.to_view(5);
+    assert_eq!(view.total_count, 1);
+    assert_eq!(view.rows[0].primary, "pnpm run test");
+    assert_eq!(view.rows[0].meta.label.as_deref(), Some("packages/api"));
+    // "pnpm run test Run API suite packages/api": "packages/api" starts at char 28.
+    assert_eq!(view.rows[0].match_indices, (28..40).collect::<Vec<usize>>());
+    assert_eq!(
+        overlay.accept(),
+        Some(OverlayAccept::ReplaceBuffer(
+            "(builtin cd -- ./packages/api && pnpm run test)".to_owned()
+        ))
+    );
+
+    // Multi-term search across workspace name, command, and description.
+    overlay.clear_query();
+    overlay.insert_str("web build assets");
+    let view = overlay.to_view(5);
+    assert_eq!(view.total_count, 1);
+    assert_eq!(view.rows[0].primary, "npm run build");
+    assert_eq!(
+        view.rows[0].meta.label.as_deref(),
+        Some("web · packages/web")
+    );
+    // "npm run build Bundle frontend assets web · packages/web"
+    //  "build" = 8..13, "assets" = 30..36, "web" = 37..40.
+    assert!(view.rows[0].match_indices.contains(&8));
+    assert!(view.rows[0].match_indices.contains(&30));
+    assert!(view.rows[0].match_indices.contains(&37));
+    assert_eq!(
+        overlay.accept(),
+        Some(OverlayAccept::ReplaceBuffer(
+            "(builtin cd -- ./packages/web && npm run build)".to_owned()
+        ))
+    );
+
+    // Stripped "(builtin cd -- ...)" syntax does not pollute search results.
+    overlay.clear_query();
+    overlay.insert_str("cd");
+    assert_eq!(overlay.visible_count(), 0);
+}
+
+#[test]
+fn tasks_preserve_provider_grouping_and_selection_identity_across_updates() {
+    let initial = vec![
+        project_task(None, "npm run build", Some("Build root")),
+        project_task(
+            Some("web · packages/web"),
+            "(builtin cd -- ./packages/web && npm run dev)",
+            None,
+        ),
+        project_task(
+            Some("web · packages/web"),
+            "(builtin cd -- ./packages/web && npm run build)",
+            Some("Build web"),
+        ),
+        project_task(
+            Some("api · packages/api"),
+            "(builtin cd -- ./packages/api && npm run build)",
+            Some("Build api"),
+        ),
+    ];
+    let mut overlay = task_overlay(initial.clone());
+    assert_eq!(overlay.visible_indices(), &[0, 1, 2, 3]);
+
+    // Move selection to web's `npm run build`.
+    overlay.select_next(10);
+    overlay.select_next(10);
+    assert_eq!(
+        overlay.selected_key(),
+        Some("(builtin cd -- ./packages/web && npm run build)")
+    );
+
+    // A refreshed task list keeps selection on web's build, not root's or api's.
+    let mut updated = vec![project_task(None, "just check", None)];
+    updated.extend(initial);
+    overlay.set_tasks(updated, false);
+    assert_eq!(overlay.selected(), 3);
+    assert_eq!(
+        overlay.accept(),
+        Some(OverlayAccept::ReplaceBuffer(
+            "(builtin cd -- ./packages/web && npm run build)".to_owned()
+        ))
+    );
 }

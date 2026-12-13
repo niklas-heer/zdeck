@@ -162,6 +162,7 @@ impl Sim {
         let entries = commands
             .iter()
             .map(|command| ProjectTask {
+                workspace: None,
                 preview: None,
                 command: (*command).to_owned(),
                 description: None,
@@ -849,5 +850,29 @@ fn task_scenarios_leave_the_base_workload_unchanged() {
             base.actions.iter().all(|a| rest.any(|b| b == a)),
             "seed {seed}"
         );
+    }
+}
+
+#[test]
+fn member_search_stages_the_complete_command_and_undo_restores_the_draft() {
+    let member = "(builtin cd -- './apps/web site' && task lint)";
+    for seed in 0..8 {
+        let mut sim = Sim::new(seed);
+        sim.world.providers.tasks.push(ProjectTask {
+            workspace: Some("catalog · apps/web site".into()),
+            command: member.into(),
+            description: Some("Lint the frontend".into()),
+            preview: None,
+        });
+        sim.type_text(DRAFT);
+        sim.key(Key::AltT);
+        sim.type_text("catalog");
+        sim.advance(Micros::from_millis(40));
+        assert_eq!(sim.rows(), ["task lint"]);
+        sim.enter();
+        assert_eq!(sim.editor(), member);
+        sim.key(Key::Undo);
+        assert_eq!(sim.editor(), DRAFT);
+        assert_eq!(sim.submits(), Vec::<String>::new());
     }
 }

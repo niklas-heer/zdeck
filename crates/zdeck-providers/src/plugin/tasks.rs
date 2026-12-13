@@ -299,6 +299,7 @@ impl BuiltinPlugins {
                         .is_some_and(|p| p.script.contains(scripts::HIDDEN))
             });
             out.entries.push(ProjectTask {
+                workspace: None,
                 command: format!("{prefix} {quoted}"),
                 preview,
                 description,

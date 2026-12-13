@@ -1070,6 +1070,8 @@ pub enum QueryData {
 /// One task that can be placed in the editor for review.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectTask {
+    /// Display label for a workspace member. The local project uses `None`.
+    pub workspace: Option<String>,
     /// Full command with a literal, shell-quoted task name.
     pub command: String,
     /// Literal script for static inspection only. Never inserted or executed.

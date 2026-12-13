@@ -823,11 +823,13 @@ fn task_picker_matches_descriptions_and_only_inserts_the_command() {
     let tasks = QueryData::ProjectTasks {
         entries: vec![
             zdeck_core::ProjectTask {
+                workspace: None,
                 preview: None,
                 command: "just serve".into(),
                 description: Some("Start café server".into()),
             },
             zdeck_core::ProjectTask {
+                workspace: None,
                 preview: None,
                 command: "npm run café".into(),
                 description: None,
@@ -912,6 +914,7 @@ fn task_hint_tracks_the_shell_directory_and_retires_after_first_open() {
 
 fn deploy_task() -> zdeck_core::ProjectTask {
     zdeck_core::ProjectTask {
+        workspace: None,
         command: "mise run deploy".into(),
         description: Some("Publish the site".into()),
         preview: Some(zdeck_core::TaskPreview {
