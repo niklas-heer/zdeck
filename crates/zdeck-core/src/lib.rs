@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod assistant;
 pub mod complete;
 pub mod deck;
 pub mod editor;

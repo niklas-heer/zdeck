@@ -31,6 +31,7 @@ zdeck - one install for Bash and Zsh
 
 Usage:
   zdeck [options]             Start an interactive Bash or Zsh session
+  zdeck ask <question>        Match a request to commands with the offline model
   zdeck history [status|clear|forget <command>]
                               Inspect or delete saved zdeck history
   zdeck doctor [--json] [--shell <auto|zsh|bash|path>]
@@ -86,6 +87,7 @@ enum Command {
     Run(Options),
     /// Manage saved runs.
     History(history::Command),
+    Ask(String),
     /// Environment diagnostics.
     Doctor {
         /// Emit JSON instead of a text table.
@@ -112,6 +114,22 @@ enum Command {
     Version,
     /// Print usage help.
     Help,
+}
+
+fn ask(question: &str) -> ExitCode {
+    let rows = zdeck_core::assistant::suggest(question);
+    if rows.is_empty() {
+        eprintln!("No confident local match. Try describing the task in different words.");
+        return ExitCode::FAILURE;
+    }
+    for row in rows {
+        println!(
+            "{}  {}",
+            row.command,
+            row.description.as_deref().unwrap_or_default()
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 fn main() -> ExitCode {
@@ -178,6 +196,7 @@ fn main() -> ExitCode {
         },
         Ok(Command::History(action)) => history::manage(action),
         Ok(Command::Tour) => tour::run(),
+        Ok(Command::Ask(question)) => ask(&question),
         Ok(Command::Version) => {
             println!("zdeck {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -248,6 +267,13 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     while let Some(arg) = iter.next() {
         let at_start = std::mem::replace(&mut first, false);
         match arg {
+            "ask" if at_start => {
+                let text = iter.collect::<Vec<_>>().join(" ");
+                if text.trim().is_empty() || text.len() > 4096 {
+                    return Err("Use zdeck ask <question> (up to 4096 bytes)".into());
+                }
+                return Ok(Command::Ask(text));
+            }
             "history" if at_start => {
                 let command = match iter.next() {
                     None | Some("status") => history::Command::Status,
