@@ -261,6 +261,9 @@ You need `zsh` and a stable Rust toolchain (pinned in [rust-toolchain.toml](rust
 # Install zdeck into ~/.cargo/bin
 cargo install --path crates/zdeck-cli
 
+# Practice the shortcuts on sample data
+zdeck tour
+
 # Start zdeck in your current terminal
 zdeck
 
@@ -287,6 +290,7 @@ Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](h
 | `--theme <name\|path>` | Pick `auto`, `omarchy`, any built-in preset, or a TOML theme file |
 | `--native` | Run the resolved shell with no `zdeck` hooks (raw passthrough) |
 | `--config <path>` | Load a specific config file instead of the default path |
+| `zdeck tour` | Practice four shortcuts on sample data or pipe the guide as plain text |
 | `zdeck settings` | Open the interactive terminal settings UI with live preview |
 | `zdeck themes` | List built-in color themes (with swatches on color TTYs, plain names when piped) |
 | `zdeck doctor [--shell ...] [--json]` | Check active shell, Bash version/tier, optional tools, Omarchy theme, and config health |

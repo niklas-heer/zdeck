@@ -11,6 +11,7 @@ mod reactor;
 mod settings;
 mod shell;
 mod theme_watch;
+mod tour;
 
 use std::fmt::Write as _;
 use std::io::IsTerminal as _;
@@ -37,6 +38,7 @@ Usage:
                               Preview a plugin's menu for a typed line with a mock host
   zdeck settings              Change theme, icons, keys, and abbreviations interactively
   zdeck themes                List color themes with swatches (plain names when piped)
+  zdeck tour                  Practice the time-saving keys on sample data (nothing runs)
   zdeck version               Print the version
   zdeck help                  Print this help
 
@@ -53,6 +55,7 @@ Options:
   -h, --help                  Print this help
 
 Examples:
+  zdeck tour                  Learn Alt-T, Alt-O, Ctrl-R @failed, and F1 in two minutes
   zdeck settings              Pick a theme with a live preview and save it
   zdeck --theme tokyo-night   Try a built-in theme without editing the config
   zdeck --theme ./mine.toml   Use a custom theme file
@@ -87,6 +90,8 @@ enum Command {
     },
     /// Sandboxed Morrow plugin management (`check`, `test`, `list`, `iface`).
     Plugins(plugins::PluginsCommand),
+    /// Interactive keyboard tutorial on sample data.
+    Tour,
     /// Print the version.
     Version,
     /// Print usage help.
@@ -121,6 +126,7 @@ fn main() -> ExitCode {
         }
         Ok(Command::Settings { config_path }) => settings::run(config_path),
         Ok(Command::Plugins(cmd)) => plugins::run(&cmd),
+        Ok(Command::Tour) => tour::run(),
         Ok(Command::Version) => {
             println!("zdeck {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -195,6 +201,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             "plugins" if at_start => return parse_plugins(iter),
             "themes" if at_start => return no_more(iter, Command::Themes),
             "settings" if at_start => return parse_settings(iter),
+            "tour" if at_start => return no_more(iter, Command::Tour),
             "version" if at_start => return no_more(iter, Command::Version),
             "help" if at_start => return no_more(iter, Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
@@ -856,6 +863,9 @@ mod tests {
             })
         );
         assert_eq!(parse(&["themes"]), Ok(Command::Themes));
+        assert_eq!(parse(&["tour"]), Ok(Command::Tour));
+        assert!(parse(&["tour", "--fast"]).is_err());
+        assert!(parse(&["--login", "tour"]).is_err());
         assert_eq!(
             parse(&["settings"]),
             Ok(Command::Settings { config_path: None })

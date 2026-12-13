@@ -20,6 +20,7 @@ pub mod recall;
 pub mod session;
 pub mod syntax;
 pub mod term;
+pub mod tour;
 pub mod view;
 pub mod xray;
 

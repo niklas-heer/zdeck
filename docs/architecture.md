@@ -175,13 +175,17 @@ The plugin worker gives each built-in completer and the task preview parser the 
 
 The picker passes the selected preview to the prompt. Typed commands use a debounced lookup instead. The core drops late replies if the command, directory or generation changed. See the [decision on task previews](../decisions/2026-12-13_165951961_preview-declared-task-commands-without-running-them.md) for the limits.
 
+### Practice and plugin development
+
+`zdeck tour` drives a pure state machine with sample data. The CLI handles input, resize events and terminal restoration. The tour starts no shell. `zdeck plugins try` runs one completion against a mock host and uses the same insertion logic as the live menu.
+
 ## Testing
 
 Each crate has unit and integration tests. Three suites go further:
 
 - **Deterministic simulation (`zdeck-sim`).** The harness runs the production `Deck` and presenter. It uses a virtual terminal, a fake Zsh actor, fake providers, and a seeded scheduler. One `u64` seed fixes every random choice: byte chunking, latency, and the workload. A failing seed can be replayed exactly. `minimize_steps` reduces a failing event sequence to a smaller one that still fails. The harness runs fifteen checks, labeled I1 through I15, over terminal state and keybinding behavior.
 - **Virtual terminal oracle.** Every byte that `zdeck` writes goes through two independent parsers, `vt100` and `vte`. The oracle checks that the screen state matches the model.
-- **End-to-end (`zdeck-e2e`).** These tests start a real Zsh on an outer PTY and drive the `zdeck` binary with real keys.
+- **End-to-end (`zdeck-e2e`).** These tests drive the binary in a PTY with Zsh, Bash or the standalone tour.
 
 Run them with the commands in the [README](../README.md#development).
 
