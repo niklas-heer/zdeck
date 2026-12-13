@@ -132,7 +132,7 @@ fn chosen(words: List<String>) -> List<String> {
     out
 }
 
-pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> uses [zdeck.read_project_file] {
     let Some("make") = ctx.words.first() else {
         return []
     }

@@ -154,7 +154,7 @@ fn wants_task(words: List<String>) -> Bool {
     }
 }
 
-pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> uses [zdeck.read_project_file] {
     let Some("mise") = ctx.words.first() else {
         return []
     }

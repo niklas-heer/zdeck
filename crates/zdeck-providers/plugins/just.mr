@@ -129,7 +129,7 @@ fn positionals(words: List<String>) -> List<String> {
     out
 }
 
-pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> uses [zdeck.read_project_file] {
     let Some("just") = ctx.words.first() else {
         return []
     }

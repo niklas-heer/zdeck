@@ -38,7 +38,7 @@ Every hot path runs in compiled Rust with zero async runtime overhead and lazy Z
 | --- | ---: | --- |
 | Cold boot to first prompt (Zsh) | **6.5 ms** | Median of 10 runs (6.1 ms min) with clean `.zshrc` |
 | Cold boot to first prompt (Bash 5.3) | **20.4 ms** | Median of 10 runs (19.8 ms min) with `--shell bash` |
-| Stripped binary size | **5.04 MiB** | Includes embedded Morrow v0.8.0 VM and 7 built-in completers |
+| Stripped binary size | **5.04 MiB** | Measured with Morrow v0.8.0 and 7 built-in completers |
 | Idle memory (RSS) | **6.30 MiB** | Measured after first Zsh prompt settles |
 | Keystroke to ANSI frame | **66.7 µs** | 86.0 µs p95 (~15,000 FPS) |
 | Live command-validity highlight | **15.1 µs** | 16.1 µs p95 across 5,000 commands in `$PATH` |
@@ -96,7 +96,7 @@ Press `Tab` to mark multiple tokens in source order and `Enter` to insert them a
 
 ### Zero-config project task completers (built-in Morrow plugins)
 
-`zdeck` embeds [Morrow](https://github.com/morrow-lang/morrow) (`v0.8.0`), a tiny zero-dependency bytecode VM, and ships seven built-in project completers that compile lazily on first use with zero startup overhead:
+`zdeck` embeds [Morrow](https://github.com/morrow-lang/morrow) (`v1.0.0`), a tiny zero-dependency bytecode VM, and ships seven built-in project completers that compile lazily on first use with zero startup overhead:
 
 - **`mise`**: completes tasks from `mise.toml` / `.mise.toml` with descriptions
 - **`just`** and **`make`**: completes recipes and targets from `justfile` / `Makefile`
@@ -354,7 +354,7 @@ Three verification suites guard every change across 14 formal invariants (I1–I
 | `zdeck-shell` | Zsh `ZDOTDIR` and tiered Bash `--rcfile` bootstraps, close-on-exec FIFO RPC (`vars`, live `$PATH`), and wire codec |
 | `zdeck-pty` | Unix PTY host, idempotent raw-mode `TerminalGuard`, FIFOs, and OS signals |
 | `zdeck-tui` | Custom `DeckBackend`, inline presenter, 17 presets, Omarchy parser, contrast derivation, icons, and widgets |
-| `zdeck-providers` | Bounded worker pool, Morrow `v0.8.0` plugins, local command knowledge (`whatis`/`tldr`/provenance), X-Ray glob preview, Carapace, Cobra, Atuin, Zoxide, and Git |
+| `zdeck-providers` | Bounded worker pool, Morrow `v1.0.0` plugins, local command knowledge (`whatis`/`tldr`/provenance), X-Ray glob preview, Carapace, Cobra, Atuin, Zoxide, and Git |
 | `zdeck-sim` | Deterministic simulation harness (I1–I14), virtual terminal oracle, delta minimizer, soak, and benchmarks |
 | `zdeck-e2e` | Real-Zsh and real-Bash outer-PTY integration suite driving the compiled `zdeck` binary |
 | `zdeck-cli` | The `zdeck` binary: CLI flags, config loader, `toml_edit` writer, Omarchy & plugin watchers, `zdeck settings`, `zdeck plugins`, `zdeck doctor`, and reactor |

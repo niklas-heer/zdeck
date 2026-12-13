@@ -96,7 +96,7 @@ fn wants_script(tool: String, words: List<String>) -> Bool {
     }
 }
 
-pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> uses [zdeck.read_project_file] {
     let Some(tool) = ctx.words.first() else {
         return []
     }

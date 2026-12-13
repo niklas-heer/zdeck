@@ -206,7 +206,7 @@ fn values_for(slot: Slot, prefix: String, current: String) -> List<zdeck.Candida
     items.filter(|item| item.name.starts_with(current)).map(|item| row(prefix + item.name, item.about))
 }
 
-pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> uses [zdeck.read_project_file] {
     let Some("cargo") = ctx.words.first() else {
         return []
     }

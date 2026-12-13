@@ -782,3 +782,22 @@ fn builtin_completers_pass_shrinking_property_fuzz_tests() {
         );
     }
 }
+
+#[test]
+fn builtin_cannot_silently_gain_another_builtin_permission() {
+    // The host policy allows both file reads and SSH aliases. The mise
+    // completer's own contract must still reject SSH, even through a helper.
+    let source = include_str!("../plugins/mise.mr").replace(
+        "let mut pieces: List<String> = []",
+        "let mut pieces: List<String> = zdeck.ssh_hosts()",
+    );
+    let error = check_plugin_source(
+        "builtin_mise",
+        &source,
+        &CapabilityPolicy::builtin_default(),
+        &builtin_limits(),
+    )
+    .expect_err("mise should only reach project files");
+    assert!(matches!(error, PluginLoadError::Compile(_)));
+    assert!(error.human_message().contains("ssh_hosts"));
+}

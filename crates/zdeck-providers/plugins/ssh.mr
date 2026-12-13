@@ -46,7 +46,7 @@ fn split_user(current: String) -> Destination {
     }
 }
 
-pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> uses [zdeck.ssh_hosts] {
     let Some(tool) = ctx.words.first() else {
         return []
     }

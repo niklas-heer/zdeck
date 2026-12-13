@@ -1,6 +1,6 @@
 # Plugins
 
-`zdeck` embeds the [Morrow](https://github.com/morrow-lang/morrow) bytecode VM (`v0.8.0`) to run typed completion plugins and optional pure config files. Every plugin is typechecked and statically capability-audited before a single instruction runs, and executes in fuel-bounded slices so new keystrokes interrupt it immediately.
+`zdeck` embeds the [Morrow](https://github.com/morrow-lang/morrow) bytecode VM (`v1.0.0`) to run typed completion plugins and optional pure config files. Every plugin is typechecked and statically capability-audited before a single instruction runs, and executes in fuel-bounded slices so new keystrokes interrupt it immediately.
 
 ## Three plugin layers
 
@@ -70,7 +70,7 @@ import zdeck
 pub const COMMANDS: List<String> = ["deploy"]
 pub const READS: List<String> = ["deploy.toml"]
 
-pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> uses [zdeck.git_branches] {
     let branches = zdeck.git_branches(ctx.cwd)
     branches
         .filter(|b| b.starts_with(ctx.current))
@@ -82,6 +82,8 @@ pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
         ))
 }
 ```
+
+The optional `uses` list limits which host functions the completer can call, even through helpers. Morrow rejects a call outside that list at compile time. Each built-in declares its own limit. The host still checks permissions when it loads the plugin.
 
 Available host functions:
 

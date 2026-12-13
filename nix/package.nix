@@ -14,12 +14,7 @@ rustPlatform.buildRustPackage {
 
   src = lib.cleanSource ../.;
 
-  cargoLock = {
-    lockFile = ../Cargo.lock;
-    outputHashes = {
-      "morrow-0.8.0" = "sha256-nHXqssx8aO/491FUEx0RHyvKMZspivSZkLzuBx2aHFc=";
-    };
-  };
+  cargoLock.lockFile = ../Cargo.lock;
   cargoBuildFlags = [
     "-p"
     "zdeck-cli"
