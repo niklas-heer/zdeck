@@ -296,7 +296,7 @@ Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](h
 | `Tab` / `Shift-Tab` | Trigger completions (including Cobra `__complete`), insert LCP, or move selection |
 | `Right` / `End` / `Ctrl-E` | Accept inline ghost text at the end of the line (`Alt-F` accepts one word) |
 | `Up` / `Down` | Open and browse History Recall mode (or cycle history / move completion selection) |
-| `Ctrl-R` | Open multi-token fuzzy history search |
+| `Ctrl-R` | Search history with optional `@here`, `@below`, `@failed` and `@ok` filters |
 | `Ctrl-T` | Open streaming fuzzy file picker (`Tab` marks multiple paths, `Enter` inserts quoted) |
 | `Alt-T`, `F3` | Search project tasks and press `Enter` to edit the selected command |
 | `Alt-O`, `Ctrl-O` | Pick from the last output. `Enter` inserts quoted tokens. `Ctrl-E` prepares an editor or Git command |

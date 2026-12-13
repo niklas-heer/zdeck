@@ -14,6 +14,7 @@
 //! list. Until then the selection stays pinned to the best match at the top.
 
 mod filter;
+mod history_query;
 pub mod matcher;
 mod shell;
 mod view;
@@ -23,11 +24,14 @@ use std::collections::BTreeSet;
 
 use crate::output::quote_literal_word;
 use crate::proto::{
-    ByteSpan, DirectoryEntry, FileEntry, Generation, HistoryEntry, OutputToken, OverlayKind,
-    PendingTrustPlugin, ProjectTask, TrustDecision,
+    ByteSpan, DirectoryEntry, FileEntry, Generation, HistoryEntry, HistoryExit, OutputToken,
+    OverlayKind, PendingTrustPlugin, ProjectTask, TrustDecision,
 };
 use matcher::OverlayMatcher;
 
+pub use history_query::{
+    Admission, HISTORY_FILTERS, HistoryPlace, HistoryQuery, filters_starting_with,
+};
 pub use shell::{FileSeed, file_seed, quote_for_insert, quote_word};
 
 /// Result of accepting the highlighted overlay row.
@@ -104,6 +108,8 @@ pub struct OverlayState {
     kind: OverlayKind,
     query: String,
     history: Vec<HistoryEntry>,
+    history_draft_bytes: usize,
+    local_records: usize,
     directories: Vec<DirectoryEntry>,
     files: Vec<FileEntry>,
     themes: Vec<(String, String)>,
@@ -133,6 +139,15 @@ pub struct OverlayState {
     path_prefix: String,
     /// Editor span replaced on accept, when the overlay was seeded from a word.
     replace_span: Option<ByteSpan>,
+    /// Shell working directory that `@here` and `@below` compare against.
+    history_cwd: String,
+    /// The `History` query split into search text and `@` filters.
+    history_query: HistoryQuery,
+    /// History records hidden only because they lack filtered metadata.
+    history_unknown: usize,
+    /// Search text and filters of the last provider request, to skip
+    /// re-queries when only a pending `@` word changed.
+    history_sent: Option<(String, HistoryPlace, HistoryExit)>,
 }
 
 impl OverlayState {
@@ -143,6 +158,8 @@ impl OverlayState {
             kind,
             query: String::new(),
             history: Vec::new(),
+            history_draft_bytes: 0,
+            local_records: 0,
             directories: Vec::new(),
             files: Vec::new(),
             themes: Vec::new(),
@@ -160,7 +177,71 @@ impl OverlayState {
             marked: BTreeSet::new(),
             path_prefix: String::new(),
             replace_span: None,
+            history_cwd: String::new(),
+            history_query: HistoryQuery {
+                text: String::new(),
+                place: HistoryPlace::Anywhere,
+                exit: HistoryExit::Any,
+                pending: None,
+            },
+            history_unknown: 0,
+            history_sent: None,
         }
+    }
+
+    /// Records the current search text and filters as sent to the provider.
+    ///
+    /// Returns `false` when they equal the previous request, so the caller can
+    /// keep the in-flight reply instead of re-querying.
+    pub(crate) fn note_history_request(&mut self) -> bool {
+        let query = &self.history_query;
+        let request = (query.text.clone(), query.place, query.exit);
+        if self.history_sent.as_ref() == Some(&request) {
+            return false;
+        }
+        self.history_sent = Some(request);
+        true
+    }
+
+    /// Sets the directory `@here` and `@below` compare against and re-filters.
+    ///
+    /// ```
+    /// use zdeck_core::{HistoryEntry, OverlayKind};
+    /// use zdeck_core::overlay::OverlayState;
+    ///
+    /// let run = |command: &str, cwd: &str, exit: i32| HistoryEntry {
+    ///     command: command.into(),
+    ///     cwd: Some(cwd.into()),
+    ///     exit_code: Some(exit),
+    ///     duration_ms: None,
+    ///     age_secs: None,
+    /// };
+    /// let mut overlay = OverlayState::new(OverlayKind::History);
+    /// overlay.set_history_cwd("/repo");
+    /// overlay.set_history(vec![run("make", "/repo", 2), run("make", "/tmp", 2), run("ls", "/repo", 0)]);
+    /// overlay.insert_str("@here @failed");
+    /// assert_eq!(overlay.visible_count(), 1);
+    /// ```
+    pub fn set_history_cwd(&mut self, cwd: &str) {
+        if self.history_cwd != cwd {
+            cwd.clone_into(&mut self.history_cwd);
+            self.history_sent = None;
+            let anchor = self.anchor();
+            self.refresh_from(anchor);
+        }
+    }
+
+    /// Returns the `History` query split into search text and `@` filters.
+    #[must_use]
+    pub const fn history_query(&self) -> &HistoryQuery {
+        &self.history_query
+    }
+
+    /// Returns how many history records the active filters hid only because
+    /// they lack a recorded directory or exit status.
+    #[must_use]
+    pub const fn history_unknown(&self) -> usize {
+        self.history_unknown
     }
 
     /// Creates a `Files` overlay awaiting the walk started under `open_generation`.
@@ -504,9 +585,32 @@ impl OverlayState {
         true
     }
 
+    pub(crate) fn seed_history(&mut self, draft: &str, entries: Vec<HistoryEntry>) {
+        self.history_draft_bytes = draft.len();
+        self.local_records = entries.len();
+        self.history = entries;
+        draft.clone_into(&mut self.query);
+        self.on_query_changed();
+    }
+
+    pub(crate) fn update_remote_history(&mut self, entries: Vec<HistoryEntry>) {
+        let anchor = self.anchor();
+        self.history.truncate(self.local_records);
+        // Keep commands recorded in this session. Once Atuin answers,
+        // its metadata replaces the bare shell-history fallback.
+        if self.history_query.is_filtered() || !entries.is_empty() {
+            self.history
+                .retain(|row| row.cwd.is_some() || row.exit_code.is_some());
+            self.local_records = self.history.len();
+        }
+        self.history.extend(entries);
+        self.refresh_from(anchor);
+    }
+
     /// Replaces the history entries and re-ranks, keeping the selection by identity.
     pub fn set_history(&mut self, entries: Vec<HistoryEntry>) {
         let anchor = self.anchor();
+        self.local_records = 0;
         self.history = entries;
         self.refresh_from(anchor);
     }
@@ -705,11 +809,10 @@ impl OverlayState {
     fn matcher(&self) -> OverlayMatcher {
         match self.kind {
             OverlayKind::Directory | OverlayKind::Files => OverlayMatcher::for_paths(&self.query),
-            OverlayKind::History
-            | OverlayKind::Themes
-            | OverlayKind::Tasks
-            | OverlayKind::Output
-            | OverlayKind::Trust => OverlayMatcher::new(&self.query),
+            OverlayKind::History => OverlayMatcher::new(&self.history_query.text),
+            OverlayKind::Themes | OverlayKind::Tasks | OverlayKind::Output | OverlayKind::Trust => {
+                OverlayMatcher::new(&self.query)
+            }
         }
     }
 
@@ -718,14 +821,36 @@ impl OverlayState {
     /// Ties fall back to recency for history (earlier is newer), frecency for
     /// directories, shorter-then-lexicographic paths for files, and registry
     /// order for themes and source order for output tokens.
-    fn ranked(&self) -> Vec<usize> {
+    fn ranked(&mut self) -> Vec<usize> {
         let mut matcher = self.matcher();
         match self.kind {
-            OverlayKind::History => filter::rank(
-                &mut matcher,
-                self.history.iter().map(|entry| entry.command.as_str()),
-                |_, _| Ordering::Equal,
-            ),
+            OverlayKind::History => {
+                let mut ranked = filter::rank(
+                    &mut matcher,
+                    self.history.iter().map(|entry| entry.command.as_str()),
+                    |_, _| Ordering::Equal,
+                );
+                // Keep the newest matching run. A success in another
+                // directory must not shadow an earlier failure here.
+                let mut seen = std::collections::HashSet::new();
+                let mut unknown = std::collections::HashSet::new();
+                ranked.retain(|&raw| {
+                    let Some(entry) = self.history.get(raw) else {
+                        return false;
+                    };
+                    let key = entry.command.as_str();
+                    match self.history_query.admit(entry, &self.history_cwd) {
+                        Admission::Match => seen.insert(key),
+                        Admission::Unknown => {
+                            unknown.insert(key);
+                            false
+                        }
+                        Admission::Reject => false,
+                    }
+                });
+                self.history_unknown = unknown.difference(&seen).count();
+                ranked
+            }
             OverlayKind::Directory => filter::rank(
                 &mut matcher,
                 self.directories.iter().map(|entry| entry.path.as_str()),
@@ -764,6 +889,10 @@ impl OverlayState {
     }
 
     fn on_query_changed(&mut self) {
+        if self.kind == OverlayKind::History {
+            self.history_draft_bytes = self.history_draft_bytes.min(self.query.len());
+            self.history_query = HistoryQuery::parse_after(&self.query, self.history_draft_bytes);
+        }
         self.selected = 0;
         self.scroll_offset = 0;
         self.track_selection = false;
@@ -788,7 +917,6 @@ impl OverlayState {
     /// Re-ranks the rows, then moves the selection onto `anchor` when it is still visible.
     fn refresh_from(&mut self, anchor: Option<String>) {
         self.visible = self.ranked();
-
         if let Some(position) = anchor.and_then(|anchor| {
             self.visible
                 .iter()

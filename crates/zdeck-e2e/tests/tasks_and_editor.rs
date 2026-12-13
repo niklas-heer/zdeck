@@ -326,3 +326,22 @@ fn zsh_alt_o_ctrl_e_prepares_editor_and_enter_inserts_literally() {
 fn bash_alt_o_ctrl_e_prepares_editor_and_enter_inserts_literally() {
     exercise_output_editor_and_insert(bash());
 }
+
+#[test]
+fn bash_history_filters_work_without_an_external_history_database() {
+    let s = boot(bash());
+    run(&s, "echo successful");
+    run(&s, "false");
+    let mark = s.raw_len();
+    s.send_bytes(b"\x12@here @failed").unwrap();
+    s.wait_until("only the failed shell command in Ctrl-R", T, |s| {
+        overlay_result_rows(s, "History").is_some_and(|rows| {
+            rows.iter().any(|r| r.contains("false"))
+                && !rows.iter().any(|r| r.contains("successful"))
+        })
+    })
+    .unwrap();
+    s.send_bytes(ENTER).unwrap();
+    wait_buffer(&s, "❯ false");
+    assert_not_executed(&s, mark, "recalling a failed command");
+}

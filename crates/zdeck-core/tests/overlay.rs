@@ -1030,7 +1030,7 @@ fn history_and_directory_views_carry_structured_meta_and_footer() {
     );
     assert_eq!(
         view.footer_hint.as_deref(),
-        Some("Enter edit · Up/Down navigate · Esc cancel")
+        Some("Enter edit · Filter @here @below @failed @ok · Esc cancel")
     );
 
     let mut overlay = OverlayState::new(OverlayKind::Directory);
@@ -1109,4 +1109,141 @@ fn seeded_file_streaming_preserves_invariants() {
             }
         }
     }
+}
+
+// --- History `@` filters ---------------------------------------------------
+
+fn ran(command: &str, cwd: Option<&str>, exit_code: Option<i32>) -> HistoryEntry {
+    HistoryEntry {
+        cwd: cwd.map(str::to_owned),
+        exit_code,
+        ..hist(command)
+    }
+}
+
+fn filtered_overlay() -> OverlayState {
+    let mut overlay = OverlayState::new(OverlayKind::History);
+    overlay.set_history_cwd("/repo");
+    overlay.set_history(vec![
+        ran("cargo test", Some("/repo"), Some(101)),
+        ran("cargo build", Some("/repo/crates/a"), Some(0)),
+        ran("cargo fmt", Some("/other"), Some(1)),
+        ran("cargo doc", None, None),
+        ran("make", Some("/repo"), Some(2)),
+    ]);
+    overlay
+}
+
+#[test]
+fn history_filters_compose_with_text_in_any_order() {
+    let mut overlay = filtered_overlay();
+    overlay.insert_str("@failed");
+    assert_eq!(
+        visible_commands(&overlay),
+        ["cargo test", "cargo fmt", "make"]
+    );
+    overlay.insert_str(" cargo");
+    assert_eq!(visible_commands(&overlay), ["cargo test", "cargo fmt"]);
+    overlay.insert_str(" @here");
+    assert_eq!(visible_commands(&overlay), ["cargo test"]);
+
+    let mut reordered = filtered_overlay();
+    reordered.insert_str("@here cargo @failed");
+    assert_eq!(visible_commands(&reordered), ["cargo test"]);
+}
+
+#[test]
+fn below_and_ok_filters_select_subdirectories_and_successes() {
+    let mut overlay = filtered_overlay();
+    overlay.insert_str("@below");
+    assert_eq!(
+        visible_commands(&overlay),
+        ["cargo test", "cargo build", "make"]
+    );
+    overlay.insert_str(" @ok");
+    assert_eq!(visible_commands(&overlay), ["cargo build"]);
+}
+
+#[test]
+fn records_without_metadata_are_hidden_and_counted() {
+    let mut overlay = filtered_overlay();
+    overlay.insert_str("@failed");
+    assert_eq!(overlay.history_unknown(), 1);
+    let view = overlay.to_view(5);
+    assert_eq!(
+        view.footer_hint.as_deref(),
+        Some("@failed · 1 hidden, no exit status · Enter edit · Esc cancel")
+    );
+
+    overlay.insert_str(" doc");
+    let view = overlay.to_view(5);
+    assert_eq!(view.total_count, 0);
+    assert_eq!(
+        view.empty_hint.as_deref(),
+        Some("No @failed matches · 1 hidden, no exit status")
+    );
+}
+
+#[test]
+fn unknown_cwd_never_matches_directory_filters() {
+    let mut overlay = OverlayState::new(OverlayKind::History);
+    overlay.set_history(vec![ran("ls", Some("/repo"), Some(0))]);
+    overlay.insert_str("@here");
+    assert_eq!(overlay.visible_count(), 0);
+    assert_eq!(
+        overlay.to_view(5).empty_hint.as_deref(),
+        Some("No @here matches: current directory not known yet")
+    );
+    overlay.set_history_cwd("/repo");
+    assert_eq!(overlay.visible_count(), 1);
+}
+
+#[test]
+fn pending_filter_word_hints_completions_without_filtering_by_text() {
+    let mut overlay = filtered_overlay();
+    overlay.insert_str("make @f");
+    assert_eq!(visible_commands(&overlay), ["make"]);
+    assert_eq!(
+        overlay.to_view(5).footer_hint.as_deref(),
+        Some("Filter @failed non-zero exit · Esc cancel")
+    );
+    overlay.backspace();
+    assert_eq!(
+        overlay.to_view(5).footer_hint.as_deref(),
+        Some("Filter @here · @below · @failed · @ok · Esc cancel")
+    );
+}
+
+#[test]
+fn unknown_at_words_and_plain_queries_search_as_before() {
+    let mut overlay = history_overlay(&["git commit -m '@team ping'", "git push"]);
+    overlay.insert_str("@team");
+    assert_eq!(visible_commands(&overlay), ["git commit -m '@team ping'"]);
+    assert_eq!(overlay.history_unknown(), 0);
+    let view = overlay.to_view(5);
+    assert_eq!(view.rows[0].match_indices.len(), 5);
+}
+
+#[test]
+fn filtered_view_highlights_only_search_text() {
+    let mut overlay = filtered_overlay();
+    overlay.insert_str("@failed make");
+    let view = overlay.to_view(5);
+    assert_eq!(view.query, "@failed make");
+    assert_eq!(view.rows[0].match_indices, [0, 1, 2, 3]);
+}
+
+#[test]
+fn filter_changes_keep_the_selection_contract() {
+    let mut overlay = filtered_overlay();
+    overlay.select_next(5);
+    overlay.insert_str("@ok");
+    assert_eq!(overlay.selected(), 0);
+    assert_eq!(
+        overlay.accept(),
+        Some(OverlayAccept::ReplaceBuffer("cargo build".into()))
+    );
+    overlay.clear_query();
+    assert_eq!(overlay.visible_count(), 5);
+    assert_eq!(overlay.history_unknown(), 0);
 }

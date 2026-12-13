@@ -4,10 +4,10 @@
 
 use super::{DIRECTORY_LIMIT, Deck, FILE_WALK_LIMIT, HISTORY_SEARCH_LIMIT};
 use crate::output::{CAPTURE_DISABLED_HINT, IN_QUOTES_HINT};
-use crate::overlay::{FileSeed, OverlayAccept, OverlayState, file_seed};
+use crate::overlay::{FileSeed, HistoryPlace, OverlayAccept, OverlayState, file_seed};
 use crate::proto::{
-    Action, ByteSpan, Effect, FileEntry, Generation, Mode, OverlayKind, QueryKind, QueryRequest,
-    QuoteState, SourceId,
+    Action, ByteSpan, Effect, FileEntry, Generation, HistoryEntry, Mode, OverlayKind, QueryKind,
+    QueryRequest, QuoteState, SourceId,
 };
 use crate::{syntax, view};
 
@@ -203,11 +203,7 @@ impl Deck {
     /// The `Files` and `Themes` overlays filter locally only: re-querying would
     /// restart the file walk on every keystroke.
     pub(super) fn requery_overlay(&mut self, effects: &mut Vec<Effect>) {
-        let Some((kind, query)) = self
-            .overlay
-            .as_ref()
-            .map(|overlay| (overlay.kind(), overlay.query().to_owned()))
-        else {
+        let Some(kind) = self.overlay.as_ref().map(OverlayState::kind) else {
             return;
         };
         if matches!(
@@ -220,8 +216,18 @@ impl Deck {
         ) {
             return;
         }
+        // Typing a filter word only re-filters locally until it completes;
+        // the in-flight reply for unchanged text and filters stays valid.
+        if kind == OverlayKind::History
+            && !self
+                .overlay
+                .as_mut()
+                .is_some_and(OverlayState::note_history_request)
+        {
+            return;
+        }
         self.bump_generation(effects);
-        if let Some((source, kind)) = self.overlay_query(kind, query) {
+        if let Some((source, kind)) = self.overlay_query() {
             effects.push(Effect::StartQuery(QueryRequest {
                 generation: self.generation,
                 source,
@@ -232,24 +238,30 @@ impl Deck {
 
     /// Provider and query for an overlay with filter text `query`, or `None`
     /// for overlays filled from local state (the `F2` theme picker).
-    pub(super) fn overlay_query(
-        &self,
-        kind: OverlayKind,
-        query: String,
-    ) -> Option<(SourceId, QueryKind)> {
-        let request = match kind {
-            OverlayKind::History => (
-                SourceId::Atuin,
-                QueryKind::HistorySearch {
-                    query,
-                    cwd: self.last_meta.cwd.clone(),
-                    limit: HISTORY_SEARCH_LIMIT,
-                },
-            ),
+    ///
+    /// `Ctrl-R` sends only the search text; `@` filter words travel as
+    /// structured fields so the provider never searches for them literally.
+    fn overlay_query(&self) -> Option<(SourceId, QueryKind)> {
+        let overlay = self.overlay.as_ref()?;
+        let request = match overlay.kind() {
+            OverlayKind::History => {
+                let parsed = overlay.history_query();
+                (
+                    SourceId::Atuin,
+                    QueryKind::HistorySearch {
+                        query: parsed.text.clone(),
+                        cwd: self.last_meta.cwd.clone(),
+                        cwd_only: parsed.place == HistoryPlace::Here
+                            && !self.last_meta.cwd.is_empty(),
+                        exit: parsed.exit,
+                        limit: HISTORY_SEARCH_LIMIT,
+                    },
+                )
+            }
             OverlayKind::Directory => (
                 SourceId::Zoxide,
                 QueryKind::Directories {
-                    query,
+                    query: overlay.query().to_owned(),
                     limit: DIRECTORY_LIMIT,
                 },
             ),
@@ -293,15 +305,13 @@ impl Deck {
         } else {
             OverlayState::new(kind)
         };
-        let initial = if kind == OverlayKind::History {
-            overlay.set_history(self.local_history_entries());
-            self.editor.text().to_owned()
-        } else {
-            String::new()
-        };
-        overlay.insert_str(&initial);
-        let request = self.overlay_query(kind, initial);
+        if kind == OverlayKind::History {
+            overlay.set_history_cwd(&self.last_meta.cwd);
+            overlay.seed_history(self.editor.text(), self.local_history_entries());
+            overlay.note_history_request();
+        }
         self.overlay = Some(overlay);
+        let request = self.overlay_query();
         self.bump_generation(effects);
         if let Some((source, query)) = request {
             effects.push(Effect::StartQuery(QueryRequest {
@@ -469,29 +479,29 @@ impl Deck {
         Some(format!("{}/{root}", cwd.trim_end_matches('/')))
     }
 
-    /// Converts local Zsh/session history into deduplicated newest-first overlay entries.
-    pub(super) fn local_history_entries(&self) -> Vec<crate::proto::HistoryEntry> {
-        let mut seen = std::collections::HashSet::new();
-        let mut entries = Vec::new();
-        for cmd in self.history.entries().iter().rev() {
-            if !cmd.is_empty() && seen.insert(cmd.as_str()) {
-                entries.push(crate::proto::HistoryEntry {
-                    command: cmd.clone(),
-                    cwd: None,
-                    exit_code: None,
-                    duration_ms: None,
-                    age_secs: None,
-                });
-            }
-        }
-        entries
+    /// Converts local Zsh/session history into newest-first overlay entries.
+    ///
+    /// Commands run in this session keep their recorded directory and exit
+    /// status, so `@here` and `@failed` work without Atuin. Lines seeded from
+    /// the shell's history file carry no metadata and never match a filter.
+    pub(super) fn local_history_entries(&self) -> Vec<HistoryEntry> {
+        self.history
+            .records()
+            .iter()
+            .rev()
+            .filter(|record| !record.command.is_empty())
+            .cloned()
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::{DeckConfig, Event, Seq, ShellFrame, ShellMeta, Size};
+    use crate::deck::HISTORY_SEARCH_LIMIT;
+    use crate::proto::{
+        DeckConfig, Event, HistoryExit, QueryData, QueryReply, Seq, ShellFrame, ShellMeta, Size,
+    };
 
     const NONCE: &str = "3f2a9c1e7b6d4058a1c2e3f4a5b6c7d8";
 
@@ -730,6 +740,186 @@ mod tests {
         let mut fx = Vec::new();
         deck.open_theme_overlay(&mut fx);
         assert_eq!(deck.overlay().unwrap().empty_hint(), Some(NO_THEMES_HINT));
+    }
+
+    fn history_searches(fx: &[Effect]) -> Vec<(Generation, QueryKind)> {
+        fx.iter()
+            .filter_map(|effect| match effect {
+                Effect::StartQuery(QueryRequest {
+                    generation,
+                    kind: kind @ QueryKind::HistorySearch { .. },
+                    ..
+                }) => Some((*generation, kind.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn record(command: &str, cwd: &str, exit_code: i32) -> HistoryEntry {
+        HistoryEntry {
+            command: command.into(),
+            cwd: Some(cwd.into()),
+            exit_code: Some(exit_code),
+            duration_ms: None,
+            age_secs: None,
+        }
+    }
+
+    fn history_reply(deck: &mut Deck, generation: Generation, entries: Vec<HistoryEntry>) {
+        let mut fx = Vec::new();
+        deck.handle(
+            Event::Query(QueryReply {
+                generation,
+                source: SourceId::Atuin,
+                outcome: Ok(QueryData::History(entries)),
+            }),
+            &mut fx,
+        );
+    }
+
+    fn visible(deck: &Deck) -> Vec<String> {
+        let overlay = deck.overlay().unwrap();
+        overlay
+            .visible_indices()
+            .iter()
+            .map(|&raw| overlay.history_entries()[raw].command.clone())
+            .collect()
+    }
+
+    #[test]
+    fn history_filters_reach_the_provider_as_fields_not_text() {
+        let mut deck = booted(DeckConfig::default());
+        let mut fx = Vec::new();
+        deck.open_overlay(OverlayKind::History, &mut fx);
+        let fx = typed(&mut deck, "make @failed");
+        let (_, last) = history_searches(&fx).pop().unwrap();
+        assert_eq!(
+            last,
+            QueryKind::HistorySearch {
+                query: "make".into(),
+                cwd: "/home/me/work".into(),
+                cwd_only: false,
+                exit: HistoryExit::Failure,
+                limit: HISTORY_SEARCH_LIMIT,
+            }
+        );
+        assert!(
+            history_searches(&fx)
+                .iter()
+                .all(|(_, kind)| !matches!(kind, QueryKind::HistorySearch { query, .. } if query.contains('@'))),
+            "filter words must never reach the provider as text"
+        );
+
+        // A space and a half-typed filter word keep the in-flight reply valid.
+        let before = deck.generation;
+        let fx = typed(&mut deck, " @her");
+        assert_eq!(history_searches(&fx), []);
+        assert_eq!(deck.generation, before);
+
+        let fx = typed(&mut deck, "e");
+        let searches = history_searches(&fx);
+        assert!(matches!(
+            searches.as_slice(),
+            [(_, QueryKind::HistorySearch { query, cwd_only: true, exit: HistoryExit::Failure, .. })]
+                if query == "make"
+        ));
+    }
+
+    #[test]
+    fn session_history_metadata_powers_filters_without_atuin() {
+        let mut deck = booted(DeckConfig::default());
+        deck.history.seed(vec!["make seeded".into()]);
+        deck.history
+            .push_with_meta(record("make ok", "/home/me/work", 0));
+        deck.history.push_with_meta(record("make bad", "/tmp", 2));
+        deck.history
+            .push_with_meta(record("make here", "/home/me/work", 0));
+        assert!(deck.history.update_last_meta(1, None));
+        let mut fx = Vec::new();
+        deck.open_overlay(OverlayKind::History, &mut fx);
+        typed(&mut deck, "@failed");
+        assert_eq!(visible(&deck), ["make here", "make bad"]);
+        assert_eq!(deck.overlay().unwrap().history_unknown(), 1);
+        typed(&mut deck, " @here");
+        assert_eq!(visible(&deck), ["make here"]);
+
+        let fx = act(&mut deck, Action::Submit);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::SendShell(_))));
+        assert_eq!(deck.editor.text(), "make here");
+        assert_eq!(deck.mode(), Mode::Prompt);
+    }
+
+    #[test]
+    fn history_keeps_local_matches_and_treats_the_prompt_draft_literally() {
+        let mut deck = booted(DeckConfig::default());
+        deck.editor.set_text("echo @here");
+        deck.history.push_with_meta(record("echo @here", "/tmp", 2));
+        deck.history.push_with_meta(record("ls", "/tmp", 0));
+        deck.history
+            .push_with_meta(record("echo @here", "/home/me/work", 0));
+        let mut fx = Vec::new();
+        deck.open_overlay(OverlayKind::History, &mut fx);
+        assert!(matches!(history_searches(&fx).as_slice(),
+            [(_, QueryKind::HistorySearch { query, cwd_only: false, .. })] if query == "echo @here"));
+        assert_eq!(visible(&deck), ["echo @here"]);
+        typed(&mut deck, " @failed");
+        let current = deck.generation;
+        history_reply(
+            &mut deck,
+            current,
+            vec![record("echo @here remote", "/tmp", 1)],
+        );
+        assert_eq!(visible(&deck), ["echo @here", "echo @here remote"]);
+        history_reply(&mut deck, current, Vec::new());
+        assert_eq!(visible(&deck), ["echo @here"]);
+    }
+
+    #[test]
+    fn history_enriches_seeded_commands_and_refreshes_here_on_cwd_change() {
+        let mut deck = booted(DeckConfig::default());
+        deck.history.seed(vec!["make".into(), "unrelated".into()]);
+        let mut fx = Vec::new();
+        deck.open_overlay(OverlayKind::History, &mut fx);
+        typed(&mut deck, "make @here @failed");
+        assert_eq!(deck.overlay().unwrap().history_unknown(), 1);
+        let old = deck.generation;
+        history_reply(&mut deck, old, vec![record("make", "/home/me/work", 1)]);
+        assert_eq!(visible(&deck), ["make"]);
+        assert_eq!(deck.overlay().unwrap().history_unknown(), 0);
+        fx.clear();
+        deck.handle(
+            Event::Shell(ShellFrame::State(ShellMeta {
+                seq: Seq(2),
+                cwd: "/tmp".into(),
+                ..ShellMeta::default()
+            })),
+            &mut fx,
+        );
+        assert_eq!(visible(&deck), Vec::<String>::new());
+        assert!(matches!(history_searches(&fx).as_slice(),
+            [(generation, QueryKind::HistorySearch { cwd, cwd_only: true, .. })]
+                if *generation > old && cwd == "/tmp"));
+    }
+
+    #[test]
+    fn stale_history_replies_never_replace_filtered_results() {
+        let mut deck = booted(DeckConfig::default());
+        let mut fx = Vec::new();
+        deck.open_overlay(OverlayKind::History, &mut fx);
+        let stale = deck.generation;
+        typed(&mut deck, "@ok");
+        assert!(deck.generation > stale);
+        history_reply(&mut deck, stale, vec![record("stale", "/x", 0)]);
+        assert_eq!(visible(&deck), Vec::<String>::new());
+
+        let current = deck.generation;
+        history_reply(
+            &mut deck,
+            current,
+            vec![record("fresh", "/x", 0), record("broken", "/x", 1)],
+        );
+        assert_eq!(visible(&deck), ["fresh"]);
+        assert_eq!(deck.overlay().unwrap().query(), "@ok");
     }
 
     #[test]

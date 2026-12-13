@@ -92,6 +92,23 @@ With `up_key_mode = "search"` (the default), pressing `Up` on a single-line prom
 
 Late Atuin replies enrich row metadata and append older entries below the selection without ever changing the text in the editor (invariant I14). Set `up_key_mode = "cycle"` in `config.toml` for drawer-free inline cycling.
 
+### History filters in `Ctrl-R`
+
+The draft you bring into `Ctrl-R` stays literal, even if it includes `@here`. Type a filter word in the picker to narrow history by where a command ran or how it ended. Filter words mix with search text in any order, so `@failed cargo` and `cargo @failed` find the same commands.
+
+| Word | Keeps commands that |
+| --- | --- |
+| `@here` | ran in the current directory. |
+| `@below` | ran in the current directory or one of its subdirectories. Press `Ctrl-R` from a project root to search the whole project. |
+| `@failed` | exited with a non-zero status. |
+| `@ok` | exited with status 0. |
+
+You can use one directory word and one exit word together, such as `@here @failed`. If you type two words from the same group, the last one wins. Words are case-insensitive. Any other word that starts with `@`, such as `@team`, is ordinary search text.
+
+The overlay footer shows the available filter words, suggests completions while you type one, and lists the active filters. zdeck searches for the plain text only. It never sends filter words to Atuin as text. `@here`, `@ok`, and `@failed` become Atuin's `--cwd`, `--exit`, and `--exclude-exit` options, so Atuin applies these filters before its result limit. zdeck applies `@below` locally to the results it receives.
+
+A filter needs a recorded directory or exit status. Atuin records both. Without Atuin, zdeck uses the commands you ran in this zdeck session, which also carry both. Lines loaded from your shell's history file have neither, so filters hide them. The footer then says how many commands it hid this way, for example `3 hidden, no exit status`.
+
 ## Overlays (`Ctrl-R`, `Ctrl-T`, `Alt-T` / `F3`, `Alt-O` / `Ctrl-O`, `Alt-C`, `Alt-P`, `F2`)
 
 The search overlays share one multi-token fuzzy matcher (`nucleo-matcher` with smart case, whitespace AND, `'exact`, `^prefix`, `suffix$`, `!not`).

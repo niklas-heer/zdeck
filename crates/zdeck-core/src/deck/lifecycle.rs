@@ -450,7 +450,8 @@ impl Deck {
     pub(super) fn on_shell(&mut self, frame: ShellFrame, effects: &mut Vec<Effect>) {
         match frame {
             ShellFrame::State(meta) => {
-                if meta.cwd != self.last_meta.cwd {
+                let changed_dir = meta.cwd != self.last_meta.cwd;
+                if changed_dir {
                     self.osc7_seq = None;
                     if self
                         .overlay
@@ -461,6 +462,15 @@ impl Deck {
                     }
                 }
                 self.last_meta = meta;
+                if changed_dir
+                    && let Some(overlay) = self.overlay.as_mut()
+                    && overlay.kind() == crate::OverlayKind::History
+                {
+                    overlay.set_history_cwd(&self.last_meta.cwd);
+                    if overlay.history_query().place == crate::overlay::HistoryPlace::Here {
+                        self.requery_overlay(effects);
+                    }
+                }
                 if self.session.mode() == Mode::Syncing
                     && (!self.config.defer_sync_to_ready || self.session.sync_requested_for_cycle)
                 {

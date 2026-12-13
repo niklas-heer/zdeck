@@ -21,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use zdeck_core::{
-    HistoryEntry, QueryData, QueryError, QueryKind, QueryReply, QueryRequest, SourceId,
+    HistoryEntry, HistoryExit, QueryData, QueryError, QueryKind, QueryReply, QueryRequest, SourceId,
 };
 
 use crate::{CancelToken, Provider};
@@ -47,6 +47,23 @@ const LEGACY_RECORD_FORMAT: &str = "{exit}\t{duration}\t{directory}\t{command}";
 
 /// Sleep between `try_wait` polls while a child process is running.
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+/// Atuin-side narrowing of a search: `--cwd` and the exit-status flags.
+#[derive(Debug, Clone, Copy)]
+struct Narrow<'a> {
+    cwd: Option<&'a str>,
+    exit: HistoryExit,
+}
+
+impl<'a> Narrow<'a> {
+    /// Narrows by directory only, keeping every exit status.
+    const fn cwd(cwd: Option<&'a str>) -> Self {
+        Self {
+            cwd,
+            exit: HistoryExit::Any,
+        }
+    }
+}
 
 /// Search mode passed to `atuin search --search-mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,24 +216,25 @@ impl AtuinProvider {
         &self,
         mode: SearchMode,
         query: &str,
-        cwd: Option<&str>,
+        narrow: Narrow<'_>,
         limit: usize,
         deadline: Instant,
         cancel: &CancelToken,
     ) -> Result<Vec<HistoryEntry>, QueryError> {
+        let Narrow { cwd, exit } = narrow;
         if !self.legacy_format.load(Ordering::Relaxed) {
-            let args = build_args(mode, query, cwd, limit);
+            let args = build_args_with_format(RECORD_FORMAT, mode, query, cwd, exit, limit);
             match self.run_atuin(&args, deadline, cancel) {
                 Ok(bytes) => return parse_records(&bytes),
                 Err(QueryError::Io(_)) => {}
                 Err(err) => return Err(err),
             }
-            let args = build_args_with_format(LEGACY_RECORD_FORMAT, mode, query, cwd, limit);
+            let args = build_args_with_format(LEGACY_RECORD_FORMAT, mode, query, cwd, exit, limit);
             let bytes = self.run_atuin(&args, deadline, cancel)?;
             self.legacy_format.store(true, Ordering::Relaxed);
             return parse_records(&bytes);
         }
-        let args = build_args_with_format(LEGACY_RECORD_FORMAT, mode, query, cwd, limit);
+        let args = build_args_with_format(LEGACY_RECORD_FORMAT, mode, query, cwd, exit, limit);
         parse_records(&self.run_atuin(&args, deadline, cancel)?)
     }
 
@@ -236,7 +254,7 @@ impl AtuinProvider {
             let local = self.search_records(
                 SearchMode::Prefix,
                 prefix,
-                Some(cwd),
+                Narrow::cwd(Some(cwd)),
                 GHOST_SCAN_LIMIT,
                 deadline,
                 cancel,
@@ -249,7 +267,7 @@ impl AtuinProvider {
         let global = self.search_records(
             SearchMode::Prefix,
             prefix,
-            None,
+            Narrow::cwd(None),
             GHOST_SCAN_LIMIT,
             deadline,
             cancel,
@@ -262,9 +280,13 @@ impl AtuinProvider {
     /// An empty `query` loads a snapshot of the `limit` most recent distinct
     /// commands, which the overlay then filters locally. A non-empty `query`
     /// uses Atuin's fuzzy mode so loose matches survive for local re-ranking.
+    /// `cwd` and `exit` narrow the search in Atuin itself (`@here`, `@ok`,
+    /// `@failed`), so filtered results are not crowded out by the limit.
     fn search(
         &self,
         query: &str,
+        cwd: Option<&str>,
+        exit: HistoryExit,
         limit: usize,
         cancel: &CancelToken,
     ) -> Result<QueryData, QueryError> {
@@ -272,8 +294,9 @@ impl AtuinProvider {
             return Ok(QueryData::History(Vec::new()));
         }
         let mode = overlay_search_mode(query);
+        let narrow = Narrow { cwd, exit };
         let mut entries =
-            self.search_records(mode, query, None, limit, deadline_from_now(), cancel)?;
+            self.search_records(mode, query, narrow, limit, deadline_from_now(), cancel)?;
         entries.truncate(limit);
         Ok(QueryData::History(entries))
     }
@@ -293,7 +316,16 @@ impl Provider for AtuinProvider {
     fn run(&self, request: &QueryRequest, cancel: &CancelToken) -> QueryReply {
         let outcome = match &request.kind {
             QueryKind::HistoryPrefix { prefix, cwd, .. } => self.ghost(prefix, cwd, cancel),
-            QueryKind::HistorySearch { query, limit, .. } => self.search(query, *limit, cancel),
+            QueryKind::HistorySearch {
+                query,
+                cwd,
+                cwd_only,
+                exit,
+                limit,
+            } => {
+                let cwd = Some(cwd.as_str()).filter(|cwd| *cwd_only && !cwd.is_empty());
+                self.search(query, cwd, *exit, *limit, cancel)
+            }
             _ => Err(QueryError::Unavailable),
         };
         QueryReply {
@@ -322,7 +354,22 @@ pub fn overlay_search_mode(query: &str) -> SearchMode {
 /// The query follows `--` so a prefix beginning with `-` is never read as a flag.
 #[must_use]
 pub fn build_args(mode: SearchMode, query: &str, cwd: Option<&str>, limit: usize) -> Vec<String> {
-    build_args_with_format(RECORD_FORMAT, mode, query, cwd, limit)
+    build_args_with_format(RECORD_FORMAT, mode, query, cwd, HistoryExit::Any, limit)
+}
+
+/// Builds the `atuin search` arguments for a filtered `Ctrl-R` search.
+///
+/// [`HistoryExit::Success`] adds `--exit 0` and [`HistoryExit::Failure`]
+/// adds `--exclude-exit 0`. The query still follows `--`.
+#[must_use]
+pub fn build_search_args(
+    mode: SearchMode,
+    query: &str,
+    cwd: Option<&str>,
+    exit: HistoryExit,
+    limit: usize,
+) -> Vec<String> {
+    build_args_with_format(RECORD_FORMAT, mode, query, cwd, exit, limit)
 }
 
 fn build_args_with_format(
@@ -330,6 +377,7 @@ fn build_args_with_format(
     mode: SearchMode,
     query: &str,
     cwd: Option<&str>,
+    exit: HistoryExit,
     limit: usize,
 ) -> Vec<String> {
     let mut args = vec![
@@ -345,6 +393,11 @@ fn build_args_with_format(
     if let Some(dir) = cwd {
         args.push("--cwd".to_owned());
         args.push(dir.to_owned());
+    }
+    match exit {
+        HistoryExit::Any => {}
+        HistoryExit::Success => args.extend(["--exit".to_owned(), "0".to_owned()]),
+        HistoryExit::Failure => args.extend(["--exclude-exit".to_owned(), "0".to_owned()]),
     }
     args.push("--".to_owned());
     args.push(query.to_owned());
@@ -599,6 +652,8 @@ esac
             kind: QueryKind::HistorySearch {
                 query: String::new(),
                 cwd: String::new(),
+                cwd_only: false,
+                exit: HistoryExit::Any,
                 limit: 5,
             },
         };

@@ -63,6 +63,8 @@ impl Deck {
             kind: QueryKind::HistorySearch {
                 query: state.seed().to_owned(),
                 cwd: self.last_meta.cwd.clone(),
+                cwd_only: false,
+                exit: crate::proto::HistoryExit::Any,
                 limit: HISTORY_SEARCH_LIMIT,
             },
         }));

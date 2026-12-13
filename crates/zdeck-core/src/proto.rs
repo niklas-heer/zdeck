@@ -924,6 +924,18 @@ pub struct CommandInfoData {
     pub examples: Vec<String>,
 }
 
+/// Exit-status filter applied to a `Ctrl-R` history search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum HistoryExit {
+    /// Any exit status, including unrecorded ones.
+    #[default]
+    Any,
+    /// Only commands that exited with status 0.
+    Success,
+    /// Only commands that exited with a non-zero status.
+    Failure,
+}
+
 /// Provider query payload issued by the core state machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryKind {
@@ -949,10 +961,14 @@ pub enum QueryKind {
     },
     /// Request interactive history search results for the `Ctrl-R` overlay.
     HistorySearch {
-        /// User search filter string.
+        /// User search text, with `@` filter words such as `@failed` removed.
         query: String,
         /// Current working directory.
         cwd: String,
+        /// Return only commands recorded in exactly `cwd` (`@here`).
+        cwd_only: bool,
+        /// Exit-status filter (`@ok`, `@failed`).
+        exit: HistoryExit,
         /// Maximum number of entries to return.
         limit: usize,
     },

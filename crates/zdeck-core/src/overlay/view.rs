@@ -1,6 +1,6 @@
 //! Render-ready overlay rows and scroll-window arithmetic.
 
-use super::{OverlayState, TrustRow};
+use super::{HISTORY_FILTERS, OverlayState, TrustRow, filters_starting_with};
 use crate::proto::{
     DirectoryEntry, FileEntry, HistoryEntry, OutputToken, OverlayKind, OverlayRowView, OverlayView,
     RowMeta,
@@ -74,7 +74,9 @@ impl OverlayState {
             selected: self.selected,
             total_count: len,
             empty_hint: if len == 0 {
-                self.empty_hint.clone()
+                self.empty_hint
+                    .clone()
+                    .or_else(|| self.history_empty_hint())
             } else {
                 None
             },
@@ -87,9 +89,8 @@ impl OverlayState {
 
     fn footer_hint(&self) -> String {
         match self.kind {
-            OverlayKind::History | OverlayKind::Tasks => {
-                String::from("Enter edit · Up/Down navigate · Esc cancel")
-            }
+            OverlayKind::History => self.history_footer(),
+            OverlayKind::Tasks => String::from("Enter edit · Up/Down navigate · Esc cancel"),
             OverlayKind::Directory => String::from("Enter cd · Up/Down navigate · Esc cancel"),
             OverlayKind::Files | OverlayKind::Output if self.marked.is_empty() => {
                 String::from("Enter insert · Tab mark · Esc cancel")
@@ -101,6 +102,63 @@ impl OverlayState {
             OverlayKind::Themes => String::from("Enter apply · Up/Down preview · Esc revert"),
             OverlayKind::Trust => String::from("Enter decide · Up/Down select · Esc dismiss"),
         }
+    }
+
+    /// Footer for `Ctrl-R`: filter completions while an `@` word is typed,
+    /// the active filters and what they hid, or the available filter words.
+    fn history_footer(&self) -> String {
+        let query = &self.history_query;
+        if let Some(pending) = &query.pending {
+            let matches = filters_starting_with(pending);
+            let listed: Vec<String> = if matches.len() > 2 {
+                matches.iter().map(|(word, _)| (*word).to_owned()).collect()
+            } else {
+                matches
+                    .iter()
+                    .map(|(word, about)| format!("{word} {about}"))
+                    .collect()
+            };
+            return format!("Filter {} · Esc cancel", listed.join(" · "));
+        }
+        if query.is_filtered() {
+            let mut parts = vec![query.active_words().join(" ")];
+            if self.history_unknown > 0 {
+                parts.push(format!(
+                    "{} hidden, no {}",
+                    self.history_unknown,
+                    query.needed_metadata()
+                ));
+            }
+            parts.push(String::from("Enter edit · Esc cancel"));
+            return parts.join(" · ");
+        }
+        let words: Vec<&str> = HISTORY_FILTERS.iter().map(|(word, _)| *word).collect();
+        format!("Enter edit · Filter {} · Esc cancel", words.join(" "))
+    }
+
+    /// Explains an empty filtered `Ctrl-R` list. Returns `None` when no filter
+    /// is active or no history arrived, so provider hints such as
+    /// `atuin not installed` still show.
+    fn history_empty_hint(&self) -> Option<String> {
+        let query = &self.history_query;
+        if self.kind != OverlayKind::History || !query.is_filtered() || self.history.is_empty() {
+            return None;
+        }
+        let words = query.active_words().join(" ");
+        if self.history_cwd.is_empty() && query.place != super::HistoryPlace::Anywhere {
+            return Some(format!(
+                "No {words} matches: current directory not known yet"
+            ));
+        }
+        Some(if self.history_unknown > 0 {
+            format!(
+                "No {words} matches · {} hidden, no {}",
+                self.history_unknown,
+                query.needed_metadata()
+            )
+        } else {
+            format!("No {words} matches")
+        })
     }
 
     fn row_view(&self, raw: usize, selected: bool) -> Option<OverlayRowView> {

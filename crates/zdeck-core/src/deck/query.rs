@@ -55,9 +55,7 @@ impl Deck {
             QueryData::History(entries) => {
                 match self.overlay.as_mut() {
                     Some(overlay) if overlay.kind() == OverlayKind::History => {
-                        if !entries.is_empty() {
-                            overlay.set_history(entries);
-                        }
+                        overlay.update_remote_history(entries);
                     }
                     Some(_) => return,
                     None => {

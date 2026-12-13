@@ -4,13 +4,13 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use zdeck_core::{
-    Generation, HistoryEntry, QueryData, QueryError, QueryKind, QueryRequest, SourceId,
+    Generation, HistoryEntry, HistoryExit, QueryData, QueryError, QueryKind, QueryRequest, SourceId,
 };
 use zdeck_providers::CancelToken;
 use zdeck_providers::Provider;
 use zdeck_providers::atuin::{
-    AtuinProvider, OUTPUT_CAP_BYTES, SearchMode, build_args, ghost_suggestion, parse_duration_ms,
-    parse_records,
+    AtuinProvider, OUTPUT_CAP_BYTES, SearchMode, build_args, build_search_args, ghost_suggestion,
+    parse_duration_ms, parse_records,
 };
 
 /// Serializes tests that spawn processes. Writing an executable while another
@@ -50,6 +50,8 @@ fn search_request(query: &str, limit: usize) -> QueryRequest {
         kind: QueryKind::HistorySearch {
             query: query.to_owned(),
             cwd: String::new(),
+            cwd_only: false,
+            exit: HistoryExit::Any,
             limit,
         },
     }
@@ -223,6 +225,32 @@ fn build_args_places_query_after_separator() {
 }
 
 #[test]
+fn build_search_args_maps_exit_filters_before_the_separator() {
+    let failed = build_search_args(
+        SearchMode::Fuzzy,
+        "make",
+        Some("/w"),
+        HistoryExit::Failure,
+        5,
+    );
+    let tail: Vec<&str> = failed
+        .iter()
+        .skip(failed.len().saturating_sub(6))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(tail, ["--cwd", "/w", "--exclude-exit", "0", "--", "make"]);
+    let ok = build_search_args(SearchMode::Fulltext, "", None, HistoryExit::Success, 5);
+    let exit = ok
+        .iter()
+        .position(|a| a == "--exit")
+        .expect("--exit present");
+    assert_eq!(ok.get(exit + 1).map(String::as_str), Some("0"));
+    assert!(!ok.iter().any(|a| a == "--exclude-exit" || a == "--cwd"));
+    let any = build_search_args(SearchMode::Fulltext, "", None, HistoryExit::Any, 5);
+    assert_eq!(any, build_args(SearchMode::Fulltext, "", None, 5));
+}
+
+#[test]
 fn build_args_omits_cwd_when_unscoped() {
     let args = build_args(SearchMode::Fulltext, "ls", None, 10);
     assert!(!args.iter().any(|a| a == "--cwd"));
@@ -360,6 +388,52 @@ printf '0\t3ms\t/d\tcargo fmt\000'",
     // The fake prints oldest first; the newest two distinct commands win.
     let commands: Vec<&str> = entries.iter().map(|e| e.command.as_str()).collect();
     assert_eq!(commands, vec!["cargo fmt", "cargo clippy"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn filtered_search_passes_cwd_and_exit_flags_but_only_plain_text() {
+    let _guard = spawn_guard();
+    let dir = tempfile::tempdir().expect("tempdir");
+    // The fake echoes its arguments back as the command of one record.
+    let script = write_script(dir.path(), "atuin", r#"printf '1\t1ms\t/w\t%s\000' "$*""#);
+    let provider = AtuinProvider::new().with_binary(script);
+    let mut request = search_request("make", 5);
+    if let QueryKind::HistorySearch {
+        cwd,
+        cwd_only,
+        exit,
+        ..
+    } = &mut request.kind
+    {
+        "/w".clone_into(cwd);
+        *cwd_only = true;
+        *exit = HistoryExit::Failure;
+    }
+    let reply = provider.run(&request, &CancelToken::new());
+    let Ok(QueryData::History(entries)) = reply.outcome else {
+        panic!("expected history reply, got {:?}", reply.outcome);
+    };
+    let args = &entries[0].command;
+    assert!(
+        args.ends_with("--cwd /w --exclude-exit 0 -- make"),
+        "{args}"
+    );
+
+    // Without `cwd_only` the directory is not sent, even when known.
+    if let QueryKind::HistorySearch { cwd_only, exit, .. } = &mut request.kind {
+        *cwd_only = false;
+        *exit = HistoryExit::Success;
+    }
+    let reply = provider.run(&request, &CancelToken::new());
+    let Ok(QueryData::History(entries)) = reply.outcome else {
+        panic!("expected history reply, got {:?}", reply.outcome);
+    };
+    let args = &entries[0].command;
+    assert!(
+        args.ends_with("--exit 0 -- make") && !args.contains("--cwd"),
+        "{args}"
+    );
 }
 
 #[cfg(unix)]
