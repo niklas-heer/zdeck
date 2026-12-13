@@ -25,7 +25,7 @@
 
 **[Install zdeck](#install-and-quickstart)** and run `zdeck`. The current source follows your Bash or Zsh login shell. It also works when only one of them is installed. On older releases, use `zdeck --shell auto`.
 
-On your first launch, [guided setup](docs/configuration.md#guided-setup) previews your prompt as you choose a shell, theme, status bar and history preferences. Press **Esc** to start with defaults. Run **`zdeck setup`** to revisit the choices.
+On your first launch, [guided setup](docs/configuration.md#guided-setup) helps you choose a shell, theme, status bar and history preferences. **Press P to try your prompt before saving.** Pick a sample task, see a test fail and find the line that broke. Practice commands never run. Press **F5** to return to setup or **Esc** from setup to start with defaults. Run **`zdeck setup`** to revisit your choices.
 
 **Press `F4` or `Alt-K` to find an action.** Try `tasks`, `failed` or `status bar`. Run `zdeck tour` to practice on sample data. [Build from source](#from-source-cargo) for the latest features.
 

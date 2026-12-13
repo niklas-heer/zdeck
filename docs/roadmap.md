@@ -18,7 +18,7 @@ Optional tools should improve the same experience. For example, `Ctrl-R` should 
 
 ## How to test a fresh install
 
-Start with [guided setup](configuration.md#guided-setup). Check the preview, save and confirm the first prompt reflects the choices. On another fresh install, press Esc and check that the next launch goes straight to the shell.
+Start with [guided setup](configuration.md#guided-setup). Press P and try a sample failure. Return with F5, revise a numbered setting from review and check that the practice prompt reflects the change. Save and compare the first prompt with the preview. On another fresh install, press Esc and check that the next launch goes straight to the shell.
 
 Run the same exercise in Bash and Zsh with no zdeck config, custom startup files or optional integrations. Repeat it with the user’s existing shell setup. Check that each shortcut still does the same job and that each result appears only once.
 

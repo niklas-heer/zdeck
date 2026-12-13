@@ -218,3 +218,56 @@ fn review_at_the_minimum_size_can_save_all_defaults() {
     );
     finish_shell(s);
 }
+
+#[test]
+fn try_a_failure_without_running_commands_or_changing_setup() {
+    let mut s = fresh()
+        .file("mise.toml", "[tasks.real_only]\nrun = 'touch real_flag'\n")
+        .spawn()
+        .unwrap();
+    s.wait_for_screen_contains(WELCOME, T).unwrap();
+    press(&s, b"p", "Nothing runs");
+    press(&s, b"\x1bOR", "Project tasks");
+    assert!(!s.screen_text().contains("real_only"));
+    press(&s, b"\r", "sample test failure");
+    press(&s, b"\r", "Test failed at src/cart.rs:42:7");
+    press(&s, b"\x0f", "Output");
+    press(&s, b"\x05", "vim +42 -- src/cart.rs");
+    press(&s, b"\r", "Nothing ran.");
+    press(&s, b"touch real_flag", "touch real_flag");
+    press(&s, b"\r", "Nothing ran.");
+    press(&s, b"\x12@failed", "docker compose");
+    s.send_bytes(b"\x1b").unwrap();
+    s.wait_for_screen_lacks("docker compose", T).unwrap();
+    press(&s, b"\x1b[15~", "Which shell should zdeck use?");
+    assert!(!s.home().join("real_flag").exists());
+    assert!(!s.home().join(CONFIG).exists());
+    assert!(!s.home().join(".local/state/zdeck/history.jsonl").exists());
+    assert!(!s.raw_output().windows(7).any(|s| s == b"\x1b]133;C"));
+    s.send_bytes(b"\x03").unwrap();
+    assert_eq!(s.wait_exit(T).unwrap(), 130);
+}
+
+#[test]
+fn review_shortcuts_and_practice_use_the_unsaved_choices() {
+    let mut s = fresh().arg("setup").spawn().unwrap();
+    s.wait_for_screen_contains("zdeck setup", T).unwrap();
+    press(&s, b"\r\r\r\r\r", "Review your choices");
+    press(&s, b"7", "Up opens history");
+    press(&s, b"\x1b[C", "Cycle");
+    press(&s, b"\r", "Review your choices");
+    press(&s, b"6\x1b[C\r", "(was On)");
+    assert!(s.screen_text().contains("(was Search)"));
+    press(&s, b"ptar -\t", "Create a new archive");
+    s.resize(48, 17).unwrap();
+    press(&s, b"\x03\x1b[A", "mise run test");
+    press(&s, b"\x1b[15~", "Review your choices");
+    assert!(s.screen_text().contains("Cycle"));
+    assert!(!s.home().join(CONFIG).exists());
+    s.send_bytes(b"s").unwrap();
+    assert_eq!(s.wait_exit(T).unwrap(), 0);
+    let config = fs::read_to_string(s.home().join(CONFIG)).unwrap();
+    assert!(config.contains("up_key_mode = \"cycle\""));
+    assert!(config.contains("show_info_panel = false"));
+    assert!(!config.contains("local_history"));
+}

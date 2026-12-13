@@ -14,9 +14,18 @@ Run `zdeck` in a terminal with no zdeck config to start guided setup. Choose a s
 | Up or Down | Select another setting on the same page |
 | Enter | Continue to the next page |
 | Backspace | Go back and revise a choice |
+| P or F5 | Try the prompt with your current choices |
+| 1 through 8 | Jump from review to a setting. Press Enter to return to review |
 | S | Save on the review page |
 | Esc | Discard changes and start the shell on first launch |
 | Ctrl-C | Quit without saving or dismissing setup |
+
+**Try a failed build before you save.** Press **P** on any setup page. The practice prompt uses zdeck’s editor with sample tasks, files and history. It never starts a shell, reads your project or saves commands.
+
+1. Press **F3** and select `mise run test`. Press **Enter** once to put it at the prompt and again to simulate the failure.
+2. Press **Ctrl-O** to see the error location, then **Ctrl-E**. The prompt now reads `vim +42 -- src/cart.rs`. Vim stays closed.
+3. Press **Ctrl-C** to clear the line. Try `tar -` and **Tab** for completions, or **Ctrl-R** and `@failed` for history.
+4. Press **F5** to return to the same setup page. Your choices stay in place. The review page shows previous values beside changes when space allows.
 
 The first launch uses your choices immediately. Pressing Esc creates an empty dismissal file at `$XDG_STATE_HOME/zdeck/setup-dismissed`, usually `~/.local/state/zdeck/setup-dismissed`. It leaves your config untouched.
 

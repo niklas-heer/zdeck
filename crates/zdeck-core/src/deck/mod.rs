@@ -24,6 +24,8 @@ pub use completion::quote_for_insert as completion_insert;
 mod lifecycle;
 mod overlay;
 mod plugins;
+mod practice;
+pub use practice::Practice;
 mod prompt;
 mod query;
 mod recall;

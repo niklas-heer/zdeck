@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
 use zdeck_core::{DrawerView, Role, Size, setup::Page};
 use zdeck_tui::Theme;
 
-use super::super::model::Field;
+use super::super::model::{Field, Model};
 use super::super::view::{sample_bar, shell_name, style};
 use super::{Wizard, fields, fits};
 
@@ -33,11 +33,11 @@ const fn title(page: Page) -> &'static str {
     }
 }
 
-fn label(w: &Wizard<'_>, field: Field) -> String {
-    if field == Field::Shell && w.model.values().shell == "auto" {
+pub(super) fn label(model: &Model, field: Field) -> String {
+    if field == Field::Shell && model.values().shell == "auto" {
         return format!("Auto ({})", shell_name("auto"));
     }
-    clean(&w.model.value_label(field))
+    clean(&model.value_label(field))
 }
 
 fn help(w: &Wizard<'_>, field: Field) -> String {
@@ -78,7 +78,7 @@ fn content(area: Rect) -> Rect {
 fn choice(w: &Wizard<'_>, field: Field, accent: Style) -> Line<'static> {
     let focused = w.focused() == Some(field);
     let name = format!("{} {:<15}", if focused { "›" } else { " " }, field.label());
-    let value = label(w, field);
+    let value = label(&w.model, field);
     if focused {
         Line::from(vec![
             Span::styled(name, accent),
@@ -173,15 +173,155 @@ fn heading(frame: &mut Frame<'_>, area: Rect, w: &Wizard<'_>, theme: &Theme) {
         ),
         Span::styled(progress, muted),
         Span::styled(steps, accent),
+        Span::styled(
+            "  P try prompt",
+            style(theme, Role::InfoTitle).add_modifier(Modifier::BOLD),
+        ),
     ]);
     frame.render_widget(heading, line(area, 0, 1));
+}
+
+fn practice_examples(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
+    let shortcuts = [
+        ("F3", "Find a task in the sample project"),
+        ("tar -  Tab", "Browse flags and command help"),
+        ("Ctrl-R", "Filter history with @failed"),
+        ("Up", "Try your recall setting"),
+        ("Ctrl-T", "Insert a sample file path"),
+    ];
+    let rows: Vec<_> = shortcuts
+        .iter()
+        .map(|(key, action)| {
+            Line::from(vec![
+                Span::styled(format!("  {key:<13}"), style(theme, Role::InfoTitle)),
+                Span::styled(*action, style(theme, Role::MenuDescription)),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(rows), area);
+}
+
+fn failure_lines(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
+    let rows: Vec<_> = zdeck_core::tour::SAMPLE_FAILURE
+        .lines()
+        .take(5)
+        .map(|text| {
+            let role = if text.contains("FAILED") || text.starts_with("error") {
+                Role::StatusExitError
+            } else if text.contains("-->") {
+                Role::InfoTitle
+            } else {
+                Role::MenuDescription
+            };
+            Line::styled(text, style(theme, role))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(rows), area);
+}
+
+fn summary(w: &Wizard<'_>, accent: Style, muted: Style, width: u16) -> Vec<Line<'static>> {
+    Page::QUESTIONS
+        .into_iter()
+        .flat_map(fields)
+        .enumerate()
+        .map(|(index, &field)| {
+            let value = label(&w.model, field);
+            let mut row = Line::from(vec![
+                Span::styled(format!(" {}  ", index.saturating_add(1)), accent),
+                Span::raw(format!("{:<15} ", field.label())),
+            ]);
+            if let Some(old) = w.original.get(index).filter(|old| **old != value) {
+                row.push_span(Span::styled(value, accent));
+                let note = Span::styled(format!("  (was {old})"), muted);
+                if row.width().saturating_add(note.width()) <= usize::from(width) {
+                    row.push_span(note);
+                }
+            } else {
+                row.push_span(value);
+            }
+            row
+        })
+        .collect()
+}
+
+pub(super) fn practice(
+    frame: &mut Frame<'_>,
+    prompt: &mut zdeck_core::deck::Practice,
+    theme: &Theme,
+) {
+    let area = content(frame.area());
+    let accent = style(theme, Role::SelectionAccent).add_modifier(Modifier::BOLD);
+    let muted = style(theme, Role::MenuDescription);
+    frame.render_widget(
+        Line::from(vec![
+            Span::styled("Practice", accent),
+            Span::styled("   Sample project · Nothing runs", muted),
+        ]),
+        line(area, 0, 1),
+    );
+    frame.render_widget(
+        Paragraph::new(prompt.hint()).wrap(Wrap { trim: true }),
+        line(area, 2, 2),
+    );
+    if prompt.failed() {
+        frame.render_widget(
+            Span::styled(
+                "Test failed at src/cart.rs:42:7",
+                style(theme, Role::StatusExitError),
+            ),
+            line(area, 4, 1),
+        );
+    }
+    let bottom = area.height.saturating_sub(2);
+    let border = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(" Try your prompt ")
+        .border_style(muted);
+    let body = line(area, 5, bottom.saturating_sub(5));
+    let inside = border.inner(body);
+    frame.render_widget(border, body);
+    prompt.resize(Size::new(inside.width, inside.height));
+    let view = prompt.view();
+    let spare = inside.height.saturating_sub(view.desired_height);
+    let offset = if spare >= 6 && prompt.failed() {
+        failure_lines(frame, line(inside, 0, 5), theme);
+        6
+    } else {
+        if spare >= 7 && inside.width >= 52 && matches!(view.drawer, DrawerView::None) {
+            practice_examples(
+                frame,
+                line(inside, view.desired_height.saturating_add(2), 5),
+                theme,
+            );
+        }
+        0
+    };
+    zdeck_tui::widgets::render_deck(
+        frame,
+        line(inside, offset, view.desired_height),
+        view,
+        theme,
+    );
+    frame.render_widget(
+        Span::styled("F5 back to setup   Ctrl-C clear", accent),
+        line(area, bottom, 1),
+    );
+    frame.render_widget(
+        Span::styled("Esc closes a picker or returns to setup", muted),
+        line(area, bottom.saturating_add(1), 1),
+    );
 }
 
 pub(super) fn render(frame: &mut Frame<'_>, w: &Wizard<'_>, theme: &Theme) {
     let outer = frame.area();
     if !fits(Size::new(outer.width, outer.height)) {
         frame.render_widget(
-            Paragraph::new("Resize to 48x17 for setup.\nEsc to skip.").wrap(Wrap { trim: true }),
+            Paragraph::new(if w.practice.is_some() {
+                "Resize to 48x17.\nEsc returns to setup."
+            } else {
+                "Resize to 48x17 for setup.\nEsc to skip."
+            })
+            .wrap(Wrap { trim: true }),
             outer,
         );
         return;
@@ -203,12 +343,10 @@ pub(super) fn render(frame: &mut Frame<'_>, w: &Wizard<'_>, theme: &Theme) {
     let start = top.saturating_add(2);
     let bottom = area.height.saturating_sub(2);
     if review {
-        let summary: Vec<_> = Page::QUESTIONS
-            .into_iter()
-            .flat_map(fields)
-            .map(|&field| choice(w, field, accent))
-            .collect();
-        frame.render_widget(Paragraph::new(summary), line(area, start, 8));
+        frame.render_widget(
+            Paragraph::new(summary(w, accent, muted, area.width)),
+            line(area, start, 8),
+        );
         let target = w.error.as_ref().map_or_else(
             || format!("Save to {}", clean(&w.shown_path)),
             |error| format!("Could not save. {}", clean(error)),
@@ -230,9 +368,11 @@ pub(super) fn render(frame: &mut Frame<'_>, w: &Wizard<'_>, theme: &Theme) {
         );
         if area.height >= 21 && w.error.is_none() {
             frame.render_widget(
-                Paragraph::new("Try F4 to find actions or run zdeck tour to practice.")
-                    .style(muted)
-                    .wrap(Wrap { trim: true }),
+                Paragraph::new(
+                    "Press P to try your choices with sample tasks and history. Nothing runs.",
+                )
+                .style(muted)
+                .wrap(Wrap { trim: true }),
                 line(area, bottom.saturating_sub(3), 2),
             );
         }
@@ -271,6 +411,8 @@ fn controls(frame: &mut Frame<'_>, area: Rect, w: &Wizard<'_>, accent: Style, mu
         } else {
             "S save settings"
         }
+    } else if w.guide.revising() {
+        "← → change   Enter return to review"
     } else if page.pair() {
         "← → change   ↑ ↓ select   Enter next"
     } else {
@@ -282,7 +424,11 @@ fn controls(frame: &mut Frame<'_>, area: Rect, w: &Wizard<'_>, accent: Style, mu
     } else {
         "Esc cancel"
     };
-    let second = if page == Page::Shell {
+    let second = if review {
+        format!("1-8 edit  Backspace back  {escape}")
+    } else if w.guide.revising() {
+        format!("P try prompt   {escape}")
+    } else if page == Page::Shell {
         format!("{escape}   Run zdeck setup anytime")
     } else {
         format!("Backspace back   {escape}")

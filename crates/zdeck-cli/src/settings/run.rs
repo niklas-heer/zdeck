@@ -129,9 +129,9 @@ fn run_inner(config_path: Option<PathBuf>) -> io::Result<Option<String>> {
 
 pub(super) trait Screen {
     fn model(&self) -> &Model;
-    fn draw(&self, frame: &mut Frame<'_>, theme: &Theme);
+    fn draw(&mut self, frame: &mut Frame<'_>, theme: &Theme);
     /// Return true to close the screen.
-    fn event(&mut self, event: InputEvent, size: Size) -> bool;
+    fn event(&mut self, event: InputEvent, size: Size, theme: &Theme) -> bool;
 }
 
 struct Editor {
@@ -144,7 +144,7 @@ impl Screen for Editor {
     fn model(&self) -> &Model {
         &self.model
     }
-    fn draw(&self, frame: &mut Frame<'_>, theme: &Theme) {
+    fn draw(&mut self, frame: &mut Frame<'_>, theme: &Theme) {
         view::render(
             frame,
             &self.model,
@@ -154,7 +154,7 @@ impl Screen for Editor {
             },
         );
     }
-    fn event(&mut self, event: InputEvent, _size: Size) -> bool {
+    fn event(&mut self, event: InputEvent, _size: Size, _theme: &Theme) -> bool {
         match event {
             InputEvent::Key(key) => match self.model.handle_key(key) {
                 Command::None => {}
@@ -238,7 +238,7 @@ pub(super) fn interact(screen: &mut impl Screen) -> io::Result<()> {
             esc_armed = false;
         }
         for event in output.events {
-            if screen.event(event, size) {
+            if screen.event(event, size, &theme) {
                 return Ok(());
             }
         }

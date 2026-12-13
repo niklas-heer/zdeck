@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ratatui::Frame;
+use zdeck_core::deck::Practice;
 use zdeck_core::setup::{Action, Guide, Page};
 use zdeck_core::{InputEvent, Size};
 use zdeck_pty::guard::TerminalGuard;
@@ -123,7 +124,13 @@ fn guide(path: &Path, automatic: bool) -> io::Result<Finish> {
     let host = SystemHost::from_env();
     let dirs = host.path_dirs();
     model.available_shells(|name| dirs.iter().any(|dir| host.is_executable(&dir.join(name))));
+    let original = Page::QUESTIONS
+        .into_iter()
+        .flat_map(fields)
+        .map(|&field| view::label(&model, field))
+        .collect();
     let mut wizard = Wizard {
+        original,
         model,
         automatic,
         path,
@@ -131,6 +138,7 @@ fn guide(path: &Path, automatic: bool) -> io::Result<Finish> {
         shown_path: display_path(path),
         error: None,
         guide: Guide::default(),
+        practice: None,
         finish: Finish::Cancelled,
     };
     interact(&mut wizard)?;
@@ -139,7 +147,9 @@ fn guide(path: &Path, automatic: bool) -> io::Result<Finish> {
 
 struct Wizard<'a> {
     model: Model,
+    original: Vec<String>,
     guide: Guide,
+    practice: Option<Box<Practice>>,
     automatic: bool,
     path: &'a Path,
     shown_path: String,
@@ -185,22 +195,46 @@ impl Screen for Wizard<'_> {
     fn model(&self) -> &Model {
         &self.model
     }
-    fn draw(&self, frame: &mut Frame<'_>, theme: &Theme) {
-        view::render(frame, self, theme);
+    fn draw(&mut self, frame: &mut Frame<'_>, theme: &Theme) {
+        let area = frame.area();
+        if let Some(practice) = &mut self.practice
+            && fits(Size::new(area.width, area.height))
+        {
+            view::practice(frame, practice, theme);
+        } else {
+            view::render(frame, self, theme);
+        }
     }
-    fn event(&mut self, event: InputEvent, size: Size) -> bool {
+    fn event(&mut self, event: InputEvent, size: Size, theme: &Theme) -> bool {
         let InputEvent::Key(key) = event else {
             return false;
         };
         if !fits(size)
             && key != zdeck_core::Key::ctrl('c')
             && key.code != zdeck_core::KeyCode::Escape
+            && !(self.practice.is_some() && key.code == zdeck_core::KeyCode::F(5))
         {
+            return false;
+        }
+        if let Some(practice) = &mut self.practice {
+            if practice.key(key) || !fits(size) {
+                self.practice = None;
+            }
             return false;
         }
         self.error = None;
         match self.guide.key(key) {
             Action::Stay => return false,
+            Action::Practice => {
+                let values = self.model.values();
+                self.practice = Some(Box::new(Practice::new(
+                    size,
+                    super::view::sample_bar(values, theme),
+                    values.up_key.to_mode(),
+                    values.show_info_panel,
+                )));
+                return false;
+            }
             Action::Change(forward) => {
                 if let Some(field) = self.focused() {
                     self.model.step_field(field, forward);
