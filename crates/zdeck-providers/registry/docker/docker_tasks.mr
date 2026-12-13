@@ -1,0 +1,232 @@
+/// docker_tasks: Docker command help and Compose service tasks for zdeck.
+///
+/// Explains `docker` subcommands and the flags of `run`, `build`, `exec`,
+/// `logs` and `system prune`. It also adds one `Alt-T` task per Compose
+/// service, `docker compose up <service>`, read from the nearest Compose file.
+///
+/// Installed from the zdeck plugin registry. It calls
+/// `zdeck.read_project_file` for the Compose files listed in `READS` only, so
+/// add "read_project_file" to `[plugins] allow_capabilities` to load it.
+
+import zdeck
+import std.text
+
+pub const COMMANDS: List<String> = ["docker"]
+
+pub const READS: List<String> = ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"]
+
+pub const TASK_PREFIX: List<String> = ["docker", "compose", "up"]
+
+const WEIGHT: Int = 65
+
+fn subcommands() -> Map<String, String> {
+    [
+        "build": "build an image from a Dockerfile",
+        "buildx": "extended builds: multi-platform, cache export, bake",
+        "compose": "run multi-container apps from compose.yaml",
+        "container": "manage containers (ls, prune, inspect)",
+        "exec": "run a command in a running container: exec -it <name> sh",
+        "image": "manage images (ls, prune, history)",
+        "images": "list local images",
+        "inspect": "low-level JSON details of any object",
+        "logs": "print container logs; -f follows",
+        "network": "manage networks",
+        "ps": "list running containers; -a includes stopped ones",
+        "pull": "download an image",
+        "push": "upload an image to a registry",
+        "rm": "remove containers",
+        "rmi": "remove images",
+        "run": "create and start a container from an image",
+        "stats": "live CPU, memory, and I/O per container",
+        "stop": "stop running containers",
+        "system": "disk usage (df) and cleanup (prune)",
+        "volume": "manage volumes",
+    ]
+}
+
+fn flags(sub: String) -> Map<String, String> {
+    if sub == "run" {
+        return [
+            "--detach": "-d, run in the background",
+            "--env": "-e, set an environment variable",
+            "--interactive": "-i, keep stdin open (use with -t)",
+            "--name": "name the container",
+            "--network": "connect to a network",
+            "--platform": "pick an architecture, e.g. linux/amd64",
+            "--publish": "-p, map a port: -p 8080:80",
+            "--rm": "remove the container when it exits",
+            "--tty": "-t, allocate a terminal (use with -i)",
+            "--volume": "-v, mount a path or volume: -v $PWD:/app",
+        ]
+    }
+    if sub == "build" {
+        return [
+            "--build-arg": "set a build-time ARG",
+            "--file": "-f, use another Dockerfile",
+            "--no-cache": "rebuild every layer",
+            "--platform": "build for another architecture",
+            "--progress=plain": "print full build output, useful for debugging",
+            "--tag": "-t, name the image: -t app:dev",
+            "--target": "stop at a named stage",
+        ]
+    }
+    if sub == "exec" {
+        return [
+            "--env": "-e, set an environment variable",
+            "--interactive": "-i, keep stdin open",
+            "--tty": "-t, allocate a terminal",
+            "--user": "-u, run as another user",
+            "--workdir": "-w, working directory inside the container",
+        ]
+    }
+    if sub == "logs" {
+        return [
+            "--follow": "-f, stream new lines",
+            "--since": "only newer lines, e.g. --since=10m",
+            "--tail": "only the last N lines",
+            "--timestamps": "-t, prefix each line with its time",
+        ]
+    }
+    if sub == "system" || sub == "image" || sub == "container" || sub == "volume" {
+        return [
+            "--all": "-a, also remove unused (not only dangling) objects",
+            "--filter": "limit what is pruned, e.g. until=24h",
+            "--force": "-f, do not ask for confirmation",
+            "--volumes": "also prune volumes (system prune only)",
+        ]
+    }
+    [:]
+}
+
+/// Number of leading spaces in `line`.
+fn indent_of(line: String) -> Int {
+    let mut n = 0
+    while line.slice(n, n + 1) == Some(" ") {
+        n += 1
+    }
+    n
+}
+
+/// Service names directly below a top-level `services:` key.
+fn services(src: String) -> List<String> {
+    let mut out: List<String> = []
+    let mut in_services = false
+    let mut level = -1
+    for line in src.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let n = indent_of(line)
+        if n == 0 {
+            in_services = trimmed.starts_with("services:")
+            level = -1
+            continue
+        }
+        if !in_services {
+            continue
+        }
+        if level < 0 {
+            level = n
+        }
+        if n != level {
+            continue
+        }
+        let Some(parts) = text.split_once(trimmed, ":") else {
+            continue
+        }
+        let name = parts.before.replace("\"", "").replace("'", "").trim()
+        if !name.is_empty() && !name.starts_with("-") && !name.starts_with("<<") {
+            out.push(name)
+        }
+    }
+    out
+}
+
+fn compose_services() -> List<String> uses [zdeck.read_project_file] {
+    for file in READS {
+        if let Some(src) = zdeck.read_project_file(file) {
+            return services(src)
+        }
+    }
+    []
+}
+
+fn rows(about: Map<String, String>, prefix: String, kind: zdeck.Kind) -> List<zdeck.Candidate> {
+    about
+        .keys()
+        .filter(|name| name.starts_with(prefix))
+        .map(|name| zdeck.Candidate(value: name, description: about.get(name), kind: kind, weight: WEIGHT))
+}
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> uses [zdeck.read_project_file] {
+    if ctx.words.len() == 1 {
+        if ctx.current.starts_with("-") {
+            return []
+        }
+        return rows(subcommands(), ctx.current, zdeck.Kind::Subcommand)
+    }
+    let sub = ctx.words[1]
+    if ctx.current.starts_with("-") {
+        return rows(flags(sub), ctx.current, zdeck.Kind::Flag)
+    }
+    if ctx.words == TASK_PREFIX {
+        return compose_services()
+            .filter(|name| name.starts_with(ctx.current))
+            .map(|name| zdeck.Candidate(
+                value: name,
+                description: Some("start the " + name + " service and its dependencies"),
+                kind: zdeck.Kind::Value,
+                weight: WEIGHT,
+                script: Some("docker compose up " + name),
+            ))
+    }
+    []
+}
+
+const COMPOSE: String = r#"
+services:
+  web:
+    image: nginx:1.27
+    depends_on: [db]
+  db:
+    image: postgres:17
+volumes:
+  data: {}
+"#
+
+fn at(words: List<String>, current: String) -> zdeck.Context {
+    zdeck.Context(words: words, current: current, cwd: "/repo")
+}
+
+fn values(rows: List<zdeck.Candidate>) -> List<String> {
+    rows.map(|row| row.value)
+}
+
+test "subcommands explain themselves" {
+    let rows = complete(at(["docker"], "bu"))
+    assert_eq(rows |> values, ["build", "buildx"])
+}
+
+test "run flags" {
+    assert_eq(complete(at(["docker", "run"], "--r")) |> values, ["--rm"])
+}
+
+test "compose services become tasks" {
+    mock zdeck.read_project_file = |name| if name == "compose.yml" { Some(COMPOSE) } else { None }
+    let rows = complete(at(["docker", "compose", "up"], ""))
+    assert_eq(rows |> values, ["web", "db"])
+    assert_eq(rows[0].script, Some("docker compose up web"))
+}
+
+test "no compose file, no tasks" {
+    mock zdeck.read_project_file = |name| None
+    assert_eq(complete(at(["docker", "compose", "up"], "")), [])
+}
+
+test "property: rows match the typed prefix"(prefix: String) {
+    mock zdeck.read_project_file = |name| Some(COMPOSE)
+    for words in [["docker"], ["docker", "run"], ["docker", "compose", "up"]] {
+        assert(complete(at(words, prefix)).all(|row| row.value.starts_with(prefix)))
+    }
+}

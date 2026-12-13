@@ -42,6 +42,12 @@ Usage:
                               Write a starter completer plugin that passes check and test
   zdeck plugins try <file> --line <text> [--cursor <n>] [--json]
                               Preview a plugin's menu for a typed line with a mock host
+  zdeck plugins browse [<name>|<search>] [--json]
+                              List the bundled offline registry or preview one entry
+  zdeck plugins install <name> [--yes] [--root <dir>]
+                              Install a registry entry after a capability preview
+  zdeck plugins diagnose [<parser>] [--command <line>] [--exit-code <n>] [--json]
+                              Find problems in command output piped into stdin
   zdeck widgets check <file>  Preview a status widget with sample data
   zdeck widgets iface         Print the Morrow status widget interface
   zdeck setup [--config <path>]
@@ -369,12 +375,15 @@ fn parse_settings<'a>(
 fn parse_plugins<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
     let Some(sub) = rest.next() else {
         return Err(
-            "plugins requires a subcommand (new, check, test, try, diff, list, trust, or iface)"
+            "plugins requires a subcommand (new, check, test, try, diff, list, trust, iface, browse, install, or diagnose)"
                 .to_owned(),
         );
     };
     match sub {
         "iface" => no_more(rest, Command::Plugins(plugins::PluginsCommand::Iface)),
+        "browse" => parse_plugins_browse(rest),
+        "install" => parse_plugins_install(rest),
+        "diagnose" => parse_plugins_diagnose(rest),
         "new" => parse_plugins_new(rest),
         "trust" => parse_plugins_trust(rest),
         "diff" => parse_plugins_diff(rest),
@@ -401,9 +410,108 @@ fn parse_plugins<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command,
         "test" => parse_plugins_test(rest),
         "try" => parse_plugins_try(rest),
         other => Err(format!(
-            "unknown plugins subcommand '{other}' (expected new, check, test, try, diff, list, trust, or iface)"
+            "unknown plugins subcommand '{other}' (expected new, check, test, try, diff, list, trust, iface, browse, install, or diagnose)"
         )),
     }
+}
+
+/// Splits `--flag=value` into `("--flag", Some("value"))`.
+fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+        _ => (arg, None),
+    }
+}
+
+/// Parses `zdeck plugins browse [<name>|<search>] [--json] [--root <dir>] [--config <path>]`.
+fn parse_plugins_browse<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
+    let mut options = plugins::BrowseOptions::default();
+    while let Some(arg) = rest.next() {
+        match split_flag(arg) {
+            ("--json", None) => options.json = true,
+            ("--root", inline) => {
+                options.root = Some(path_value("--root", inline.or_else(|| rest.next()))?);
+            }
+            ("--config", inline) => {
+                options.config_path = Some(path_value("--config", inline.or_else(|| rest.next()))?);
+            }
+            _ if arg.starts_with('-') => {
+                return Err(format!("unknown plugins browse option '{arg}'"));
+            }
+            _ if options.query.is_some() => {
+                return Err(format!("unexpected extra argument '{arg}'"));
+            }
+            _ => options.query = Some(arg.to_owned()),
+        }
+    }
+    Ok(Command::Plugins(plugins::PluginsCommand::Browse(options)))
+}
+
+/// Parses `zdeck plugins install <name> [--yes] [--root <dir>] [--config <path>]`.
+fn parse_plugins_install<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
+    let mut options = plugins::InstallOptions::default();
+    let mut name: Option<String> = None;
+    while let Some(arg) = rest.next() {
+        match split_flag(arg) {
+            ("--yes" | "-y", None) => options.yes = true,
+            ("--root", inline) => {
+                options.root = Some(path_value("--root", inline.or_else(|| rest.next()))?);
+            }
+            ("--config", inline) => {
+                options.config_path = Some(path_value("--config", inline.or_else(|| rest.next()))?);
+            }
+            _ if arg.starts_with('-') => {
+                return Err(format!("unknown plugins install option '{arg}'"));
+            }
+            _ if name.is_some() => return Err(format!("unexpected extra argument '{arg}'")),
+            _ => name = Some(arg.to_owned()),
+        }
+    }
+    let Some(name) = name else {
+        return Err(
+            "plugins install requires a registry entry name (see `zdeck plugins browse`)"
+                .to_owned(),
+        );
+    };
+    options.name = name;
+    Ok(Command::Plugins(plugins::PluginsCommand::Install(options)))
+}
+
+/// Parses `zdeck plugins diagnose [<parser>] [--command <line>] [--exit-code <n>]
+/// [--json] [--root <dir>] [--config <path>]`.
+fn parse_plugins_diagnose<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
+    let mut options = plugins::DiagnoseOptions::default();
+    while let Some(arg) = rest.next() {
+        match split_flag(arg) {
+            ("--json", None) => options.json = true,
+            ("--command", inline) => {
+                let value = inline
+                    .or_else(|| rest.next())
+                    .ok_or("--command requires the command line that produced the output")?;
+                options.command = Some(value.to_owned());
+            }
+            ("--exit-code", inline) => {
+                let value = inline.or_else(|| rest.next()).unwrap_or("");
+                options.exit_code = value
+                    .parse()
+                    .map_err(|_| format!("--exit-code requires an integer, got '{value}'"))?;
+            }
+            ("--root", inline) => {
+                options.root = Some(path_value("--root", inline.or_else(|| rest.next()))?);
+            }
+            ("--config", inline) => {
+                options.config_path = Some(path_value("--config", inline.or_else(|| rest.next()))?);
+            }
+            _ if arg.starts_with('-') => {
+                return Err(format!("unknown plugins diagnose option '{arg}'"));
+            }
+            _ if options.parser.is_some() => {
+                return Err(format!("unexpected extra argument '{arg}'"));
+            }
+            _ => options.parser = Some(arg.to_owned()),
+        }
+    }
+    Ok(Command::Plugins(plugins::PluginsCommand::Diagnose(options)))
 }
 
 /// Parses `zdeck plugins check <file> [--json] [--config <path>]`.

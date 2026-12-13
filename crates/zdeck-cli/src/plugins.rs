@@ -1,5 +1,6 @@
 //! `zdeck plugins` subcommands: `new`, `check`, `test`, `try`, `diff`, `list`,
-//! `trust`, and `iface`.
+//! `trust`, `iface`, and the offline registry commands `browse`, `install`,
+//! and `diagnose` ([`registry`]).
 //!
 //! Exposes Morrow's static typechecker, `export_reaches` capability audit,
 //! `reach_diff` permission diffs, canonical JSON diagnostics, and sandboxed
@@ -29,6 +30,10 @@ use zdeck_providers::plugin::{
 use zdeck_providers::plugin::{active_command, fs_safe};
 
 use crate::config::{FileConfig, no_color_requested};
+
+mod registry;
+
+pub use self::registry::{BrowseOptions, DiagnoseOptions, InstallOptions};
 
 /// Exit status when plugin checking, capability auditing, or tests fail.
 const CHECK_FAILURE: u8 = 1;
@@ -98,6 +103,12 @@ pub enum PluginsCommand {
         /// Action: `List` or `Forget`.
         action: TrustSubcommand,
     },
+    /// List or search the bundled offline registry, or preview one entry.
+    Browse(BrowseOptions),
+    /// Install a bundled registry entry after a capability preview and consent.
+    Install(InstallOptions),
+    /// Run sandboxed diagnostic parsers over command output read from stdin.
+    Diagnose(DiagnoseOptions),
 }
 
 /// Options for `zdeck plugins try`.
@@ -211,6 +222,18 @@ pub fn run(command: &PluginsCommand) -> ExitCode {
             run_new(name, dir.as_deref(), commands, *force, &cfg)
         }
         PluginsCommand::Trust { action } => run_trust(action),
+        PluginsCommand::Browse(options) => {
+            let cfg = load_plugin_config(options.config_path.as_deref());
+            registry::run_browse(options, &cfg)
+        }
+        PluginsCommand::Install(options) => {
+            let cfg = load_plugin_config(options.config_path.as_deref());
+            registry::run_install(options, &cfg)
+        }
+        PluginsCommand::Diagnose(options) => {
+            let cfg = load_plugin_config(options.config_path.as_deref());
+            registry::run_diagnose(options, &cfg)
+        }
     }
 }
 

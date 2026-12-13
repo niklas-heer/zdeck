@@ -1,0 +1,210 @@
+/// kubernetes: `kubectl` help, resource types, and output formats for zdeck.
+///
+/// Explains `kubectl` subcommands, offers resource types where kubectl
+/// expects one, output formats after `-o`, and the flags people reach for
+/// most. It is pure: it calls no host functions, never runs kubectl, and
+/// never reads your kubeconfig.
+///
+/// Installed from the zdeck plugin registry.
+
+import zdeck
+
+pub const COMMANDS: List<String> = ["kubectl", "kubecolor"]
+
+const WEIGHT: Int = 70
+
+fn subcommands() -> Map<String, String> {
+    [
+        "apply": "create or update resources from files: -f file.yaml or -k dir",
+        "auth": "check permissions: kubectl auth can-i <verb> <resource>",
+        "config": "show or switch contexts and namespaces",
+        "cp": "copy files to or from a container",
+        "create": "create a resource from a file or flags",
+        "delete": "delete resources by file, name, or label",
+        "describe": "show details and recent events of a resource",
+        "diff": "show what apply would change",
+        "edit": "edit a live resource in your editor",
+        "events": "list cluster events, newest last",
+        "exec": "run a command in a container: exec -it <pod> -- sh",
+        "explain": "document a resource's fields: explain deploy.spec",
+        "get": "list resources",
+        "label": "add or change labels",
+        "logs": "print container logs; -f follows, --previous shows the last crash",
+        "port-forward": "forward a local port to a pod or service",
+        "rollout": "watch, pause, resume, undo, or restart rollouts",
+        "scale": "set the replica count",
+        "top": "show CPU and memory use (needs metrics-server)",
+    ]
+}
+
+fn resources() -> Map<String, String> {
+    [
+        "configmaps": "cm, non-secret configuration",
+        "cronjobs": "cj, scheduled jobs",
+        "deployments": "deploy, replicated stateless pods",
+        "daemonsets": "ds, one pod per node",
+        "events": "ev, recent cluster events",
+        "ingresses": "ing, HTTP routing into services",
+        "jobs": "run-to-completion pods",
+        "namespaces": "ns, resource isolation",
+        "nodes": "no, cluster machines",
+        "persistentvolumeclaims": "pvc, storage requests",
+        "pods": "po, running containers",
+        "secrets": "sensitive configuration",
+        "services": "svc, stable network endpoints",
+        "statefulsets": "sts, pods with stable identity",
+    ]
+}
+
+fn rollout_actions() -> Map<String, String> {
+    [
+        "history": "list revisions",
+        "pause": "pause a deployment",
+        "restart": "restart pods one by one",
+        "resume": "resume a paused deployment",
+        "status": "wait until the rollout finishes",
+        "undo": "roll back to the previous revision",
+    ]
+}
+
+fn config_actions() -> Map<String, String> {
+    [
+        "current-context": "print the active context",
+        "get-contexts": "list contexts",
+        "set-context": "change a context, e.g. --current --namespace=dev",
+        "use-context": "switch the active context",
+        "view": "show the merged kubeconfig (secrets redacted)",
+    ]
+}
+
+fn output_formats() -> Map<String, String> {
+    [
+        "json": "full object as JSON",
+        "jsonpath=": "pick fields, e.g. jsonpath='{.items[*].metadata.name}'",
+        "name": "kind/name only, good for scripts",
+        "wide": "extra columns such as node and IP",
+        "yaml": "full object as YAML",
+    ]
+}
+
+fn common_flags() -> Map<String, String> {
+    [
+        "--all-namespaces": "-A, list across every namespace",
+        "--context": "use another kubeconfig context for this command",
+        "--dry-run=client": "validate locally without changing the cluster",
+        "--namespace": "-n, work in this namespace",
+        "--output": "-o, output format: wide, yaml, json, name",
+        "--selector": "-l, filter by label, e.g. -l app=web",
+        "--watch": "-w, keep printing changes",
+    ]
+}
+
+fn logs_flags() -> Map<String, String> {
+    [
+        "--all-containers": "logs from every container in the pod",
+        "--container": "-c, pick a container",
+        "--follow": "-f, stream new lines",
+        "--previous": "-p, logs of the last crashed container",
+        "--since": "only newer lines, e.g. --since=10m",
+        "--tail": "only the last N lines",
+    ]
+}
+
+/// Subcommands whose first free word is a resource type.
+const RESOURCE_TAKERS: List<String> = ["get", "describe", "delete", "edit", "label", "scale", "explain"]
+
+fn rows(about: Map<String, String>, prefix: String, kind: zdeck.Kind) -> List<zdeck.Candidate> {
+    about
+        .keys()
+        .filter(|name| name.starts_with(prefix))
+        .map(|name| zdeck.Candidate(value: name, description: about.get(name), kind: kind, weight: WEIGHT))
+}
+
+/// Free words after the subcommand, skipping flags and the value after `-n`, `-o`, `-l`, `-c`.
+fn free_words(words: List<String>) -> List<String> {
+    let mut out: List<String> = []
+    let mut skip = false
+    for word in words.slice(2, words.len()) {
+        if skip {
+            skip = false
+        } else if word.starts_with("-") {
+            skip = ["-n", "--namespace", "-o", "--output", "-l", "--selector", "-c", "--container", "--context"].contains(word)
+        } else {
+            out.push(word)
+        }
+    }
+    out
+}
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    if ctx.words.len() == 1 {
+        if ctx.current.starts_with("-") {
+            return rows(common_flags(), ctx.current, zdeck.Kind::Flag)
+        }
+        return rows(subcommands(), ctx.current, zdeck.Kind::Subcommand)
+    }
+    let last = ctx.words.last().unwrap_or("")
+    if last == "-o" || last == "--output" {
+        return rows(output_formats(), ctx.current, zdeck.Kind::Value)
+    }
+    let sub = ctx.words[1]
+    if ctx.current.starts_with("-") {
+        if sub == "logs" {
+            return rows(logs_flags(), ctx.current, zdeck.Kind::Flag)
+        }
+        return rows(common_flags(), ctx.current, zdeck.Kind::Flag)
+    }
+    let free = free_words(ctx.words)
+    if !free.is_empty() {
+        return []
+    }
+    if RESOURCE_TAKERS.contains(sub) {
+        return rows(resources(), ctx.current, zdeck.Kind::Value)
+    }
+    if sub == "rollout" {
+        return rows(rollout_actions(), ctx.current, zdeck.Kind::Subcommand)
+    }
+    if sub == "config" {
+        return rows(config_actions(), ctx.current, zdeck.Kind::Subcommand)
+    }
+    []
+}
+
+fn at(words: List<String>, current: String) -> zdeck.Context {
+    zdeck.Context(words: words, current: current, cwd: "/repo")
+}
+
+fn values(rows: List<zdeck.Candidate>) -> List<String> {
+    rows.map(|row| row.value)
+}
+
+test "subcommands explain themselves" {
+    let rows = complete(at(["kubectl"], "ro"))
+    assert_eq(rows |> values, ["rollout"])
+    assert_eq(rows[0].description, Some("watch, pause, resume, undo, or restart rollouts"))
+}
+
+test "resource types after get, skipping namespace values" {
+    assert_eq(complete(at(["kubectl", "get"], "dep")) |> values, ["deployments"])
+    assert_eq(complete(at(["kubectl", "get", "-n", "prod"], "po")) |> values, ["pods"])
+    assert_eq(complete(at(["kubectl", "get", "pods"], "")), [])
+}
+
+test "output formats after -o" {
+    assert_eq(complete(at(["kubectl", "get", "pods", "-o"], "y")) |> values, ["yaml"])
+}
+
+test "logs flags" {
+    assert_eq(complete(at(["kubectl", "logs"], "--p")) |> values, ["--previous"])
+}
+
+test "rollout and config actions" {
+    assert_eq(complete(at(["kubectl", "rollout"], "un")) |> values, ["undo"])
+    assert_eq(complete(at(["kubectl", "config"], "use")) |> values, ["use-context"])
+}
+
+test "property: rows match the typed prefix"(prefix: String) {
+    for words in [["kubectl"], ["kubectl", "get"], ["kubectl", "rollout"], ["kubectl", "get", "-o"]] {
+        assert(complete(at(words, prefix)).all(|row| row.value.starts_with(prefix)))
+    }
+}

@@ -1,0 +1,46 @@
+/// Host interface for zdeck diagnostic parsers written in Morrow.
+///
+/// A diagnostic parser is a pure function: the host passes the text a command
+/// printed, and the parser returns the problems it recognizes, such as a
+/// compiler error with a file and line. Parsers have no externs, so they
+/// cannot read files, the environment, or the network, or run processes.
+
+/// How serious one diagnostic is.
+pub enum Severity {
+    Error,
+    Warning,
+    Note,
+}
+
+/// One problem found in a command's output.
+pub record Diagnostic {
+    /// How serious the problem is.
+    severity: Severity,
+    /// One-line summary shown to the user.
+    message: String,
+    /// Path the problem points at, as printed by the command, or empty.
+    file: String = "",
+    /// 1-based line number, or 0 when unknown.
+    line: Int = 0,
+    /// 1-based column number, or 0 when unknown.
+    column: Int = 0,
+    /// Tool-specific code such as `E0308` or `DL3008`, or empty.
+    code: String = "",
+}
+
+/// Output of one finished command.
+pub record Output {
+    /// The command line that produced the output.
+    command: String,
+    /// Output lines without trailing newlines, stdout and stderr interleaved.
+    lines: List<String>,
+    /// Exit status of the command.
+    exit_code: Int,
+}
+
+/// Problems recognized in `out`, in output order.
+expect pub fn diagnose(out: Output) -> List<Diagnostic>
+
+/// Command names whose output this parser understands. Without it, the
+/// parser runs for every command.
+expect pub const COMMANDS?: List<String>

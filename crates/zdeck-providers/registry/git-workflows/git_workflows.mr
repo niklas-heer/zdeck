@@ -1,0 +1,234 @@
+/// git-workflows: everyday Git branch workflows for zdeck.
+///
+/// Explains the subcommands used in branch-based work, offers local branches
+/// where Git expects one, remotes for `push`, `pull` and `fetch`, and the
+/// flags that make history edits safer, such as `--force-with-lease`.
+///
+/// Installed from the zdeck plugin registry. It only calls
+/// `zdeck.git_branches` and `zdeck.git_remotes`, which zdeck allows by default.
+
+import zdeck
+
+pub const COMMANDS: List<String> = ["git"]
+
+const WEIGHT: Int = 70
+
+/// Workflow subcommands and what they do.
+fn subcommands() -> Map<String, String> {
+    [
+        "bisect": "find the commit that introduced a bug by binary search",
+        "branch": "list, create, rename, or delete branches",
+        "cherry-pick": "apply the changes of existing commits on this branch",
+        "commit": "record staged changes; --fixup marks a commit for autosquash",
+        "fetch": "download objects and refs from a remote without merging",
+        "merge": "join another branch into the current one",
+        "pull": "fetch and integrate a remote branch",
+        "push": "update a remote branch with local commits",
+        "rebase": "replay commits on top of another base",
+        "reflog": "show where branch tips have been; recovers lost commits",
+        "restore": "restore working tree or staged files",
+        "stash": "set aside uncommitted changes",
+        "switch": "switch to a branch; -c creates it",
+        "worktree": "check out another branch in a separate directory",
+    ]
+}
+
+/// Flags worth knowing for each workflow subcommand.
+fn flags(sub: String) -> Map<String, String> {
+    if sub == "push" {
+        return [
+            "--force-with-lease": "overwrite the remote only if it has not moved",
+            "--set-upstream": "remember the remote branch for later pull and push",
+            "--tags": "push all tags as well",
+            "--dry-run": "show what would be pushed",
+        ]
+    }
+    if sub == "rebase" {
+        return [
+            "--interactive": "edit, reorder, squash, or drop commits",
+            "--autosquash": "move fixup! and squash! commits into place",
+            "--onto": "replay onto a different base",
+            "--continue": "continue after resolving conflicts",
+            "--abort": "stop and return to the original branch",
+            "--update-refs": "also move branches that point into the rebased range",
+        ]
+    }
+    if sub == "commit" {
+        return [
+            "--fixup": "make a fixup! commit for a later autosquash rebase",
+            "--amend": "replace the last commit",
+            "--no-edit": "keep the existing message",
+            "--signoff": "add a Signed-off-by trailer",
+        ]
+    }
+    if sub == "merge" {
+        return [
+            "--ff-only": "refuse to create a merge commit",
+            "--no-ff": "always create a merge commit",
+            "--squash": "stage the combined changes without committing",
+            "--abort": "stop and restore the pre-merge state",
+        ]
+    }
+    if sub == "pull" {
+        return [
+            "--rebase": "rebase local commits instead of merging",
+            "--ff-only": "only update when no merge is needed",
+            "--autostash": "stash local changes around the pull",
+        ]
+    }
+    if sub == "switch" {
+        return [
+            "--create": "create a new branch and switch to it",
+            "--detach": "switch to a commit without a branch",
+            "--discard-changes": "throw away local changes",
+        ]
+    }
+    if sub == "stash" {
+        return [
+            "--include-untracked": "also stash untracked files",
+            "--keep-index": "keep staged changes in place",
+            "--message": "describe the stash",
+        ]
+    }
+    if sub == "worktree" {
+        return [
+            "--detach": "create the worktree without a branch",
+            "--force": "allow a branch that is checked out elsewhere",
+        ]
+    }
+    [:]
+}
+
+/// `git stash` and `git worktree` actions.
+fn actions(sub: String) -> Map<String, String> {
+    if sub == "stash" {
+        return [
+            "apply": "apply a stash and keep it",
+            "drop": "delete a stash",
+            "list": "list stashes",
+            "pop": "apply the latest stash and delete it",
+            "push": "stash changes (the default)",
+            "show": "show the changes in a stash",
+        ]
+    }
+    if sub == "worktree" {
+        return [
+            "add": "create a worktree: git worktree add <path> <branch>",
+            "list": "list worktrees",
+            "prune": "clean up stale worktree records",
+            "remove": "delete a worktree",
+        ]
+    }
+    if sub == "bisect" {
+        return [
+            "bad": "mark the current commit as broken",
+            "good": "mark the current commit as working",
+            "reset": "finish and return to the original branch",
+            "run": "let a script mark commits automatically",
+            "start": "begin a bisect session",
+        ]
+    }
+    [:]
+}
+
+/// Subcommands whose next free word is a branch.
+const BRANCH_TAKERS: List<String> = ["switch", "rebase", "merge", "cherry-pick", "branch", "worktree"]
+
+/// Subcommands whose first free word is a remote.
+const REMOTE_TAKERS: List<String> = ["push", "pull", "fetch"]
+
+fn rows(about: Map<String, String>, prefix: String, kind: zdeck.Kind) -> List<zdeck.Candidate> {
+    about
+        .keys()
+        .filter(|name| name.starts_with(prefix))
+        .map(|name| zdeck.Candidate(value: name, description: about.get(name), kind: kind, weight: WEIGHT))
+}
+
+/// Words after the subcommand that are not flags.
+fn free_words(words: List<String>) -> List<String> {
+    words.slice(2, words.len()).filter(|word| !word.starts_with("-"))
+}
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> uses [zdeck.git_branches, zdeck.git_remotes] {
+    if ctx.words.len() == 1 {
+        if ctx.current.starts_with("-") {
+            return []
+        }
+        return rows(subcommands(), ctx.current, zdeck.Kind::Subcommand)
+    }
+    let sub = ctx.words[1]
+    if ctx.current.starts_with("-") {
+        return rows(flags(sub), ctx.current, zdeck.Kind::Flag)
+    }
+    let free = free_words(ctx.words)
+    let acts = actions(sub)
+    if !acts.is_empty() && free.is_empty() {
+        return rows(acts, ctx.current, zdeck.Kind::Subcommand)
+    }
+    if REMOTE_TAKERS.contains(sub) {
+        if free.is_empty() {
+            return zdeck.git_remotes(ctx.cwd)
+                .filter(|name| name.starts_with(ctx.current))
+                .map(|name| zdeck.Candidate(value: name, description: Some("remote"), kind: zdeck.Kind::Value, weight: WEIGHT))
+        }
+        if free.len() == 1 && sub != "fetch" {
+            return branches(ctx)
+        }
+        return []
+    }
+    if BRANCH_TAKERS.contains(sub) && free.len() <= 1 {
+        return branches(ctx)
+    }
+    []
+}
+
+fn branches(ctx: zdeck.Context) -> List<zdeck.Candidate> uses [zdeck.git_branches] {
+    zdeck.git_branches(ctx.cwd)
+        .filter(|name| name.starts_with(ctx.current))
+        .map(|name| zdeck.Candidate(value: name, description: Some("local branch"), kind: zdeck.Kind::Branch, weight: WEIGHT))
+}
+
+fn at(words: List<String>, current: String) -> zdeck.Context {
+    zdeck.Context(words: words, current: current, cwd: "/repo")
+}
+
+fn values(rows: List<zdeck.Candidate>) -> List<String> {
+    rows.map(|row| row.value)
+}
+
+test "subcommands explain themselves" {
+    let rows = complete(at(["git"], "re"))
+    assert_eq(rows |> values, ["rebase", "reflog", "restore"])
+    assert_eq(rows[0].description, Some("replay commits on top of another base"))
+}
+
+test "safer push flags" {
+    assert_eq(complete(at(["git", "push"], "--force")) |> values, ["--force-with-lease"])
+}
+
+test "branches after switch and rebase" {
+    mock zdeck.git_branches = |cwd| ["main", "feature/login"]
+    assert_eq(complete(at(["git", "switch"], "f")) |> values, ["feature/login"])
+    assert_eq(complete(at(["git", "rebase", "--onto"], "m")) |> values, ["main"])
+}
+
+test "remote then branch for push" {
+    mock zdeck.git_remotes = |cwd| ["origin", "upstream"]
+    mock zdeck.git_branches = |cwd| ["main"]
+    assert_eq(complete(at(["git", "push"], "o")) |> values, ["origin"])
+    assert_eq(complete(at(["git", "push", "origin"], "")) |> values, ["main"])
+    assert_eq(complete(at(["git", "push", "origin", "main"], "")), [])
+}
+
+test "stash actions" {
+    assert_eq(complete(at(["git", "stash"], "p")) |> values, ["pop", "push"])
+    assert_eq(complete(at(["git", "stash", "pop"], "")), [])
+}
+
+test "property: rows match the typed prefix"(prefix: String) {
+    mock zdeck.git_branches = |cwd| ["main", "dev"]
+    mock zdeck.git_remotes = |cwd| ["origin"]
+    for words in [["git"], ["git", "switch"], ["git", "push"], ["git", "rebase"]] {
+        assert(complete(at(words, prefix)).all(|row| row.value.starts_with(prefix)))
+    }
+}

@@ -1,0 +1,27 @@
+/// git_branch_guard: warns in the status bar when you work on a main branch.
+///
+/// Shows the current branch. On `main`, `master`, `trunk`, `develop` or a
+/// `release/*` branch the segment turns into a warning, as a reminder to
+/// branch before committing. Hidden outside a repository. Pure: zdeck passes
+/// the branch name.
+///
+/// Installed from the zdeck plugin registry. Add "git_branch_guard" to a
+/// `[statusbar]` lane to show it.
+
+import zdeck
+
+const PROTECTED: List<String> = ["main", "master", "trunk", "develop"]
+
+fn protected(branch: String) -> Bool {
+    PROTECTED.contains(branch) || branch.starts_with("release/")
+}
+
+pub fn status(ctx: zdeck.StatusContext) -> zdeck.Segment {
+    if ctx.branch.is_empty() {
+        return zdeck.Segment(text: "", style: "muted", priority: 0)
+    }
+    if protected(ctx.branch) {
+        return zdeck.Segment(text: ctx.branch + " (protected)", style: "warn", priority: 150, icon: "")
+    }
+    zdeck.Segment(text: ctx.branch, style: "muted", priority: 80, icon: "")
+}

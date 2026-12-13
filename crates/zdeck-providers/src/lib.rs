@@ -4,12 +4,14 @@
 pub mod atuin;
 pub mod carapace;
 pub mod cobra;
+pub mod diagnostics;
 pub mod files;
 pub mod fs;
 pub mod git;
 pub mod knowledge;
 pub mod plugin;
 pub mod pool;
+pub mod registry;
 pub mod widgets;
 pub mod xray;
 pub mod zoxide;

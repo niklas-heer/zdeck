@@ -1,0 +1,113 @@
+/// git_conflicts: finds merge conflicts and Git failures in command output.
+///
+/// Recognizes `CONFLICT (...)` lines from merge, rebase, cherry-pick, pull
+/// and stash, rejected pushes, and `fatal:`/`error:` lines. Each conflict
+/// points at the file to resolve.
+///
+/// Installed from the zdeck plugin registry. Pure: it only reads the output
+/// lines zdeck passes in.
+
+import zdeck
+import std.text
+
+pub const COMMANDS: List<String> = ["git"]
+
+/// File named at the end of a CONFLICT line, or "" when there is none.
+fn conflict_file(line: String) -> String {
+    if let Some(parts) = text.rsplit_once(line, "Merge conflict in ") {
+        return parts.after.trim()
+    }
+    if let Some(parts) = text.split_once(line, "): ") {
+        let rest = parts.after.trim()
+        if let Some(words) = text.split_once(rest, " ") {
+            return words.before
+        }
+        return rest
+    }
+    ""
+}
+
+/// Short conflict kind such as `content`, `modify/delete`, or `add/add`.
+fn conflict_kind(line: String) -> String {
+    let Some(open) = text.split_once(line, "(") else {
+        return ""
+    }
+    let Some(close) = text.split_once(open.after, ")") else {
+        return ""
+    }
+    close.before
+}
+
+fn diagnostic_for(line: String) -> Option<zdeck.Diagnostic> {
+    let trimmed = line.trim()
+    if trimmed.starts_with("CONFLICT (") {
+        let kind = conflict_kind(trimmed)
+        return Some(zdeck.Diagnostic(
+            severity: zdeck.Severity::Error,
+            message: "merge conflict (" + kind + "): resolve, then git add the file",
+            file: conflict_file(trimmed),
+            line: 0,
+            code: "conflict",
+        ))
+    }
+    if trimmed.starts_with("! [rejected]") || trimmed.starts_with("! [remote rejected]") {
+        return Some(zdeck.Diagnostic(
+            severity: zdeck.Severity::Error,
+            message: trimmed.strip_prefix("! ").unwrap_or(trimmed) + "; pull or fetch first, or push --force-with-lease",
+            code: "rejected",
+        ))
+    }
+    if trimmed.starts_with("fatal: ") || trimmed.starts_with("error: ") {
+        return Some(zdeck.Diagnostic(severity: zdeck.Severity::Error, message: trimmed))
+    }
+    if trimmed.starts_with("hint: ") {
+        return Some(zdeck.Diagnostic(severity: zdeck.Severity::Note, message: trimmed.strip_prefix("hint: ").unwrap_or(trimmed)))
+    }
+    if trimmed.starts_with("warning: ") {
+        return Some(zdeck.Diagnostic(severity: zdeck.Severity::Warning, message: trimmed))
+    }
+    None
+}
+
+pub fn diagnose(out: zdeck.Output) -> List<zdeck.Diagnostic> {
+    let mut found: List<zdeck.Diagnostic> = []
+    for line in out.lines {
+        if let Some(diag) = diagnostic_for(line) {
+            found.push(diag)
+        }
+    }
+    found
+}
+
+fn run(lines: List<String>) -> List<zdeck.Diagnostic> {
+    diagnose(zdeck.Output(command: "git merge feature", lines: lines, exit_code: 1))
+}
+
+test "content and modify/delete conflicts point at files" {
+    let found = run([
+        "Auto-merging src/lib.rs",
+        "CONFLICT (content): Merge conflict in src/lib.rs",
+        "CONFLICT (modify/delete): docs/old.md deleted in HEAD and modified in feature.",
+        "Automatic merge failed; fix conflicts and then commit the result.",
+    ])
+    assert_eq(found.len(), 2)
+    assert_eq(found[0].file, "src/lib.rs")
+    assert_eq(found[0].code, "conflict")
+    assert_eq(found[1].file, "docs/old.md")
+    assert(found[1].message.contains("modify/delete"))
+}
+
+test "rejected pushes and fatal errors" {
+    let found = run([
+        " ! [rejected]        main -> main (fetch first)",
+        "error: failed to push some refs to 'origin'",
+        "hint: Updates were rejected because the remote contains work that you do not have locally.",
+    ])
+    assert_eq(found.len(), 3)
+    assert_eq(found[0].code, "rejected")
+    assert_eq(found[2].severity, zdeck.Severity::Note)
+}
+
+test "clean output has no diagnostics" {
+    assert_eq(run(["Already up to date."]), [])
+}

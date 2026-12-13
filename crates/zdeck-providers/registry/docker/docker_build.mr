@@ -1,0 +1,134 @@
+/// docker_build: finds Dockerfile problems in `docker build` output.
+///
+/// Recognizes BuildKit failures (`ERROR: failed to solve: ...`) and points
+/// them at the `Dockerfile:<line>` BuildKit printed just before, parse errors
+/// such as `unknown instruction`, and build-check warnings such as
+/// `WARN: FromAsCasing: ... (line 1)`.
+///
+/// Installed from the zdeck plugin registry. Pure: it only reads the output
+/// lines zdeck passes in.
+
+import zdeck
+import std.text
+
+pub const COMMANDS: List<String> = ["docker", "podman", "buildah"]
+
+/// Location from a `Dockerfile:12` or `build/app.Dockerfile:3` line.
+record Location {
+    file: String,
+    line: Int,
+}
+
+fn location(line: String) -> Option<Location> {
+    let trimmed = line.trim()
+    let parts = text.rsplit_once(trimmed, ":")?
+    let number = parts.after.parse_int()?
+    let file = parts.before
+    if file.contains(" ") || !file.to_ascii_lower().contains("dockerfile") || number <= 0 {
+        return None
+    }
+    Some(Location(file: file, line: number))
+}
+
+/// Number after `marker` in `line`, such as `3` in `parse error on line 3:`.
+fn number_after(line: String, marker: String) -> Int {
+    let Some(parts) = text.split_once(line, marker) else {
+        return 0
+    }
+    let mut digits = ""
+    for ch in parts.after.chars() {
+        if !text.is_ascii_digit(ch) {
+            break
+        }
+        digits = digits + ch
+    }
+    digits.parse_int().unwrap_or(0)
+}
+
+/// `WARN: Code: message (line N)` from BuildKit build checks.
+fn warning(trimmed: String) -> Option<zdeck.Diagnostic> {
+    let body = trimmed.strip_prefix("WARN: ")?
+    let parts = text.split_once(body, ": ")?
+    let code = parts.before
+    if code.contains(" ") {
+        return None
+    }
+    Some(zdeck.Diagnostic(
+        severity: zdeck.Severity::Warning,
+        message: parts.after,
+        file: "Dockerfile",
+        line: number_after(body, "(line "),
+        code: code,
+    ))
+}
+
+fn error(trimmed: String, last: Option<Location>) -> zdeck.Diagnostic {
+    let message = trimmed.strip_prefix("ERROR: ").unwrap_or(trimmed)
+    let parse_line = number_after(message, "line ")
+    if message.contains("parse error") && parse_line > 0 {
+        return zdeck.Diagnostic(severity: zdeck.Severity::Error, message: message, file: "Dockerfile", line: parse_line, code: "parse")
+    }
+    match last {
+        Some(loc) => zdeck.Diagnostic(severity: zdeck.Severity::Error, message: message, file: loc.file, line: loc.line),
+        None => zdeck.Diagnostic(severity: zdeck.Severity::Error, message: message),
+    }
+}
+
+pub fn diagnose(out: zdeck.Output) -> List<zdeck.Diagnostic> {
+    let mut found: List<zdeck.Diagnostic> = []
+    let mut last: Option<Location> = None
+    for line in out.lines {
+        let trimmed = line.trim()
+        if let Some(loc) = location(trimmed) {
+            last = Some(loc)
+            continue
+        }
+        if trimmed.starts_with("ERROR: ") || trimmed.starts_with("Error response from daemon: ") {
+            found.push(error(trimmed, last))
+            continue
+        }
+        if let Some(diag) = warning(trimmed) {
+            found.push(diag)
+        }
+    }
+    found
+}
+
+fn run(lines: List<String>) -> List<zdeck.Diagnostic> {
+    diagnose(zdeck.Output(command: "docker build .", lines: lines, exit_code: 1))
+}
+
+test "failed RUN step points at its Dockerfile line" {
+    let found = run([
+        "#8 [3/4] RUN npm ci",
+        "#8 ERROR: process \"/bin/sh -c npm ci\" did not complete successfully: exit code: 1",
+        "------",
+        "Dockerfile:12",
+        "--------------------",
+        "  11 |     COPY package.json .",
+        "  12 | >>> RUN npm ci",
+        "--------------------",
+        "ERROR: failed to solve: process \"/bin/sh -c npm ci\" did not complete successfully: exit code: 1",
+    ])
+    assert_eq(found.len(), 1)
+    assert_eq(found[0].file, "Dockerfile")
+    assert_eq(found[0].line, 12)
+    assert(found[0].message.starts_with("failed to solve"))
+}
+
+test "parse errors and build-check warnings" {
+    let found = run([
+        "WARN: FromAsCasing: 'as' and 'FROM' keywords' casing do not match (line 1)",
+        "ERROR: failed to solve: dockerfile parse error on line 3: unknown instruction: RUNN",
+    ])
+    assert_eq(found.len(), 2)
+    assert_eq(found[0].severity, zdeck.Severity::Warning)
+    assert_eq(found[0].code, "FromAsCasing")
+    assert_eq(found[0].line, 1)
+    assert_eq(found[1].line, 3)
+    assert_eq(found[1].code, "parse")
+}
+
+test "plain output has no diagnostics" {
+    assert_eq(run(["#1 [internal] load build definition from Dockerfile", "#9 DONE 0.4s"]), [])
+}

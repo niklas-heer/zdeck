@@ -1,0 +1,27 @@
+/// kube_context: shows the active Kubernetes context in the status bar.
+///
+/// The segment turns into a warning when the context name looks like
+/// production, so a `kubectl delete` aimed at the wrong cluster stands out.
+/// Hidden when no context is active. Pure: zdeck passes the context name.
+///
+/// Installed from the zdeck plugin registry. Add "kube_context" to a
+/// `[statusbar]` lane to show it.
+
+import zdeck
+
+const RISKY: List<String> = ["prod", "production", "live", "prd"]
+
+fn risky(name: String) -> Bool {
+    let lower = name.to_ascii_lower()
+    RISKY.any(|word| lower.contains(word))
+}
+
+pub fn status(ctx: zdeck.StatusContext) -> zdeck.Segment {
+    if ctx.kubernetes.is_empty() {
+        return zdeck.Segment(text: "", style: "muted", priority: 0)
+    }
+    if risky(ctx.kubernetes) {
+        return zdeck.Segment(text: "k8s " + ctx.kubernetes + " !", style: "warn", priority: 200, icon: "⎈")
+    }
+    zdeck.Segment(text: "k8s " + ctx.kubernetes, style: "accent", priority: 90, icon: "⎈")
+}
