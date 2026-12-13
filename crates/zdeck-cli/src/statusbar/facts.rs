@@ -145,7 +145,7 @@ struct CpuTotals {
     idle: u64,
 }
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 impl CpuTotals {
     const fn busy(self) -> u64 {
         self.total.saturating_sub(self.idle)
@@ -335,7 +335,7 @@ impl Facts {
 
     #[cfg(not(target_os = "linux"))]
     #[allow(clippy::unused_self)]
-    const fn clear_resource_state(&mut self) {}
+    const fn clear_resource_state(&self) {}
 
     #[cfg(target_os = "linux")]
     fn sample_resources(&mut self) -> (String, String) {
@@ -361,7 +361,7 @@ impl Facts {
 
     #[cfg(not(target_os = "linux"))]
     #[allow(clippy::unused_self)]
-    const fn sample_resources(&mut self) -> (String, String) {
+    const fn sample_resources(&self) -> (String, String) {
         (String::new(), String::new())
     }
 
@@ -1476,7 +1476,11 @@ mod tests {
         symlink(&outside, root.join(".node-version")).unwrap();
 
         let fifo_path = root.join(".python-version");
-        rustix::fs::mknodat(CWD, &fifo_path, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+        nix::unistd::mkfifo(
+            fifo_path.as_path(),
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
 
         let mut facts = Facts::default();
         let sample = facts.sample(root.to_str().unwrap(), &StatusBarConfig::default());
@@ -1522,7 +1526,11 @@ mod tests {
 
         // FIFO kubeconfig must never block and yields empty.
         let fifo = dir.path().join("kube.fifo");
-        rustix::fs::mknodat(CWD, &fifo, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+        nix::unistd::mkfifo(
+            fifo.as_path(),
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
         assert_eq!(facts.sample_kubeconfig(Some(fifo.as_os_str()), None), "");
 
         // Missing current-context yields empty string, never secret lines.

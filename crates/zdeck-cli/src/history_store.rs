@@ -770,12 +770,9 @@ mod tests {
     fn refuses_fifo_and_hard_link_without_blocking() {
         let (root, dir) = state();
         std::fs::create_dir_all(&dir).unwrap();
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            dir.join(DATA_FILE),
-            FileType::Fifo,
-            private_file_mode(),
-            0,
+        nix::unistd::mkfifo(
+            dir.join(DATA_FILE).as_path(),
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
         )
         .unwrap();
         assert!(load_in(&dir, 10, NOW).is_err());

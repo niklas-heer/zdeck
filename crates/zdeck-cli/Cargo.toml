@@ -30,6 +30,7 @@ zdeck-tui.workspace = true
 nix = { workspace = true, features = ["inotify"] }
 
 [dev-dependencies]
+nix.workspace = true
 tempfile.workspace = true
 
 [lints]
