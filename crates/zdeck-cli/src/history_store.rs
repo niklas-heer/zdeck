@@ -434,17 +434,26 @@ fn open_file(dir_fd: &OwnedFd, name: &str, flags: OFlags) -> io::Result<Option<F
 
 /// Takes the cross-process writer lock; it is released when the guard drops.
 fn lock(dir_fd: &OwnedFd) -> io::Result<File> {
-    let file = open_file(dir_fd, LOCK_FILE, OFlags::RDWR | OFlags::CREATE)?
-        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-    // A stalled writer must not keep another terminal from exiting.
-    for _ in 0..100 {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Err(std::fs::TryLockError::Error(err)) => return Err(err),
+    acquire_lock(|| {
+        open_file(dir_fd, LOCK_FILE, OFlags::RDWR | OFlags::CREATE)?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+    })
+}
+
+fn acquire_lock(mut open: impl FnMut() -> io::Result<File>) -> io::Result<File> {
+    // Concurrent first opens with O_CREAT can return ENOENT on macOS.
+    // Share the lock wait budget and repeat all path checks on each open.
+    for attempt in 0..100 {
+        match open() {
+            Ok(file) => match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(err)) => return Err(err),
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound && attempt < 3 => {}
+            Err(err) => return Err(err),
         }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
     Err(io::Error::new(io::ErrorKind::WouldBlock, "history is busy"))
 }
@@ -796,6 +805,29 @@ mod tests {
         load_in(&dir, 10, NOW).unwrap();
         assert_eq!(mode_of(&dir.join(DATA_FILE)), 0o600);
         assert_eq!(mode_of(&dir), 0o700);
+    }
+
+    #[test]
+    fn concurrent_creation_retries_only_transient_missing_locks() {
+        let mut calls = 0;
+        let guard = acquire_lock(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(io::ErrorKind::NotFound.into())
+            } else {
+                tempfile::tempfile()
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        drop(guard);
+        let err = acquire_lock(|| {
+            calls += 1;
+            Err(io::ErrorKind::PermissionDenied.into())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(calls, 3);
     }
 
     #[test]
