@@ -1963,6 +1963,8 @@ pub struct DeckConfig {
     pub is_ssh: bool,
     /// User home directory used to shorten `cwd` with `~`.
     pub home: Option<String>,
+    /// Resolved spelling of a symlinked home, used only for the status label.
+    pub physical_home: Option<String>,
     /// Behavior of the `Up` key on a single-line prompt.
     pub up_key_mode: UpKeyMode,
     /// Space-triggered abbreviations keyed by the typed word.
@@ -2036,6 +2038,7 @@ impl Default for DeckConfig {
             session_nonce: String::from("00000000000000000000000000000000"),
             is_ssh: false,
             home: None,
+            physical_home: None,
             up_key_mode: UpKeyMode::Cycle,
             abbrs: BTreeMap::new(),
             available_themes: Vec::new(),

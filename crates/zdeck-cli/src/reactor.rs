@@ -192,6 +192,19 @@ fn session_config(file_cfg: &FileConfig, kind: ShellKind, nonce: &str) -> zdeck_
     nonce.clone_into(&mut deck_config.session_nonce);
     deck_config.is_ssh = is_ssh_session();
     deck_config.home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
+    // PTY startup can resolve a symlinked HOME (e.g. /var on macOS).
+    // Only the status label uses the alternate spelling.
+    deck_config.physical_home = deck_config.home.as_deref().and_then(|home| {
+        let path = Path::new(home);
+        if !path.is_absolute() {
+            return None;
+        }
+        let resolved = path.canonicalize().ok()?;
+        if resolved == path {
+            return None;
+        }
+        resolved.to_str().map(str::to_owned)
+    });
     deck_config
 }
 

@@ -2,6 +2,7 @@
 
 mod editor;
 mod labels;
+pub(crate) use labels::shorten_cwd_with_alias;
 mod transcript;
 mod wrap;
 

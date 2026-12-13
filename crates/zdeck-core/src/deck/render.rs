@@ -98,7 +98,11 @@ impl Deck {
         bar.segments.clone_from(&self.status_segments);
         StatusView {
             bar,
-            cwd: view::shorten_cwd(&self.last_meta.cwd, self.config.home.as_deref()),
+            cwd: view::shorten_cwd_with_alias(
+                &self.last_meta.cwd,
+                self.config.home.as_deref(),
+                self.config.physical_home.as_deref(),
+            ),
             git: self.git.clone(),
             last_exit: self.last_exit,
             last_signal: view::signal_name(self.last_exit).map(str::to_owned),

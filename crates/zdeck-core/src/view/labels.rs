@@ -15,21 +15,20 @@
 /// ```
 #[must_use]
 pub fn shorten_cwd(cwd: &str, home: Option<&str>) -> String {
-    let Some(home) = home
-        .map(|raw| raw.trim_end_matches('/'))
-        .filter(|trimmed| !trimmed.is_empty())
-    else {
-        return cwd.to_owned();
-    };
+    shorten_cwd_with_alias(cwd, home, None)
+}
 
-    if cwd == home {
-        return "~".to_owned();
+pub fn shorten_cwd_with_alias(cwd: &str, home: Option<&str>, physical: Option<&str>) -> String {
+    for base in [home, physical].into_iter().flatten() {
+        let prefix = base.trim_end_matches('/');
+        if !prefix.is_empty()
+            && let Some(rest) = cwd.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            return format!("~{rest}");
+        }
     }
-
-    match cwd.strip_prefix(home) {
-        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
-        _ => cwd.to_owned(),
-    }
+    cwd.to_owned()
 }
 
 /// Maps a Unix shell exit status of the form `128 + signal` to the signal name.

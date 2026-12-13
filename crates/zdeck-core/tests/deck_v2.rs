@@ -1344,3 +1344,23 @@ fn suggestions_ignore_restored_history_failed_steps_and_arbitrary_arguments() {
     assert_eq!(submits(&h.stdin(ENTER)), Vec::<String>::new());
     assert_eq!(h.overlay_kind(), Some(OverlayKind::Suggestions));
 }
+
+#[test]
+fn status_shortens_logical_and_physical_home_without_changing_shell_paths() {
+    let mut h = H::boot(DeckConfig {
+        home: Some("/var/home/me".into()),
+        physical_home: Some("/private/var/home/me".into()),
+        ..base_config()
+    });
+    for (path, label) in [
+        ("/var/home/me", "~"),
+        ("/private/var/home/me/project", "~/project"),
+        ("/private/var/home/mean", "/private/var/home/mean"),
+    ] {
+        h.meta(path);
+        h.stdin(b"x");
+        assert_eq!(h.deck.view().status.cwd, label);
+        assert_eq!(h.deck.last_meta().cwd, path);
+        h.stdin(CTRL_C);
+    }
+}
