@@ -71,6 +71,8 @@ Bracketed paste always inserts text literally and never submits, even when it co
 | `Ctrl-R` | Open multi-token fuzzy history search overlay. |
 | `Ctrl-T` | Open streaming fuzzy file picker overlay. |
 | `Alt-T`, `F3` | Search project tasks by command, description, package or path. |
+| `Alt-H` | [Search recent output](workspace.md) here. Enter opens tokens, Alt-P pins a baseline and Alt-S saves a filtered snapshot. |
+| `Alt-R` | Put the last failed command here back at the prompt. Also works in Output and Problems. |
 | `Alt-O`, `Ctrl-O` | Open last-command output token picker overlay (`Alt-o` or `Ctrl-O`, safe on macOS where Option-o types `ø`). |
 | `Alt-P` | Open repository plugin trust review overlay (or inspect plugin notices). |
 | `Alt-C` | Jump to a recent directory and keep the draft. Zoxide can add more results. |
@@ -119,6 +121,10 @@ You can use one directory word and one exit word together, such as `@here @faile
 The overlay footer shows the available filter words, suggests completions while you type one, and lists the active filters. zdeck searches for the plain text only. It never sends filter words to Atuin as text. `@here`, `@ok`, and `@failed` become Atuin's `--cwd`, `--exit`, and `--exclude-exit` options, so Atuin applies these filters before its result limit. zdeck applies `@below` locally to the results it receives.
 
 A filter needs a recorded directory or exit status. Atuin records both. zdeck records both in this session and can [keep completed runs across restarts](configuration.md#local-history). Lines loaded from your shell's history file have neither, so filters hide them. The footer then says how many commands it hid this way, for example `3 hidden, no exit status`.
+
+## Workspace actions
+
+Press F4 and type `overview`, `problems`, `compare`, `branches`, `saved output`, `workflows` or `focus`. The [workspace guide](workspace.md) follows a failed test through editing and retry. Type `ask` to [find a command offline](assistant.md).
 
 ## Overlays (`F4`, `Ctrl-R`, `Ctrl-T`, `Alt-T` / `F3`, `Alt-O` / `Ctrl-O`, `Alt-C`, `Alt-P`, `F2`)
 

@@ -8,7 +8,7 @@ use ratatui::style::{Color, Modifier, Style};
 use zdeck_core::Role;
 
 use super::derive::{
-    SECONDARY_CONTRAST, TEXT_CONTRAST, blend_rgb, ensure_contrast, is_light_color,
+    SECONDARY_CONTRAST, TEXT_CONTRAST, blend_rgb, contrast_ratio, ensure_contrast, is_light_color,
 };
 
 /// Raw colors of a theme as its author wrote them, before contrast derivation.
@@ -95,7 +95,11 @@ impl Palette {
         let floor = |color: Color| ensure_contrast(color, bg, SECONDARY_CONTRAST);
         let foreground = ensure_contrast(base.foreground, bg, TEXT_CONTRAST);
         let accent = floor(base.accent);
-        let selection = base.selection.unwrap_or_else(|| blend_rgb(accent, bg, 22));
+        let selection = perceptible_tint(
+            base.selection.unwrap_or_else(|| blend_rgb(accent, bg, 22)),
+            accent,
+            bg,
+        );
         Self {
             foreground: Some(foreground),
             background: Some(bg),
@@ -136,6 +140,38 @@ impl Palette {
             selection_text: self.selection_text.map(&map),
         }
     }
+}
+
+/// Smallest contrast a selection tint keeps against the background, so the bar
+/// stays visible on very dark and very light themes alike.
+const MIN_TINT_CONTRAST: f64 = 1.18;
+/// Largest share of the accent, in percent, mixed in while lifting a faint tint.
+const MAX_TINT_ACCENT_PCT: u8 = 48;
+/// Step, in percent, used while lifting a faint tint.
+const TINT_STEP_PCT: u8 = 4;
+
+/// Returns `tint` unchanged when it already stands apart from `bg`; otherwise
+/// mixes in just enough `accent` to reach [`MIN_TINT_CONTRAST`].
+///
+/// Omarchy themes often ship a `selection` color tuned for terminal text
+/// selection that sits almost on the background. Lifting it toward the accent
+/// keeps its hue family while making the row bar visible. Non-RGB colors pass through.
+fn perceptible_tint(tint: Color, accent: Color, bg: Color) -> Color {
+    let visible = |color: Color| contrast_ratio(color, bg).is_none_or(|r| r >= MIN_TINT_CONTRAST);
+    if visible(tint) {
+        return tint;
+    }
+    let mut weight: u8 = 0;
+    while weight < MAX_TINT_ACCENT_PCT {
+        weight = weight
+            .saturating_add(TINT_STEP_PCT)
+            .min(MAX_TINT_ACCENT_PCT);
+        let candidate = blend_rgb(accent, tint, weight);
+        if visible(candidate) {
+            return candidate;
+        }
+    }
+    blend_rgb(accent, tint, MAX_TINT_ACCENT_PCT)
 }
 
 /// The 16 standard ANSI colors, so the terminal's configured palette applies.
@@ -215,6 +251,27 @@ pub(super) fn palette_style(palette: &Palette, role: Role) -> Style {
         Role::MenuItemSelected => selected_style(palette),
         Role::InfoTitle => bold(blue),
     }
+}
+
+/// Share of the accent, in percent, mixed into the border color for focused surfaces.
+const FOCUS_ACCENT_PCT: u8 = 55;
+
+/// Border of the focused surface: the accent softened toward the border color
+/// and lifted to the secondary contrast floor, or the accent hue itself when
+/// the palette defers to the terminal's colors.
+pub(super) fn focus_border_style(palette: &Palette, steps: u8) -> Style {
+    let color = palette.background.map_or(palette.accent, |bg| {
+        ensure_contrast(
+            blend_rgb(
+                palette.accent,
+                palette.border,
+                FOCUS_ACCENT_PCT.saturating_add(steps.min(2).saturating_mul(15)),
+            ),
+            bg,
+            SECONDARY_CONTRAST,
+        )
+    });
+    Style::new().fg(color)
 }
 
 /// Soft full-width selection bar when the palette has a tint, else reverse video.

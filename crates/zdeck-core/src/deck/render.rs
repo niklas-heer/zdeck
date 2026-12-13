@@ -73,7 +73,11 @@ impl Deck {
         let status = self.status_view();
         let text = self.editor.text();
         let spans = syntax::highlight_with_names_at(text, self.editor.cursor(), &self.names);
-        let ghost = self.ghost.suffix_for(text).map(str::to_owned);
+        let ghost = if self.workspace.quiet {
+            None
+        } else {
+            self.ghost.suffix_for(text).map(str::to_owned)
+        };
         let editor = view::build_editor_view(
             &self.editor,
             &spans,
@@ -94,6 +98,9 @@ impl Deck {
 
     pub(super) fn status_view(&self) -> StatusView {
         let mut bar = self.config.status_bar.clone();
+        if self.workspace.quiet {
+            bar.position = crate::StatusPosition::Hidden;
+        }
         bar.fill_empty_lanes();
         bar.segments.clone_from(&self.status_segments);
         StatusView {
@@ -138,6 +145,15 @@ impl Deck {
             || self.size.rows < view::MIN_ROWS_FOR_DRAWER
         {
             return None;
+        }
+        if let Some((id, _)) = &self.workspace.resumed
+            && self
+                .workspace
+                .archive
+                .failed(&self.last_meta.cwd)
+                .is_some_and(|run| run.id == *id)
+        {
+            return Some("Alt-O errors · Alt-R retry");
         }
         // Compiler diagnostics already have a direct path to the failing line.
         if self.last_exit != 101 && self.recovery().is_some() {
@@ -202,12 +218,16 @@ impl Deck {
             if view.empty_hint.is_none() {
                 view.empty_hint.clone_from(&self.overlay_empty_hint);
             }
+            self.workspace.decorate(overlay, &mut view);
             return DrawerView::Overlay(view);
         }
         if let Some(recall) = &self.recall {
             return DrawerView::Recall(recall.to_view(max));
         }
-        let info = if self.show_info && !self.editor.is_empty() {
+        let info = if self.show_info
+            && (!self.workspace.quiet || !self.xray.risk().is_empty())
+            && !self.editor.is_empty()
+        {
             let ctx = syntax::cursor_context(self.editor.text(), self.editor.cursor());
             let selected = self
                 .menu

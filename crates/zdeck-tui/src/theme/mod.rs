@@ -186,6 +186,33 @@ impl Theme {
         }
     }
 
+    /// Resolves the border style of the focused surface, such as an open overlay.
+    ///
+    /// Truecolor palettes soften the accent toward the plain border, then lift it
+    /// to the 3:1 floor, so focus reads without shouting. The 16-color theme uses
+    /// the accent hue, and `NO_COLOR` keeps the plain border. A user override of
+    /// `menu_border` always wins, so a custom border color is never replaced.
+    #[must_use]
+    pub fn focus_border(&self) -> Style {
+        self.picker_border(0)
+    }
+
+    pub(crate) fn picker_border(&self, steps: u8) -> Style {
+        let overridden = self
+            .overrides
+            .iter()
+            .any(|(role, _)| *role == Role::MenuBorder);
+        let style = match &self.mode {
+            Mode::Colored(palette) if !overridden => palette::focus_border_style(palette, steps),
+            Mode::Colored(_) | Mode::NoColor => return self.style(Role::MenuBorder),
+        };
+        if self.ansi256 {
+            downgrade_style(style)
+        } else {
+            style
+        }
+    }
+
     /// Parses a theme from TOML.
     ///
     /// An optional top-level `preset` string chooses the base theme (default: ANSI).

@@ -67,6 +67,9 @@ fn completion_drawer(rows: usize) -> DrawerView {
 
 fn overlay_drawer(rows: usize) -> DrawerView {
     DrawerView::Overlay(OverlayView {
+        title: None,
+        accent_steps: 0,
+        preview: Vec::new(),
         kind: OverlayKind::History,
         query: String::new(),
         rows: (0..rows)

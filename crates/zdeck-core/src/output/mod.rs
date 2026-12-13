@@ -3,8 +3,8 @@
 //!
 //! While a command runs, [`OutputCapture`] only copies raw PTY bytes into a
 //! bounded ring buffer: no parsing, no allocation beyond the buffer itself.
-//! Parsing happens once, in [`OutputCapture::extract_tokens`], when the user
-//! opens the picker.
+//! Parsing happens on demand. The picker extracts tokens, while history
+//! and diagnostics request filtered lines through [`OutputCapture::safe_lines`].
 //!
 //! Extraction renders the bytes the way a terminal would show them on a single
 //! line at a time: escape sequences are dropped (OSC 8 hyperlink targets
@@ -242,9 +242,53 @@ impl OutputCapture {
         }
     }
 
+    /// Render visible, non-sensitive lines for explicit searches and exports.
+    /// Drop the entire capture on PEM or cursor addressing. The first line
+    /// after eviction may have lost the key naming a secret.
+    #[must_use]
+    pub fn safe_lines(&self) -> Vec<String> {
+        if self.suppressed || self.saw_pem || self.phase != Phase::Sealed {
+            return Vec::new();
+        }
+        let mut renderer = render::LineRenderer::new();
+        let bytes = self.bytes.iter().copied().collect::<Vec<_>>();
+        let mut rows = VecDeque::new();
+        let mut skip = self.truncated;
+        let mut sink = |line: &str| {
+            if std::mem::take(&mut skip) || line.trim().is_empty() {
+                return;
+            }
+            if rows.len() >= 2048 {
+                rows.pop_front();
+            }
+            let hidden = sensitive_script(line) || token::sensitive_assignment(line);
+            rows.push_back(if hidden {
+                "[sensitive line hidden]".to_owned()
+            } else {
+                line.chars()
+                    .filter(|ch| {
+                        !ch.is_control()
+                            && !is_invisible(*ch)
+                            && !matches!(ch, '\u{2028}' | '\u{2029}')
+                    })
+                    .take(1024)
+                    .collect()
+            });
+        };
+        for ch in String::from_utf8_lossy(&bytes).chars() {
+            renderer.feed(ch, &mut sink);
+        }
+        renderer.finish(&mut sink);
+        if renderer.inline_app() {
+            Vec::new()
+        } else {
+            rows.into()
+        }
+    }
+
     /// Renders and scans the captured output for pickable tokens.
     ///
-    /// This is the only place the bytes are parsed; it runs when the user opens
+    /// Token extraction runs when the user opens
     /// the picker, in time linear in the captured size.
     #[must_use]
     pub fn extract_tokens(&self) -> OutputExtraction {

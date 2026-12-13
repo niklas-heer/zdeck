@@ -23,7 +23,7 @@ Run `zdeck` in a terminal with no zdeck config to start guided setup. Choose a s
 **Try a failed build before you save.** Press **P** on any setup page. The practice prompt uses zdeck’s editor with sample tasks, files and history. It never starts a shell, reads your project or saves commands.
 
 1. Press **F3** and select `mise run test`. Press **Enter** once to put it at the prompt and again to simulate the failure.
-2. Press **Ctrl-O** to see the error location, then **Ctrl-E**. The prompt now reads `vim +42 -- src/cart.rs`. Vim stays closed.
+2. Press **Ctrl-O** to see the error location, then **Ctrl-E**. Check the [detected editor](editor.md) in the proposed command, such as `nvim +42 -- src/cart.rs`. Practice leaves the editor closed.
 3. Press **Ctrl-C** to clear the line. Try `tar -` and **Tab** for completions, or **Ctrl-R** and `@failed` for history.
 4. Press **F5** to return to the same setup page. Your choices stay in place. The review page shows previous values beside changes when space allows.
 
@@ -65,7 +65,7 @@ Pass `--config <path>` to load a different file for one session.
 | `cobra_complete` | string | `"explicit"` | `"explicit"`, `"off"`, or `"allowlist"` | Probe binary-inspected Cobra CLIs on explicit `Tab`, disable probing, or restrict to `cobra_allowlist`. |
 | `cobra_allowlist` | array of strings | `[]` | Command names (no `/`) | Commands permitted when `cobra_complete = "allowlist"`. |
 | `show_info_panel` | boolean | `true` | `true` or `false` | Show the contextual info panel next to completions at startup (`F1` toggles per session). |
-| `output_capture` | boolean | `true` | `true` or `false` | Capture bounded output of the last foreground command in memory for the `Alt-O` / `Ctrl-O` token picker. |
+| `output_capture` | boolean | `true` | `true` or `false` | Enable the last-output picker and [recent output](workspace.md). Only Alt-S in Past output writes a snapshot to disk. |
 | `output_capture_bytes` | integer | `131072` | `4096` to `4194304` | Maximum raw bytes retained in the output capture ring buffer (default 128 KiB). |
 | `guardrails` | boolean | `true` | `true` or `false` | Show advisory X-Ray warnings for prompt commands and project tasks. Warnings never block Enter. |
 | `xray_preview` | boolean | `true` | `true` or `false` | Show declared task commands, approximate glob matches and shell variable status (`set` / `empty` / `unset`). Turn off `guardrails` separately to hide warnings. |
@@ -125,7 +125,7 @@ zdeck stores command text, directory, exit status, duration and time in plain te
 
 zdeck also skips multiline commands, lines over 4 KiB and history expansion such as `!!`. It filters common credential patterns but can miss secrets. It cannot see all the history rules in your shell startup files.
 
-- `zdeck --private` skips this file for one session. Your shell and Atuin still follow their own settings.
+- `zdeck --private` skips this file and [output history](workspace.md) for one session. Your shell and Atuin still follow their own settings.
 - `zdeck history status` shows the default configuration and storage location.
 - `zdeck history forget 'make test'` removes every exact match. Avoid putting a secret in the argument because the shell can record it.
 - `zdeck history clear` deletes all saved zdeck runs. Open sessions keep their in-memory copies until you close them. These commands leave shell and Atuin records alone.

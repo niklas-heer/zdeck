@@ -22,7 +22,9 @@ impl Deck {
             overlay_open: self.overlay.is_some(),
             menu_open: self.menu.is_open(),
             menu_has_selection: self.menu.selected().is_some(),
-            has_ghost_at_eol: self.editor.is_at_end() && self.ghost.suffix_for(text).is_some(),
+            has_ghost_at_eol: !self.workspace.quiet
+                && self.editor.is_at_end()
+                && self.ghost.suffix_for(text).is_some(),
             buffer_empty: self.editor.is_empty(),
             multiline: self.editor.is_multiline(),
         }
@@ -107,6 +109,13 @@ impl Deck {
                 self.redraw(effects);
             }
             Action::OpenOutputOverlay => self.open_output_overlay(effects),
+            Action::Workspace(page) => self.open_workspace(page, effects),
+            Action::Retry => self.retry(effects),
+            Action::ToggleFocus => {
+                self.workspace.quiet = !self.workspace.quiet;
+                self.menu.close();
+                self.redraw(effects);
+            }
             Action::OpenSuggestions => self.open_overlay(OverlayKind::Suggestions, effects),
             Action::OpenFailedHistory => self.open_search(OverlayKind::History, true, effects),
             Action::OpenActionsOverlay => self.open_overlay(OverlayKind::Actions, effects),

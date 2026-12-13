@@ -36,6 +36,8 @@ pub use history_query::{
 };
 pub use shell::{FileSeed, file_seed, quote_for_insert, quote_word};
 
+use crate::WorkspacePage;
+
 /// Only navigation and display actions belong here. Selecting a shortcut
 /// must never submit a line or replace a draft.
 const ACTIONS: &[(&str, &str, &str, crate::Action)] = &[
@@ -98,6 +100,66 @@ const ACTIONS: &[(&str, &str, &str, crate::Action)] = &[
         "Alt-P",
         "trust morrow",
         crate::Action::OpenTrustOverlay,
+    ),
+    (
+        "Project overview",
+        "Tasks and tools",
+        "overview readme setup repository",
+        crate::Action::Workspace(WorkspacePage::Project),
+    ),
+    (
+        "Ask local AI",
+        "Offline",
+        "assistant explain troubleshoot natural language",
+        crate::Action::Workspace(WorkspacePage::Ask),
+    ),
+    (
+        "Search past output",
+        "Alt-H",
+        "runs logs pin archive",
+        crate::Action::Workspace(WorkspacePage::Runs),
+    ),
+    (
+        "Compare two runs",
+        "Line changes",
+        "diff output tests",
+        crate::Action::Workspace(WorkspacePage::Compare),
+    ),
+    (
+        "Problems from last failure",
+        "Locations",
+        "diagnostics errors compiler",
+        crate::Action::Workspace(WorkspacePage::Problems),
+    ),
+    (
+        "Retry last failure",
+        "Alt-R",
+        "rerun build",
+        crate::Action::Workspace(WorkspacePage::Retry),
+    ),
+    (
+        "Git changes and branches",
+        "Preview",
+        "diff branch status",
+        crate::Action::Workspace(WorkspacePage::Git),
+    ),
+    (
+        "Saved workflows and sessions",
+        "Edit",
+        "resume templates parameters",
+        crate::Action::Workspace(WorkspacePage::Workflows),
+    ),
+    (
+        "Saved output",
+        "On disk",
+        "snapshots",
+        crate::Action::Workspace(WorkspacePage::Saved),
+    ),
+    (
+        "Toggle focus mode",
+        "Distraction free",
+        "quiet minimal",
+        crate::Action::ToggleFocus,
     ),
 ];
 
@@ -298,6 +360,7 @@ fn has_balanced_subshell_body(inner: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayState {
     kind: OverlayKind,
+    pub(crate) page: Option<crate::WorkspacePage>,
     query: String,
     history: Vec<HistoryEntry>,
     history_draft_bytes: usize,
@@ -353,6 +416,7 @@ impl OverlayState {
     pub const fn new(kind: OverlayKind) -> Self {
         Self {
             kind,
+            page: None,
             query: String::new(),
             history: Vec::new(),
             history_draft_bytes: 0,
@@ -557,6 +621,39 @@ impl OverlayState {
             .then(|| "No project tasks found here · try another directory".into());
         self.tasks = tasks.into_iter().map(TaskRow::from).collect();
         self.refresh_from(anchor);
+    }
+
+    pub(crate) fn wait_for_rows(&mut self) {
+        self.set_tasks(Vec::new(), false);
+        self.empty_hint = None;
+        self.loading = true;
+    }
+
+    pub(crate) fn prepend_tasks(&mut self, extra: &[ProjectTask]) {
+        // New overview rows can arrive after tasks. Keep the command the user sees.
+        self.track_selection = self.selected_key().is_some();
+        let tasks = extra
+            .iter()
+            .cloned()
+            .chain(self.tasks.iter().map(|r| r.task.clone()))
+            .collect();
+        self.set_tasks(tasks, self.truncated);
+    }
+
+    pub(crate) fn selected_raw(&self) -> Option<usize> {
+        self.visible.get(self.selected).copied()
+    }
+
+    pub(crate) fn selected_file(&self) -> Option<&str> {
+        let file = self.files.get(self.selected_raw()?)?;
+        (!file.is_dir).then_some(&file.path)
+    }
+
+    pub(crate) fn select_value(&mut self, key: &str) {
+        if let Some(position) = self.visible.iter().position(|&i| self.key(i) == Some(key)) {
+            self.selected = position;
+            self.scroll_offset = position;
+        }
     }
 
     pub(crate) fn selected_task(&self) -> Option<&ProjectTask> {
@@ -994,6 +1091,12 @@ impl OverlayState {
     /// the order they appeared in the output.
     #[must_use]
     pub fn accept(&self) -> Option<OverlayAccept> {
+        if matches!(
+            self.page,
+            Some(WorkspacePage::Compare | WorkspacePage::Runs | WorkspacePage::Saved)
+        ) {
+            return None;
+        }
         match self.kind {
             OverlayKind::Files => return self.accept_files(),
             OverlayKind::Output => return self.accept_output(),
@@ -1087,6 +1190,9 @@ impl OverlayState {
 
     /// Builds a matcher for the current query, tuned for paths where rows are paths.
     fn matcher(&self) -> OverlayMatcher {
+        if self.page == Some(crate::WorkspacePage::Ask) {
+            return OverlayMatcher::new("");
+        }
         match self.kind {
             OverlayKind::Directory | OverlayKind::Files => OverlayMatcher::for_paths(&self.query),
             OverlayKind::History => OverlayMatcher::new(&self.history_query.text),

@@ -9,14 +9,19 @@ mod doctor;
 mod editor;
 mod history;
 mod history_store;
+mod inspect;
 mod plugins;
+mod problems;
+mod project;
 mod reactor;
 mod settings;
 mod shell;
+mod snapshots;
 mod statusbar;
 mod terminal;
 mod theme_watch;
 mod tour;
+mod workflows;
 
 use std::fmt::Write as _;
 use std::io::IsTerminal as _;
@@ -34,6 +39,7 @@ zdeck - one install for Bash and Zsh
 Usage:
   zdeck [options]             Start an interactive Bash or Zsh session
   zdeck ask <question>        Match a request to commands with the offline model
+  zdeck output clear          Delete saved output snapshots
   zdeck history [status|clear|forget <command>]
                               Inspect or delete saved zdeck history
   zdeck doctor [--json] [--shell <auto|zsh|bash|path>]
@@ -50,6 +56,11 @@ Usage:
                               Install a registry entry after a capability preview
   zdeck plugins diagnose [<parser>] [--command <line>] [--exit-code <n>] [--json]
                               Find problems in command output piped into stdin
+  zdeck workflow <list|show|save|set|forget> [options]
+                              Keep named commands with safely quoted {parameters}
+  zdeck session <list|show|save|forget|resume> [options]
+                              Save a project's directory and draft, then resume it
+  zdeck project [--json]      Show this project's setup steps, tools, Git state and tasks
   zdeck widgets check <file>  Preview a status widget with sample data
   zdeck widgets iface         Print the Morrow status widget interface
   zdeck setup [--config <path>]
@@ -62,7 +73,7 @@ Usage:
 
 Options:
   -l, --login                 Start the selected shell as a login shell
-      --private               Skip saved zdeck history for this session
+      --private               Skip saved history and recent output for this session
       --native                Run the plain shell with no zdeck hooks (raw passthrough)
       --theme <name|path>     Use a built-in theme or a TOML theme file for this session
       --shell <auto|zsh|bash|path>
@@ -96,6 +107,7 @@ enum Command {
     /// Manage saved runs.
     History(history::Command),
     Ask(String),
+    ClearOutput,
     /// Environment diagnostics.
     Doctor {
         /// Emit JSON instead of a text table.
@@ -118,6 +130,15 @@ enum Command {
     Widgets(Option<PathBuf>),
     /// Interactive keyboard tutorial on sample data.
     Tour,
+    /// Read-only project overview.
+    Project {
+        /// Emit JSON instead of text.
+        json: bool,
+    },
+    /// Saved named workflows.
+    Workflow(workflows::WorkflowCommand),
+    /// Saved project sessions.
+    Session(workflows::SessionCommand),
     /// Print the version.
     Version,
     /// Print usage help.
@@ -204,7 +225,23 @@ fn main() -> ExitCode {
         },
         Ok(Command::History(action)) => history::manage(action),
         Ok(Command::Tour) => tour::run(),
+        Ok(Command::ClearOutput) => match snapshots::clear() {
+            Ok(()) => {
+                println!("Cleared saved output. Open sessions retain in-memory output.");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("zdeck: {error}");
+                ExitCode::FAILURE
+            }
+        },
         Ok(Command::Ask(question)) => ask(&question),
+        Ok(Command::Project { json }) => project::run(json),
+        Ok(Command::Workflow(command)) => workflows::run_workflow(command),
+        Ok(Command::Session(workflows::SessionCommand::Resume { name, args })) => {
+            resume_session(&name, &args)
+        }
+        Ok(Command::Session(command)) => workflows::run_session(command),
         Ok(Command::Version) => {
             println!("zdeck {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -218,6 +255,43 @@ fn main() -> ExitCode {
             ExitCode::from(USAGE_ERROR)
         }
     }
+}
+
+/// Starts zdeck in a saved session's directory with its draft in the editor.
+/// `args` are the usual session options; nothing is ever submitted.
+fn resume_session(name: &str, args: &[String]) -> ExitCode {
+    let options = match parse_args(args) {
+        Ok(Command::Run(options)) if !options.native => options,
+        Ok(Command::Run(_)) => {
+            eprintln!("zdeck: session resume cannot restore a draft with --native");
+            return ExitCode::from(USAGE_ERROR);
+        }
+        Ok(_) => {
+            eprintln!("zdeck: session resume takes only session options such as --private");
+            return ExitCode::from(USAGE_ERROR);
+        }
+        Err(message) => {
+            eprintln!("zdeck: {message} (try `zdeck --help`)");
+            return ExitCode::from(USAGE_ERROR);
+        }
+    };
+    if let Err(message) = check_theme(options.theme.as_deref()) {
+        eprintln!("zdeck: {message}");
+        return ExitCode::from(USAGE_ERROR);
+    }
+    let resume = match workflows::prepare_resume(name) {
+        Ok(resume) => resume,
+        Err(error) => {
+            eprintln!("zdeck: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(error) = std::env::set_current_dir(&resume.cwd) {
+        eprintln!("zdeck: cannot enter {}: {error}", resume.cwd.display());
+        return ExitCode::FAILURE;
+    }
+    eprintln!("{}", resume.notice);
+    reactor::run_with_draft(&options, resume.draft.as_deref())
 }
 
 /// Resolves the shell for `zdeck doctor` and runs the diagnostics.
@@ -282,6 +356,12 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 }
                 return Ok(Command::Ask(text));
             }
+            "output" if at_start => {
+                if iter.next() != Some("clear") {
+                    return Err("Use zdeck output clear".into());
+                }
+                return no_more(iter, Command::ClearOutput);
+            }
             "history" if at_start => {
                 let command = match iter.next() {
                     None | Some("status") => history::Command::Status,
@@ -309,6 +389,20 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             "themes" if at_start => return no_more(iter, Command::Themes),
             "settings" | "setup" if at_start => return parse_settings(arg, iter),
             "tour" if at_start => return no_more(iter, Command::Tour),
+            "project" if at_start => {
+                let json = match iter.next() {
+                    None => false,
+                    Some("--json") => true,
+                    Some(other) => return Err(format!("unknown project argument '{other}'")),
+                };
+                return no_more(iter, Command::Project { json });
+            }
+            "workflow" | "workflows" if at_start => {
+                return workflows::parse_workflow(iter).map(Command::Workflow);
+            }
+            "session" | "sessions" if at_start => {
+                return workflows::parse_session(iter).map(Command::Session);
+            }
             "version" if at_start => return no_more(iter, Command::Version),
             "help" if at_start => return no_more(iter, Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
@@ -961,6 +1055,35 @@ mod tests {
     fn parse(args: &[&str]) -> Result<Command, String> {
         let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         parse_args(&owned)
+    }
+
+    #[test]
+    fn project_command_parses_json_flag() {
+        assert_eq!(parse(&["project"]), Ok(Command::Project { json: false }));
+        assert_eq!(
+            parse(&["project", "--json"]),
+            Ok(Command::Project { json: true })
+        );
+        assert!(parse(&["project", "--bogus"]).is_err());
+        assert!(parse(&["project", "--json", "x"]).is_err());
+    }
+
+    #[test]
+    fn workflow_and_session_commands_parse_at_start_only() {
+        assert_eq!(
+            parse(&["workflow"]),
+            Ok(Command::Workflow(workflows::WorkflowCommand::List {
+                json: false
+            }))
+        );
+        assert_eq!(
+            parse(&["session", "forget", "bug"]),
+            Ok(Command::Session(workflows::SessionCommand::Forget {
+                name: "bug".into()
+            }))
+        );
+        assert!(parse(&["--private", "workflow"]).is_err());
+        assert!(parse(&["session", "frob"]).is_err());
     }
 
     #[test]

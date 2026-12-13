@@ -89,6 +89,12 @@ impl Deck {
                     && let Some(overlay) = self.loading_tasks()
                 {
                     overlay.set_tasks(entries, truncated);
+                    if !self.workspace.extras.is_empty() {
+                        let extra = &self.workspace.extras;
+                        if let Some(picker) = &mut self.overlay {
+                            picker.prepend_tasks(extra);
+                        }
+                    }
                     self.redraw(effects);
                 }
             }
@@ -161,6 +167,11 @@ impl Deck {
                         "Could not load project tasks"
                     };
                     overlay.set_empty_hint(Some(hint.to_owned()));
+                    if !self.workspace.extras.is_empty()
+                        && let Some(picker) = &mut self.overlay
+                    {
+                        picker.prepend_tasks(&self.workspace.extras);
+                    }
                     self.redraw_if_prompt(effects);
                 }
             }

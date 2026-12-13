@@ -902,3 +902,62 @@ fn action_menu_routes_to_pickers_without_submitting_or_losing_the_draft() {
         assert_eq!(sim.submits().len(), 1);
     }
 }
+
+#[test]
+fn workspace_pages_preserve_the_draft_and_scrollback_across_chunked_input() {
+    for seed in 0..24 {
+        let mut sim = Sim::new(seed);
+        sim.run("compile-fail");
+        sim.type_text(DRAFT);
+        for page in [
+            "ask",
+            "branches",
+            "overview",
+            "problems",
+            "compare",
+            "workflows",
+            "saved output",
+        ] {
+            sim.type_text("\x1bOS");
+            sim.type_text(page);
+            sim.enter();
+            sim.quiet();
+            assert!(sim.overlay_kind().is_some(), "{seed} {page}");
+            sim.esc();
+            sim.quiet();
+            assert_eq!(sim.editor(), DRAFT, "{seed} {page}");
+            assert_eq!(sim.overlay_kind(), None);
+            assert_eq!(sim.checker.check_scrollback(&sim.world), Ok(()));
+        }
+        sim.type_text("\x1bh");
+        sim.type_text("\x1bp");
+        sim.esc();
+        assert_eq!(sim.editor(), DRAFT);
+        sim.type_text("\x1br");
+        assert_eq!(sim.editor(), "compile-fail");
+        assert_eq!(sim.submits(), ["compile-fail"]);
+        assert_eq!(sim.checker.check_scrollback(&sim.world), Ok(()));
+    }
+}
+
+#[test]
+fn selection_settles_without_moving_rows_or_reopening_a_closed_picker() {
+    let mut sim = Sim::new(73);
+    sim.world.deck.set_picker_transitions(true);
+    sim.open_loaded_tasks();
+    sim.key(Key::Down);
+    let initial = sim.overlay_view().unwrap().clone();
+    assert_eq!(initial.accent_steps, 2);
+    for step in [1, 0] {
+        sim.advance(Micros::from_millis(40));
+        let current = sim.overlay_view().unwrap();
+        assert_eq!(current.accent_steps, step);
+        assert_eq!(current.rows, initial.rows);
+    }
+    assert!(sim.world.timers.deadline(TimerId::PICKER_SETTLE).is_none());
+    sim.key(Key::Down);
+    sim.esc();
+    sim.quiet();
+    assert_eq!(sim.overlay_kind(), None);
+    assert_eq!(sim.checker.check_scrollback(&sim.world), Ok(()));
+}

@@ -273,6 +273,9 @@ impl Deck {
                 && self.last_duration_ms.is_some()
                 && let Some(entry) = self.history.records().last().cloned()
             {
+                if self.config.output_capture {
+                    self.workspace.record(&entry, &self.output);
+                }
                 self.remember_run(entry.clone());
                 self.completed_history = Some(entry);
             }
@@ -476,7 +479,10 @@ impl Deck {
                     if self.overlay.as_ref().is_some_and(|o| {
                         matches!(
                             o.kind(),
-                            crate::OverlayKind::Tasks | crate::OverlayKind::Suggestions
+                            crate::OverlayKind::Tasks
+                                | crate::OverlayKind::Suggestions
+                                | crate::OverlayKind::Output
+                                | crate::OverlayKind::Files
                         )
                     }) {
                         self.close_overlay(effects, false);
@@ -555,9 +561,30 @@ impl Deck {
         self.redraw_if_prompt(effects);
     }
 
+    pub(super) fn schedule_settle(&self, effects: &mut Vec<Effect>) {
+        if self.workspace.accent_steps > 0 {
+            effects.push(Effect::SetTimer {
+                id: TimerId::PICKER_SETTLE,
+                after: crate::Micros::from_millis(40),
+            });
+        }
+    }
+
     pub(super) fn on_timer(&mut self, id: TimerId, effects: &mut Vec<Effect>) {
         let mode = self.session.mode();
         match id {
+            TimerId::PICKER_SETTLE
+                if mode == Mode::Prompt
+                    && self.overlay.is_some()
+                    && self.workspace.accent_steps > 0 =>
+            {
+                self.workspace.accent_steps = self.workspace.accent_steps.saturating_sub(1);
+                self.schedule_settle(effects);
+                if let crate::DrawerView::Overlay(view) = &mut self.view_cache.drawer {
+                    view.accent_steps = self.workspace.accent_steps;
+                    effects.push(Effect::Present(crate::PresentOp::Draw));
+                }
+            }
             TimerId::BOOT_TIMEOUT => {
                 let armed = std::mem::take(&mut self.session.boot_timer_armed);
                 if armed && matches!(mode, Mode::Booting | Mode::Syncing) {

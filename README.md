@@ -29,6 +29,10 @@ On your first launch, [guided setup](docs/configuration.md#guided-setup) helps y
 
 **Press `F4` or `Alt-K` to find an action.** Try `tasks`, `failed` or `status bar`. Type [`next`](docs/keybindings.md#suggested-commands) to see what you can do in this directory. Run `zdeck tour` to practice on sample data.
 
+**On the main branch**, try [the new workspace actions](docs/workspace.md). Search for `overview` in F4 to explore a project. Fix a failing test, press `Alt-R` to prepare another run, then search for `compare` to see what changed. `Alt-H` searches recent output.
+
+You can also [ask a question offline](docs/assistant.md), [save a workflow or resume a draft](docs/workflows.md), or [browse bundled Morrow extensions](docs/registry.md).
+
 ## Try it in a minute
 
 1. Type `tar -` and press `Tab`. Browse flags and examples. Press `Ctrl-C` to clear the line.
@@ -116,9 +120,9 @@ Because `zdeck` sits cleanly between you and the shell's PTY, it keeps a bounded
 - Git commit SHAs and hex IDs
 - URLs, IP addresses, and UUIDs
 
-With no rows marked, `Ctrl-E` replaces your draft with a command. Paths and source locations use your editor. Hex IDs of 7 to 40 characters use `git show`. zdeck reads `VISUAL` first, then `EDITOR`, at startup. It recognizes `vim`, `vi`, `nvim`, `nano`, `hx`, `code`, `codium` and `cursor` by executable name. It falls back to `vim` for unknown editors or values with arguments.
+With no rows marked, `Ctrl-E` replaces your draft with a command. Paths and source locations use your editor. Hex IDs of 7 to 40 characters use `git show`. zdeck [detects an installed editor](docs/editor.md) from `VISUAL`, `EDITOR` and `PATH`. Run `zdeck doctor` to check which editor it chose.
 
-Press `Tab` to mark multiple tokens in source order and `Enter` to insert them as shell-quoted literal words at your cursor. Output capture strips ANSI escapes, skips secret-looking tokens (such as AWS keys, GitHub tokens, JWTs, PEM blocks, and `SECRET=...` assignments), and never writes to disk.
+Press `Tab` to mark multiple tokens in source order and `Enter` to insert them as shell-quoted literal words at your cursor. Output capture strips ANSI escapes, skips secret-looking tokens (such as AWS keys, GitHub tokens, JWTs, PEM blocks, and `SECRET=...` assignments). Output stays in memory unless you [save a run](docs/workspace.md#search-and-compare-output) with Alt-S in Past output.
 
 <p align="center">
   <img src="docs/assets/screenshot-output.png" alt="zdeck Alt-O output token picker showing extracted file locations, hex SHAs, IPs, and URLs with multi-select marks while filtering out secret tokens" width="90%">

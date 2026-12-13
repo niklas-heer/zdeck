@@ -753,3 +753,157 @@ fn failed_commands_without_captured_output_have_no_hint() {
         assert!(h.deck.view().status.shortcut_hint.is_none());
     }
 }
+
+#[test]
+fn editor_roundtrip_preserves_errors_until_success_and_retry_only_edits() {
+    let mut h = H::new(DeckConfig {
+        output_editor: "nvim".into(),
+        ..DeckConfig::default()
+    });
+    h.stdin(b"make check\r");
+    h.pty(&marker("start;1;1001.000000"));
+    h.pty(b"src/cart.rs:42:7: wrong price\r\nsrc/cart.rs:71:4: bad tax\r\n");
+    h.prompt_with_status(2);
+    h.stdin(b"\x0f");
+    assert_eq!(
+        h.overlay().unwrap().selected_key(),
+        Some("src/cart.rs:42:7")
+    );
+    h.stdin(b"\x05");
+    assert_eq!(h.deck.editor_text(), "nvim +42 -- src/cart.rs");
+    h.run("", &[b"\x1b[?1049halt\x1b[?1049l"]);
+    h.stdin(b"\x0f");
+    assert_eq!(h.overlay_values(), ["src/cart.rs:42:7", "src/cart.rs:71:4"]);
+    h.stdin(b"\x1b[B\x05");
+    assert_eq!(h.deck.editor_text(), "nvim +71 -- src/cart.rs");
+    h.run("", &[b"\x1b[?1049halt\x1b[?1049l"]);
+    h.stdin(b"\x0f");
+    assert_eq!(
+        h.overlay().unwrap().selected_key(),
+        Some("src/cart.rs:71:4")
+    );
+    assert_eq!(submits(&h.stdin(b"\x1br")), Vec::<String>::new());
+    assert_eq!(h.deck.editor_text(), "make check");
+    h.run("", &[b"all passed\r\n"]);
+    h.stdin(b"\x1br");
+    assert_eq!(h.deck.editor_text(), "");
+    assert_eq!(
+        h.overlay().unwrap().to_view(8).rows,
+        Vec::<zdeck_core::OverlayRowView>::new()
+    );
+}
+
+#[test]
+fn archives_compare_duplicate_lines_pin_save_and_keep_output_out_of_the_prompt() {
+    let mut h = H::new(DeckConfig::default());
+    h.run(
+        "make test",
+        &[b"ok\r\nrepeat\r\nrepeat\r\nTOKEN=not-visible\r\n"],
+    );
+    h.stdin(b"draft\x1bh");
+    h.stdin(b"\x1bp");
+    assert!(h.deck.take_output_save().is_none());
+    assert!(
+        h.overlay().unwrap().to_view(8).rows[0]
+            .secondary
+            .as_ref()
+            .unwrap()
+            .contains('★')
+    );
+    h.stdin(b"\x1bs");
+    let saved = h.deck.take_output_save().unwrap();
+    assert_eq!(saved.command, "make test");
+    assert!(!saved.lines.join("").contains("not-visible"));
+    h.stdin(b"\x03");
+    assert_eq!(h.deck.editor_text(), "draft");
+    h.stdin(b"\x15");
+    h.run("make test", &[b"ok\r\nrepeat\r\nadded\r\n"]);
+    h.stdin(b"draft\x1bOScompare\r");
+    let view = h.overlay().unwrap().to_view(8);
+    assert_eq!(
+        view.rows
+            .iter()
+            .map(|r| r.primary.as_str())
+            .collect::<Vec<_>>(),
+        ["− repeat", "− [sensitive line hidden]", "+ added"]
+    );
+    assert_eq!(submits(&h.stdin(b"\r")), Vec::<String>::new());
+    assert_eq!(h.deck.editor_text(), "draft");
+    h.stdin(b"\x03\x1bhadded\r");
+    assert_eq!(h.deck.editor_text(), "draft");
+    assert_eq!(h.overlay().unwrap().kind(), OverlayKind::Output);
+}
+
+#[test]
+fn private_or_excluded_commands_are_absent_from_history_and_retry() {
+    for (private, line) in [
+        (true, "make test"),
+        (false, " make test"),
+        (false, "skip-me"),
+        (false, "env"),
+        (false, "gh auth token"),
+        (false, "cat .env"),
+    ] {
+        let mut h = H::new(DeckConfig::default());
+        h.deck.configure_workspace(private, vec!["skip-me".into()]);
+        h.stdin(format!("{line}\r").as_bytes());
+        h.pty(&marker("start;1;1001.000000"));
+        h.pty(b"keep this out\r\n");
+        h.prompt_with_status(1);
+        h.stdin(b"\x1bh\x1bs");
+        assert!(h.deck.take_output_save().is_none());
+        assert!(h.overlay().unwrap().to_view(8).rows.is_empty(), "{line}");
+        h.stdin(b"\x03\x1br");
+        assert_eq!(h.deck.editor_text(), "");
+    }
+}
+
+#[test]
+fn stale_inspection_never_changes_a_new_query_and_ask_does_not_run_code() {
+    use zdeck_core::deck::InspectData;
+    let mut h = H::new(DeckConfig::default());
+    h.stdin(b"draft\x1bOSask\r");
+    let initial = h.deck.inspection().unwrap();
+    h.stdin(b"find changes");
+    let current = h.deck.inspection().unwrap();
+    let data = || {
+        InspectData::Rows(vec![zdeck_core::ProjectTask {
+            command: "git diff".into(),
+            description: None,
+            preview: None,
+            workspace: None,
+        }])
+    };
+    let mut fx = Vec::new();
+    h.deck.inspected(initial, data(), &mut fx);
+    assert_eq!(fx, Vec::<Effect>::new());
+    assert_eq!(
+        h.overlay().unwrap().to_view(8).rows,
+        Vec::<zdeck_core::OverlayRowView>::new()
+    );
+    h.deck.inspected(current.clone(), data(), &mut fx);
+    assert_eq!(submits(&h.stdin(b"\r")), Vec::<String>::new());
+    assert_eq!(h.deck.editor_text(), "git diff");
+    h.stdin(b"\x1f");
+    assert_eq!(h.deck.editor_text(), "draft");
+    fx.clear();
+    h.deck.inspected(current, data(), &mut fx);
+    assert_eq!(fx, Vec::<Effect>::new());
+}
+
+#[test]
+fn archived_lines_redact_nested_fields_and_preserve_source_locations() {
+    let mut capture = OutputCapture::new(2048);
+    capture.begin_command();
+    capture.push_bytes(b"src/auth.rs:42:7: auth::login\npassword = 'example'\n{\"user\":{\"access_token\":\"example\"}}\napi-key : example\n");
+    capture.finish_command();
+    assert_eq!(
+        capture.safe_lines(),
+        [
+            "src/auth.rs:42:7: auth::login",
+            "[sensitive line hidden]",
+            "[sensitive line hidden]",
+            "[sensitive line hidden]"
+        ]
+    );
+}

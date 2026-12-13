@@ -214,7 +214,7 @@ fn classify(word: &str) -> Option<(OutputTokenKind, &str)> {
 // ---------------------------------------------------------------------------
 
 /// Returns `true` when an env/config key left of `=` looks like a secret name.
-fn is_secret_key_name(key: &str) -> bool {
+pub(super) fn is_secret_key_name(key: &str) -> bool {
     const KEYWORDS: &[&str] = &[
         "secret",
         "token",
@@ -242,6 +242,29 @@ fn has_url_userinfo(text: &str) -> bool {
         return false;
     };
     userinfo.contains(':')
+}
+
+/// Catch JSON, TOML and spaced assignments anywhere in a line, including
+/// nested objects. Keep paths like `src/auth.rs:42` and `auth::login` visible.
+pub(super) fn sensitive_assignment(line: &str) -> bool {
+    let mut start = 0;
+    for (pos, sep) in line.match_indices(['=', ':']) {
+        let field = line
+            .get(start..pos)
+            .unwrap_or_default()
+            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '\'' | '"'))
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+            .next()
+            .unwrap_or_default();
+        start = pos.saturating_add(1);
+        if sep == ":" && line.get(start..).is_some_and(|tail| tail.starts_with(':')) {
+            continue;
+        }
+        if !field.is_empty() && credential_field(field) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Conservative display filter for project scripts and their summaries.

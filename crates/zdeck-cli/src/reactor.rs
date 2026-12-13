@@ -11,6 +11,9 @@
 //! resulting [`Effect`]s in order, and checks logical timers and child exit after every
 //! message, so a continuous stream of input never starves a timer.
 
+#[path = "inspector.rs"]
+mod inspector;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::File;
@@ -117,6 +120,7 @@ enum ReactorMsg {
     /// The plugin watcher reloaded user plugins (keeping built-ins and repo layer intact).
     PluginReload(Arc<PluginProvider>, PluginStatus),
     Widgets(statusbar::Update),
+    Inspection(Box<inspector::Reply>),
 }
 
 /// Generates a fresh 128-bit session nonce as 32 lowercase hex characters.
@@ -163,7 +167,13 @@ fn later(now: Instant, after: Duration) -> Instant {
 
 /// Runs an interactive `zdeck` session, or a native passthrough with `options.native`.
 pub fn run_interactive(options: &Options) -> ExitCode {
-    match run(options) {
+    run_with_draft(options, None)
+}
+
+/// Runs an interactive session with `draft` placed in the editor for review.
+/// The draft is never submitted on its own.
+pub fn run_with_draft(options: &Options, draft: Option<&str>) -> ExitCode {
+    match run(options, draft) {
         Ok(code) => exit_code_from(code),
         Err(error) => {
             eprintln!("zdeck: {error}");
@@ -222,7 +232,7 @@ fn select_shell(
     Ok((shell, shell_warning))
 }
 
-fn run(options: &Options) -> io::Result<i32> {
+fn run(options: &Options, draft: Option<&str>) -> io::Result<i32> {
     if !io::stdin().is_terminal() {
         return Err(io::Error::other(
             "stdin is not a terminal; run zdeck from an interactive terminal (or try `zdeck doctor`)",
@@ -285,6 +295,12 @@ fn run(options: &Options) -> io::Result<i32> {
         ReactorMsg::Event(Event::Query(reply))
     })?;
     spawn_theme_watcher(reloaders.clone(), tx.clone());
+    let parsers = config_path
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|p| p.is_absolute() && file_cfg.plugins.enabled.unwrap_or(true))
+        .map(|p| p.join("diagnostics"));
+    let inspector = inspector::Inspector::spawn(tx.clone(), parsers)?;
     let status = statusbar::Controller::new(&file_cfg, config_path.as_deref(), move |update| {
         tx.send(ReactorMsg::Widgets(update)).is_ok()
     });
@@ -293,7 +309,13 @@ fn run(options: &Options) -> io::Result<i32> {
     let size = session.size;
     let mut deck = Deck::new(deck_config, size);
     deck.restore_history(runs);
-    let mut reactor = Reactor {
+    deck.set_picker_transitions(env.truecolor && !env.no_color);
+    deck.configure_workspace(options.private, file_cfg.history_exclude);
+    if let Some(draft) = draft {
+        deck.restore_draft(draft);
+    }
+    let reactor = Reactor {
+        inspector,
         status,
         journal,
         deck,
@@ -315,20 +337,25 @@ fn run(options: &Options) -> io::Result<i32> {
             redraw: false,
         },
     };
-    // Arm `BOOT_TIMEOUT` at launch rather than on the first event.
-    let result = match reactor.start() {
-        Ok(Some(code)) => Ok(code),
-        Ok(None) => pump(&rx, &mut reactor),
-        Err(error) => Err(error),
-    };
-    reactor.restore_terminal();
-    reactor.shutdown();
-    drop(reactor);
+    let result = drive(reactor, &rx);
     // Report cleanup failures only when the session itself succeeded.
     let cleanup = runtime.cleanup();
     let code = result?;
     cleanup?;
     Ok(code)
+}
+
+fn drive(mut reactor: Reactor, rx: &Receiver<ReactorMsg>) -> io::Result<i32> {
+    // Arm `BOOT_TIMEOUT` at launch rather than on the first event.
+    let result = match reactor.start() {
+        Ok(Some(code)) => Ok(code),
+        Ok(None) => pump(rx, &mut reactor),
+        Err(error) => Err(error),
+    };
+    reactor.restore_terminal();
+    reactor.shutdown();
+    drop(reactor);
+    result
 }
 
 /// Loads user plugins and, unless plugins are disabled, starts the repository
@@ -780,6 +807,7 @@ impl ExitWatch {
 
 /// Deck-mode reactor state owned by the main thread.
 struct Reactor {
+    inspector: inspector::Inspector,
     journal: Option<crate::history::Journal>,
     status: statusbar::Controller,
     deck: Deck,
@@ -845,6 +873,11 @@ impl Reactor {
         let entered_prompt = mode == Mode::Prompt && self.theme.last_mode != Mode::Prompt;
         self.theme.last_mode = mode;
         self.status.sync(&self.deck);
+        let mut feedback = Vec::new();
+        self.inspector.sync(&mut self.deck, &mut feedback);
+        for effect in feedback {
+            self.execute(effect)?;
+        }
         if entered_prompt {
             for index in 0..self.theme.reloaders.len() {
                 let Some(reloader) = self.theme.reloaders.get_mut(index) else {
@@ -1031,6 +1064,18 @@ impl LoopHandler for Reactor {
                 self.dispatch(Event::Pty(bytes))
             }
             ReactorMsg::Event(event) => self.dispatch(event),
+            ReactorMsg::Inspection(reply) => {
+                let mut effects = Vec::new();
+                match *reply {
+                    inspector::Reply::Inspection(request, data) => {
+                        self.deck.inspected(request, data, &mut effects);
+                    }
+                    inspector::Reply::Saved(generation, ok) => {
+                        self.deck.output_saved(generation, ok, &mut effects);
+                    }
+                }
+                self.execute_all(effects)
+            }
             ReactorMsg::Widgets(update) => {
                 let mut effects = Vec::new();
                 self.status.apply(update, &mut self.deck, &mut effects);
@@ -1125,6 +1170,7 @@ impl LoopHandler for Native {
             ReactorMsg::Event(_)
             | ReactorMsg::ThemeReload(..)
             | ReactorMsg::PluginReload(..)
+            | ReactorMsg::Inspection(_)
             | ReactorMsg::Widgets(_) => {}
         }
         Ok(None)

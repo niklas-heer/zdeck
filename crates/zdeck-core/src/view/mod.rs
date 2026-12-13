@@ -82,7 +82,11 @@ pub fn drawer_rows(drawer: &DrawerView, config: &DeckConfig) -> u16 {
         }
         DrawerView::InfoOnly(info) => DRAWER_BORDER_ROWS.saturating_add(info_rows(info)),
         DrawerView::Overlay(overlay) => {
-            let entries = capped_rows(overlay.rows.len(), config.max_menu_rows).max(1);
+            let entries = capped_rows(
+                overlay.rows.len().max(overlay.preview.len().min(8)),
+                config.max_menu_rows,
+            )
+            .max(1);
             DRAWER_BORDER_ROWS
                 .saturating_add(OVERLAY_HEADER_ROWS)
                 .saturating_add(entries)
@@ -160,8 +164,14 @@ pub fn build_view_model(
     };
     let editor = wrap_editor_view(editor, size.cols, config.max_editor_lines);
     let editor_lines = u16::try_from(editor.lines.len()).unwrap_or(u16::MAX);
-    let mut desired_height =
-        compute_desired_height(size, editor_lines, drawer_rows(&drawer, config), config);
+    let mut desired_height = if status.bar.position == crate::StatusPosition::Hidden
+        && config.status_bar.position != status.bar.position
+    {
+        let content = editor_lines.saturating_add(drawer_rows(&drawer, config));
+        content.clamp(1, size.rows.saturating_sub(1).max(1))
+    } else {
+        compute_desired_height(size, editor_lines, drawer_rows(&drawer, config), config)
+    };
     // Keep an advisory visible even when the ordinary bar is hidden.
     if status.bar.position == crate::StatusPosition::Hidden && status.risk.is_some() {
         desired_height = desired_height

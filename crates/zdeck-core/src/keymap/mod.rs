@@ -153,6 +153,9 @@ const fn resolve_overlay_special(key: &Key) -> Action {
     match (key.code, Mods::of(key)) {
         (KeyCode::Tab, Mods::Plain) => Action::OverlayToggleMark,
         (KeyCode::Char('e'), Mods::Ctrl) => Action::PrepareOutputCommand,
+        (KeyCode::Char('r'), Mods::Alt) => Action::Retry,
+        (KeyCode::Char('p'), Mods::Alt) => Action::PinOutput,
+        (KeyCode::Char('s'), Mods::Alt) => Action::SaveOutput,
         _ => Action::Noop,
     }
 }
@@ -224,6 +227,8 @@ const fn resolve_ctrl_char(ch: char) -> Action {
 /// `Alt-<char>` bindings of the prompt editor.
 const fn resolve_alt_char(ch: char) -> Action {
     match ch {
+        'r' => Action::Retry,
+        'h' => Action::Workspace(crate::WorkspacePage::Runs),
         'c' => Action::OpenDirectoryOverlay,
         'o' => Action::OpenOutputOverlay,
         'k' => Action::OpenActionsOverlay,

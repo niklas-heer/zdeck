@@ -23,6 +23,27 @@ impl Deck {
         let Some(overlay) = self.overlay.as_mut() else {
             return;
         };
+        if overlay.page == Some(crate::WorkspacePage::Runs)
+            && matches!(
+                action,
+                Action::MenuAccept | Action::Submit | Action::PinOutput | Action::SaveOutput
+            )
+        {
+            self.select_run(&action, effects);
+            return;
+        }
+        if action == Action::Retry
+            && (overlay.kind() == OverlayKind::Output
+                || overlay.page == Some(crate::WorkspacePage::Problems))
+        {
+            self.retry(effects);
+            return;
+        }
+        let moved_from = matches!(
+            action,
+            Action::MenuNext | Action::MenuPrev | Action::MenuPageDown | Action::MenuPageUp
+        )
+        .then(|| overlay.selected());
         let previewed = overlay.selected_theme().map(str::to_owned);
         // The trust review has no filter: typed keys must never reach it.
         if overlay.kind() == OverlayKind::Trust
@@ -71,7 +92,13 @@ impl Deck {
                 }
             }
             Action::PrepareOutputCommand => {
+                let location = overlay.selected_key().map(str::to_owned);
                 if let Some(command) = self.output_command() {
+                    self.workspace.prepared = self
+                        .workspace
+                        .output_id
+                        .zip(location)
+                        .map(|(id, key)| (id, key, command.clone()));
                     self.close_overlay(effects, false);
                     self.editor.set_text(command);
                     self.on_buffer_changed(effects);
@@ -85,8 +112,23 @@ impl Deck {
             Action::Dismiss | Action::CancelLine => self.close_overlay(effects, true),
             _ => return,
         }
+        self.settle_selection(moved_from, effects);
         self.preview_selected_theme(previewed.as_deref(), effects);
         self.redraw(effects);
+    }
+
+    fn settle_selection(&mut self, moved_from: Option<usize>, effects: &mut Vec<Effect>) {
+        if self.workspace.transitions
+            && !self.workspace.quiet
+            && let Some(previous) = moved_from
+            && self
+                .overlay
+                .as_ref()
+                .is_some_and(|o| o.selected() != previous)
+        {
+            self.workspace.accent_steps = 2;
+            self.schedule_settle(effects);
+        }
     }
 
     /// Emits [`Effect::PreviewTheme`] when the `Themes` selection moved away from `before`.
@@ -200,6 +242,10 @@ impl Deck {
         let Some(overlay) = self.overlay.take() else {
             return;
         };
+        if self.workspace.accent_steps > 0 {
+            effects.push(Effect::CancelTimer(crate::TimerId::PICKER_SETTLE));
+        }
+        self.workspace.reset_picker();
         self.overlay_empty_hint = None;
         if let Some(position) = self.bar_before_preview.take()
             && revert_theme
@@ -230,6 +276,15 @@ impl Deck {
         let Some(kind) = self.overlay.as_ref().map(OverlayState::kind) else {
             return;
         };
+        if let Some(o) = self
+            .overlay
+            .as_mut()
+            .filter(|o| o.page == Some(crate::WorkspacePage::Ask))
+        {
+            o.wait_for_rows();
+            self.bump_generation(effects);
+            return;
+        }
         if matches!(
             kind,
             OverlayKind::Files
@@ -401,6 +456,7 @@ impl Deck {
             .map_or_else(|| self.last_meta.cwd.clone(), |(_, root)| root.clone());
         self.bump_generation(effects);
         let generation = self.generation;
+        self.workspace.root.clone_from(&root);
         self.overlay = Some(OverlayState::files(
             generation,
             seeded.as_ref().map(|(seed, _)| seed),
@@ -454,11 +510,27 @@ impl Deck {
         } else if in_quotes {
             OverlayState::output(Vec::new(), false, Some(IN_QUOTES_HINT.to_owned()))
         } else {
-            let extraction = self.output.extract_tokens();
+            let failed = self.workspace.archive.failed(&self.last_meta.cwd);
+            let restored = self
+                .workspace
+                .resumed
+                .as_ref()
+                .filter(|(id, _)| failed.is_some_and(|run| run.id == *id));
+            let original = failed.filter(|run| {
+                restored.is_some() || (self.last_exit != 0 && run.command == self.submitted_text())
+            });
+            let output = original.map_or(&self.output, |r| &r.capture);
+            self.workspace.output_id = original.map(|r| r.id);
+            if !self.workspace.private {
+                self.workspace.detail = output.safe_lines();
+            }
+            let extraction = output.extract_tokens();
             let hint = extraction.empty_hint().map(str::to_owned);
             let truncated = extraction.capture_truncated || extraction.token_limit_reached;
             let mut picker = OverlayState::output(extraction.tokens, truncated, hint);
-            if self.last_exit != 0 {
+            if let Some((_, key)) = restored {
+                picker.select_value(key);
+            } else if self.last_exit != 0 {
                 picker.focus_location();
             }
             self.hints.output_hint = false;

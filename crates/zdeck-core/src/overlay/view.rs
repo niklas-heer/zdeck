@@ -68,6 +68,9 @@ impl OverlayState {
             .collect();
 
         OverlayView {
+            title: None,
+            accent_steps: 0,
+            preview: Vec::new(),
             kind: self.kind,
             query: self.query.clone(),
             rows,

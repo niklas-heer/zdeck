@@ -114,6 +114,9 @@ const fn overlay(kind: OverlayKind, rows: Vec<OverlayRowView>, total: usize) -> 
         truncated: false,
         marked_count: 0,
         footer_hint: None,
+        title: None,
+        accent_steps: 0,
+        preview: Vec::new(),
     }
 }
 

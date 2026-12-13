@@ -320,13 +320,22 @@ fn select_newest(rows: &[Row], limit: usize) -> io::Result<Vec<Vec<u8>>> {
 
 /// Replaces the data file atomically with `lines`, or removes it when empty.
 fn rewrite(dir_fd: &OwnedFd, lines: &[Vec<u8>]) -> io::Result<()> {
+    rewrite_named(dir_fd, lines, DATA_FILE, TMP_FILE)
+}
+
+pub fn rewrite_named(
+    dir_fd: &OwnedFd,
+    lines: &[Vec<u8>],
+    data: &str,
+    temp_name: &str,
+) -> io::Result<()> {
     if lines.is_empty() {
-        return remove(dir_fd, DATA_FILE);
+        return remove(dir_fd, data);
     }
-    remove(dir_fd, TMP_FILE)?;
+    remove(dir_fd, temp_name)?;
     let fd = rustix::fs::openat(
         dir_fd,
-        TMP_FILE,
+        temp_name,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         private_file_mode(),
     )?;
@@ -336,10 +345,10 @@ fn rewrite(dir_fd: &OwnedFd, lines: &[Vec<u8>]) -> io::Result<()> {
         .try_for_each(|line| tmp.write_all(line))
         .and_then(|()| tmp.sync_all());
     if let Err(err) = result {
-        drop(remove(dir_fd, TMP_FILE));
+        drop(remove(dir_fd, temp_name));
         return Err(err);
     }
-    rustix::fs::renameat(dir_fd, TMP_FILE, dir_fd, DATA_FILE)?;
+    rustix::fs::renameat(dir_fd, temp_name, dir_fd, data)?;
     Ok(())
 }
 
@@ -390,7 +399,7 @@ fn file_len(file: &File) -> io::Result<u64> {
 /// Opens the state directory without following a final symlink, creating it
 /// (mode `0700`) when `create` is set. Returns `None` when it does not exist
 /// and `create` is unset.
-fn open_dir(dir: &Path, create: bool) -> io::Result<Option<OwnedFd>> {
+pub fn open_dir(dir: &Path, create: bool) -> io::Result<Option<OwnedFd>> {
     if create {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new()
@@ -414,7 +423,7 @@ fn open_dir(dir: &Path, create: bool) -> io::Result<Option<OwnedFd>> {
 
 /// Opens `name` inside the state directory as a private regular file.
 /// Returns `None` when it does not exist and `flags` lacks `CREATE`.
-fn open_file(dir_fd: &OwnedFd, name: &str, flags: OFlags) -> io::Result<Option<File>> {
+pub fn open_file(dir_fd: &OwnedFd, name: &str, flags: OFlags) -> io::Result<Option<File>> {
     let flags = flags | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let fd = match rustix::fs::openat(dir_fd, name, flags, private_file_mode()) {
         Ok(fd) => fd,
@@ -433,7 +442,7 @@ fn open_file(dir_fd: &OwnedFd, name: &str, flags: OFlags) -> io::Result<Option<F
 }
 
 /// Takes the cross-process writer lock; it is released when the guard drops.
-fn lock(dir_fd: &OwnedFd) -> io::Result<File> {
+pub fn lock(dir_fd: &OwnedFd) -> io::Result<File> {
     acquire_lock(|| {
         open_file(dir_fd, LOCK_FILE, OFlags::RDWR | OFlags::CREATE)?
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
@@ -458,7 +467,7 @@ fn acquire_lock(mut open: impl FnMut() -> io::Result<File>) -> io::Result<File> 
     Err(io::Error::new(io::ErrorKind::WouldBlock, "history is busy"))
 }
 
-fn remove(dir_fd: &OwnedFd, name: &str) -> io::Result<()> {
+pub fn remove(dir_fd: &OwnedFd, name: &str) -> io::Result<()> {
     match rustix::fs::unlinkat(dir_fd, name, rustix::fs::AtFlags::empty()) {
         Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
         Err(err) => Err(err.into()),

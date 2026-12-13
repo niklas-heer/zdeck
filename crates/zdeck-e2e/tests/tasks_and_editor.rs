@@ -541,3 +541,42 @@ fn zsh_workspace_tasks_stage_then_run_in_the_member_only() {
 fn bash_workspace_tasks_stage_then_run_in_the_member_only() {
     workspace_tasks(bash());
 }
+
+fn workspace_actions(builder: SessionBuilder) {
+    let s = boot(builder);
+    run(&s, "echo src/cart.rs:71");
+    let mark = s.raw_len();
+    s.send_bytes(b"draft\x1bh").unwrap();
+    s.wait_for_screen_contains("Past output", T).unwrap();
+    s.send_bytes(b"cart\x1bp\x1bs").unwrap();
+    s.wait_for_screen_contains("Saved locally", T).unwrap();
+    let snapshot = s.home().join(".local/state/zdeck/output.json");
+    assert_eq!(
+        snapshot.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    s.send_bytes(b"\x03").unwrap();
+    wait_buffer(&s, "draft");
+    s.send_bytes(b"\x1bOSsaved output\r").unwrap();
+    s.wait_for_screen_contains("Saved output", T).unwrap();
+    s.wait_for_screen_contains("Read only", T).unwrap();
+    s.send_bytes(b"\r\x03").unwrap();
+    wait_buffer(&s, "draft");
+    s.send_bytes(b"\x1bOSask\rlist hidden files").unwrap();
+    s.wait_for_screen_contains("ls -la", T).unwrap();
+    s.send_bytes(ENTER).unwrap();
+    wait_buffer(&s, "ls -la");
+    s.send_bytes(b"\x1f").unwrap();
+    wait_buffer(&s, "draft");
+    assert_not_executed(&s, mark, "Workspace shortcuts");
+}
+
+#[test]
+fn bash_workspace_actions_preserve_drafts_and_require_explicit_submit() {
+    workspace_actions(bash());
+}
+
+#[test]
+fn zsh_workspace_actions_preserve_drafts_and_require_explicit_submit() {
+    workspace_actions(Session::builder().arg("--shell").arg("zsh"));
+}

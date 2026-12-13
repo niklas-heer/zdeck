@@ -20,6 +20,21 @@ mod history;
 #[allow(dead_code)]
 #[path = "../src/history_store.rs"]
 mod history_store;
+#[allow(dead_code)]
+#[path = "../src/inspect.rs"]
+mod inspect;
+#[allow(dead_code)]
+#[path = "../src/problems.rs"]
+mod problems;
+#[allow(dead_code)]
+#[path = "../src/project.rs"]
+mod project;
+#[allow(dead_code)]
+#[path = "../src/snapshots.rs"]
+mod snapshots;
+#[allow(dead_code)]
+#[path = "../src/workflows/mod.rs"]
+mod workflows;
 
 #[allow(dead_code)]
 #[path = "../src/config_write.rs"]

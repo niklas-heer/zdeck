@@ -74,6 +74,8 @@ impl TimerId {
     pub const COMPLETION_DEBOUNCE: Self = Self(4);
     /// Watchdog for a live Zsh completion RPC request.
     pub const ZSH_COMPLETE_WATCHDOG: Self = Self(5);
+    /// Let the picker border settle after keyboard navigation.
+    pub const PICKER_SETTLE: Self = Self(6);
 }
 
 /// Terminal viewport dimensions in columns and rows.
@@ -450,6 +452,16 @@ pub enum Action {
     OpenFailedHistory,
     /// Ask for editable commands based on this session and directory.
     OpenSuggestions,
+    /// Open an on-demand workbench at the prompt.
+    Workspace(WorkspacePage),
+    /// Restore the last failed command for review.
+    Retry,
+    /// Toggle quiet editing.
+    ToggleFocus,
+    /// Pin or unpin an output snapshot.
+    PinOutput,
+    /// Save a selected snapshot to private disk storage.
+    SaveOutput,
     /// Prepare a command for a single output token (Ctrl+E in the picker).
     PrepareOutputCommand,
     /// Open the repository plugin trust review overlay (Alt+P).
@@ -467,6 +479,29 @@ pub enum Action {
     HistoryNext,
     /// Explicit no-op.
     Noop,
+}
+
+/// Pages accessible via the action picker. Output rows are display-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspacePage {
+    /// Local intent matching, with no network calls.
+    Ask,
+    /// Repository tasks, tools and recent commands.
+    Project,
+    /// Branches and changed files.
+    Git,
+    /// Named workflows and sessions.
+    Workflows,
+    /// Search captured lines.
+    Runs,
+    /// Line changes between runs of the same command.
+    Compare,
+    /// Explicitly saved output.
+    Saved,
+    /// Inspect diagnostics for the latest failure in this directory.
+    Problems,
+    /// Review the command that failed here.
+    Retry,
 }
 
 /// Request sent from `zdeck` to the headless Zsh RPC widget over the request FIFO.
@@ -1849,6 +1884,12 @@ pub struct OverlayRowView {
 /// Render-ready interactive overlay view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayView {
+    /// Remaining accent steps for a moved selection. Zero at rest.
+    pub accent_steps: u8,
+    /// Override the standard title for a workspace tool.
+    pub title: Option<String>,
+    /// Sanitized, styled detail for the selected item.
+    pub preview: Vec<Vec<StyledSpan>>,
     /// Overlay kind.
     pub kind: OverlayKind,
     /// Current filter text typed in the overlay.

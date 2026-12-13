@@ -92,6 +92,9 @@ impl Deck {
 
     /// Starts every completion provider for the current cursor context.
     pub(super) fn start_completion(&mut self, explicit: bool, effects: &mut Vec<Effect>) {
+        if self.workspace.quiet && !explicit {
+            return;
+        }
         let ctx = syntax::cursor_context(self.editor.text(), self.editor.cursor());
         effects.push(Effect::CancelTimer(TimerId::COMPLETION_DEBOUNCE));
         self.raw_candidates.clear();

@@ -31,6 +31,8 @@ mod query;
 mod recall;
 mod render;
 mod suggestions;
+mod workspace;
+pub use workspace::{InspectData, InspectKind, InspectRequest, SavedOutput};
 mod xray;
 
 use std::collections::VecDeque;
@@ -125,6 +127,7 @@ pub struct Deck {
     overlay_empty_hint: Option<String>,
     /// Raw output of the last foreground command, for the `Alt-O` picker.
     output: OutputCapture,
+    workspace: workspace::Workspace,
     hints: ShortcutHints,
     /// A background probe may finish after another directory change.
     task_manifest_cwd: Option<String>,
@@ -191,6 +194,7 @@ impl Deck {
             overlay_empty_hint: None,
             output,
             hints: ShortcutHints::default(),
+            workspace: workspace::Workspace::default(),
             task_manifest_cwd: None,
             pending_trust: Vec::new(),
             plugin_notices: Vec::new(),
@@ -306,6 +310,11 @@ impl Deck {
     #[must_use]
     pub fn submitted_text(&self) -> &str {
         &self.session.submitted_text
+    }
+
+    /// Restore an explicit session draft on the first prompt, without submitting.
+    pub fn restore_draft(&mut self, text: &str) {
+        self.session.restore_draft = Some(text.to_owned());
     }
 
     /// Restores completed runs for explicit history and directory searches.

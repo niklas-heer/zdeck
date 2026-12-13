@@ -6,6 +6,14 @@ On a fresh machine, you should get a useful prompt, completions, history search 
 
 Optional tools should improve the same experience. For example, `Ctrl-R` should open one history search with the same filters and shortcuts whether or not you use Atuin.
 
+## On the main branch
+
+1. [Find your way around a project](project.md). Press F4 and search for `overview` or `branches`.
+2. [Fix a failing test](workspace.md). Open the source, retry the command and compare output. Check that your draft survives closing each picker.
+3. [Find a command offline](assistant.md). Try `list hidden files` in Ask, then try a question outside the catalog.
+4. [Pick up where you left off](workflows.md). Save a session with a draft and resume it in a new terminal.
+5. [Browse extensions](registry.md). Review the files and permissions for the Docker, Git and Kubernetes bundles.
+
 ## First install priorities in 0.5
 
 | Priority | What works | How to test it |
