@@ -92,7 +92,13 @@ impl Section {
                 Field::InfoPanel,
                 Field::MenuRows,
             ],
-            Self::Behavior => &[Field::UpKey, Field::Cobra, Field::Duration, Field::Shell],
+            Self::Behavior => &[
+                Field::UpKey,
+                Field::Cobra,
+                Field::Duration,
+                Field::LocalHistory,
+                Field::Shell,
+            ],
             Self::Abbreviations => &[],
             Self::StatusBar => &[
                 Field::BarPosition,
@@ -116,6 +122,8 @@ pub enum Field {
     Icons,
     /// `show_info_panel`.
     InfoPanel,
+    /// Save runs across sessions.
+    LocalHistory,
     /// `max_menu_rows`.
     MenuRows,
     /// `up_key_mode`.
@@ -150,6 +158,7 @@ impl Field {
             Self::Theme => "Theme",
             Self::Icons => "Icons",
             Self::InfoPanel => "Info panel",
+            Self::LocalHistory => "Save history",
             Self::MenuRows => "Menu rows",
             Self::UpKey => "Up key",
             Self::Cobra => "Cobra completion",
@@ -168,7 +177,10 @@ impl Field {
     /// Returns whether the value is an on/off toggle (drawn as a pill).
     #[must_use]
     pub const fn is_toggle(self) -> bool {
-        matches!(self, Self::Icons | Self::InfoPanel | Self::BarIcons)
+        matches!(
+            self,
+            Self::Icons | Self::LocalHistory | Self::InfoPanel | Self::BarIcons
+        )
     }
 
     /// Returns the status bar lane this field edits, if it is a lane.
@@ -304,6 +316,8 @@ pub struct Values {
     pub icons: bool,
     /// `show_info_panel`.
     pub show_info_panel: bool,
+    /// Persist local command history.
+    pub local_history: bool,
     /// `max_menu_rows`.
     pub max_menu_rows: u16,
     /// `up_key_mode`.
@@ -330,6 +344,7 @@ impl Values {
             theme: config.theme_spec().to_owned(),
             icons: config.nerd_font_icons(),
             show_info_panel: deck.show_info_panel,
+            local_history: config.local_history,
             max_menu_rows: deck.max_menu_rows,
             up_key: config.up_key_setting(),
             cobra: config.cobra_setting(),
@@ -553,6 +568,7 @@ impl Model {
                 "Unicode"
             }
             .to_owned(),
+            Field::LocalHistory => on_off(self.values.local_history),
             Field::InfoPanel => on_off(self.values.show_info_panel),
             Field::MenuRows => format!("{} rows", self.values.max_menu_rows),
             Field::UpKey => match self.values.up_key {
@@ -599,6 +615,7 @@ impl Model {
                 "Portable symbols that render in any font"
             }
             .to_owned(),
+            Field::LocalHistory => "Save commands and directories on disk from next launch. A leading space skips a command.".to_owned(),
             Field::InfoPanel => "Command help beside completions (F1 toggles)".to_owned(),
             Field::MenuRows => "Completion rows visible at once".to_owned(),
             Field::UpKey => match self.values.up_key {
@@ -762,6 +779,7 @@ impl Model {
             up_key_mode: (old.up_key != new.up_key).then_some(new.up_key),
             icons: (old.icons != new.icons).then_some(new.icons),
             cobra_complete: (old.cobra != new.cobra).then_some(new.cobra),
+            local_history: (old.local_history != new.local_history).then_some(new.local_history),
             show_info_panel: (old.show_info_panel != new.show_info_panel)
                 .then_some(new.show_info_panel),
             max_menu_rows: (old.max_menu_rows != new.max_menu_rows).then_some(new.max_menu_rows),
@@ -839,6 +857,7 @@ impl Model {
                 values.theme = step_name(&names, &values.theme, forward);
             }
             Field::Icons => values.icons = !values.icons,
+            Field::LocalHistory => values.local_history = !values.local_history,
             Field::InfoPanel => values.show_info_panel = !values.show_info_panel,
             Field::MenuRows => values.max_menu_rows = step_rows(values.max_menu_rows, forward),
             Field::UpKey => {
@@ -1179,6 +1198,7 @@ mod tests {
         assert_eq!(values.max_menu_rows, 8);
         assert_eq!(values.duration_ms, 2_000);
         assert_eq!(values.shell, "auto");
+        assert!(!values.local_history);
         assert!(!model.dirty());
     }
 
@@ -1288,6 +1308,25 @@ mod tests {
         while model.selected_field() != Some(Field::Shell) {
             press(model, KeyCode::Down);
         }
+    }
+
+    #[test]
+    fn saving_history_only_writes_the_explicit_opt_in() {
+        let mut model = model("");
+        select_shell(&mut model);
+        press(&mut model, KeyCode::Up);
+        assert_eq!(model.selected_field(), Some(Field::LocalHistory));
+        assert!(model.description(Field::LocalHistory).contains("disk"));
+        press(&mut model, KeyCode::Enter);
+        assert_eq!(
+            model.patch(),
+            ConfigPatch {
+                local_history: Some(true),
+                ..ConfigPatch::default()
+            }
+        );
+        press(&mut model, KeyCode::Enter);
+        assert!(!model.dirty());
     }
 
     #[test]

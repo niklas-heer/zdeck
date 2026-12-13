@@ -267,8 +267,15 @@ impl Deck {
                 .take()
                 .map(|start| at.saturating_since(start).as_millis());
             self.last_exit = exit_code;
-            self.history
-                .update_last_meta(exit_code, self.last_duration_ms);
+            if self
+                .history
+                .update_last_meta(exit_code, self.last_duration_ms)
+                && self.last_duration_ms.is_some()
+                && let Some(entry) = self.history.records().last().cloned()
+            {
+                self.remember_run(entry.clone());
+                self.completed_history = Some(entry);
+            }
         }
 
         let resets = self.scanner.reset_leaked_modes();
@@ -458,6 +465,7 @@ impl Deck {
             ShellFrame::State(meta) => {
                 let changed_dir = meta.cwd != self.last_meta.cwd;
                 if changed_dir {
+                    self.note_directory(&meta.cwd);
                     if self.git_queried.take().is_some() {
                         self.git_generation = self.git_generation.next();
                     }

@@ -72,7 +72,7 @@ Bracketed paste always inserts text literally and never submits, even when it co
 | `Alt-T`, `F3` | Search project tasks by command, description, package or path. |
 | `Alt-O`, `Ctrl-O` | Open last-command output token picker overlay (`Alt-o` or `Ctrl-O`, safe on macOS where Option-o types `ø`). |
 | `Alt-P` | Open repository plugin trust review overlay (or inspect plugin notices). |
-| `Alt-C` | Open Zoxide directory jump overlay. |
+| `Alt-C` | Jump to a recent directory and keep the draft. Zoxide can add more results. |
 | `F1` | Toggle contextual command info panel. |
 | `F2` | Preview themes and [status bar placement](status-bar.md). |
 | `Ctrl-Z` | Run `fg` on an empty prompt when jobs exist; no-op otherwise. |
@@ -107,7 +107,7 @@ You can use one directory word and one exit word together, such as `@here @faile
 
 The overlay footer shows the available filter words, suggests completions while you type one, and lists the active filters. zdeck searches for the plain text only. It never sends filter words to Atuin as text. `@here`, `@ok`, and `@failed` become Atuin's `--cwd`, `--exit`, and `--exclude-exit` options, so Atuin applies these filters before its result limit. zdeck applies `@below` locally to the results it receives.
 
-A filter needs a recorded directory or exit status. Atuin records both. Without Atuin, zdeck uses the commands you ran in this zdeck session, which also carry both. Lines loaded from your shell's history file have neither, so filters hide them. The footer then says how many commands it hid this way, for example `3 hidden, no exit status`.
+A filter needs a recorded directory or exit status. Atuin records both. zdeck records both in this session and can [keep completed runs across restarts](configuration.md#local-history). Lines loaded from your shell's history file have neither, so filters hide them. The footer then says how many commands it hid this way, for example `3 hidden, no exit status`.
 
 ## Overlays (`Ctrl-R`, `Ctrl-T`, `Alt-T` / `F3`, `Alt-O` / `Ctrl-O`, `Alt-C`, `Alt-P`, `F2`)
 

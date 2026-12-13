@@ -77,6 +77,7 @@ impl OverlayState {
                 self.empty_hint
                     .clone()
                     .or_else(|| self.history_empty_hint())
+                    .or_else(|| self.directory_empty_hint())
             } else {
                 None
             },
@@ -161,6 +162,17 @@ impl OverlayState {
         })
     }
 
+    /// Optional tools can enrich results. An empty list still has a useful next step.
+    fn directory_empty_hint(&self) -> Option<String> {
+        (self.kind == OverlayKind::Directory).then(|| {
+            if self.directories.is_empty() && self.query.trim().is_empty() {
+                "No directories visited yet · cd somewhere to add one".to_owned()
+            } else {
+                "No matching directories".to_owned()
+            }
+        })
+    }
+
     fn row_view(&self, raw: usize, selected: bool) -> Option<OverlayRowView> {
         match self.kind {
             OverlayKind::History => self
@@ -170,7 +182,7 @@ impl OverlayState {
             OverlayKind::Directory => self
                 .directories
                 .get(raw)
-                .map(|entry| directory_row(entry, selected)),
+                .map(|entry| directory_row(entry, self.is_recent_directory(raw), selected)),
             OverlayKind::Files => self
                 .files
                 .get(raw)
@@ -229,9 +241,13 @@ fn history_row(entry: &HistoryEntry, selected: bool) -> OverlayRowView {
     }
 }
 
-fn directory_row(entry: &DirectoryEntry, selected: bool) -> OverlayRowView {
+fn directory_row(entry: &DirectoryEntry, recent: bool, selected: bool) -> OverlayRowView {
     let millis = entry.score_millis;
-    let score = format!("score {}.{:03}", millis / 1000, millis % 1000);
+    let score = if recent {
+        String::from("recent")
+    } else {
+        format!("score {}.{:03}", millis / 1000, millis % 1000)
+    };
     OverlayRowView {
         primary: single_line(&entry.path),
         secondary: Some(score.clone()),

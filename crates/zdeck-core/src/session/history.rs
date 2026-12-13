@@ -191,7 +191,7 @@ impl LocalHistory {
         seeded.drain(..excess);
         self.entries = seeded.iter().map(|record| record.command.clone()).collect();
         self.records = seeded;
-        self.awaiting_meta = false;
+        // A late seed keeps an in-flight submission at the end of the list.
         self.stop();
     }
 

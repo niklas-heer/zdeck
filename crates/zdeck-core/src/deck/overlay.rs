@@ -4,6 +4,7 @@
 
 use super::{DIRECTORY_LIMIT, Deck, FILE_WALK_LIMIT, HISTORY_SEARCH_LIMIT};
 use crate::output::{CAPTURE_DISABLED_HINT, IN_QUOTES_HINT};
+use crate::overlay::directories::{note_visit, recent_directories};
 use crate::overlay::{FileSeed, HistoryPlace, OverlayAccept, OverlayState, file_seed};
 use crate::proto::{
     Action, ByteSpan, Effect, FileEntry, Generation, HistoryEntry, Mode, OverlayKind, QueryKind,
@@ -318,6 +319,13 @@ impl Deck {
         } else {
             OverlayState::new(kind)
         };
+        if kind == OverlayKind::Directory {
+            let cwd = self.last_meta.cwd.as_str();
+            overlay.set_recent_directories(
+                recent_directories(&self.recent_dirs, cwd, DIRECTORY_LIMIT),
+                cwd,
+            );
+        }
         if kind == OverlayKind::History {
             overlay.set_history_cwd(&self.last_meta.cwd);
             overlay.seed_history(self.editor.text(), self.local_history_entries());
@@ -492,16 +500,32 @@ impl Deck {
         Some(format!("{}/{root}", cwd.trim_end_matches('/')))
     }
 
+    /// Records a visit to the shell's working directory for the built-in
+    /// `Alt-C` list.
+    ///
+    /// Call it for every reported directory, and seed earlier sessions'
+    /// directories oldest first. Repeats of the newest visit, relative paths,
+    /// and paths with control characters are ignored; the log stays bounded.
+    pub(super) fn note_directory(&mut self, cwd: &str) {
+        note_visit(&mut self.recent_dirs, cwd);
+    }
+
     /// Converts local Zsh/session history into newest-first overlay entries.
     ///
     /// Commands run in this session keep their recorded directory and exit
     /// status, so `@here` and `@failed` work without Atuin. Lines seeded from
     /// the shell's history file carry no metadata and never match a filter.
     pub(super) fn local_history_entries(&self) -> Vec<HistoryEntry> {
-        self.history
-            .records()
+        self.runs
             .iter()
             .rev()
+            .chain(
+                self.history
+                    .records()
+                    .iter()
+                    .rev()
+                    .filter(|entry| entry.duration_ms.is_none()),
+            )
             .filter(|record| !record.command.is_empty())
             .cloned()
             .collect()
@@ -933,6 +957,134 @@ mod tests {
         );
         assert_eq!(visible(&deck), ["fresh"]);
         assert_eq!(deck.overlay().unwrap().query(), "@ok");
+    }
+
+    fn directory_paths(deck: &Deck) -> Vec<String> {
+        let overlay = deck.overlay().unwrap();
+        overlay
+            .visible_indices()
+            .iter()
+            .map(|&raw| overlay.directory_entries()[raw].path.clone())
+            .collect()
+    }
+
+    fn directory_reply(deck: &mut Deck, generation: Generation, paths: &[(&str, u64)]) {
+        let entries = paths
+            .iter()
+            .map(|(path, score_millis)| crate::proto::DirectoryEntry {
+                path: (*path).into(),
+                score_millis: *score_millis,
+            })
+            .collect();
+        let mut fx = Vec::new();
+        deck.handle(
+            Event::Query(QueryReply {
+                generation,
+                source: SourceId::Zoxide,
+                outcome: Ok(QueryData::Directories(entries)),
+            }),
+            &mut fx,
+        );
+    }
+
+    #[test]
+    fn directory_jump_lists_recent_directories_before_zoxide_answers() {
+        let mut deck = booted(DeckConfig::default());
+        for cwd in [
+            "/srv/app",
+            "/home/me/work",
+            "/opt/tools",
+            "/srv/app/",
+            "/home/me/work",
+        ] {
+            deck.note_directory(cwd);
+        }
+        deck.editor.set_text("make test");
+        let mut fx = Vec::new();
+        deck.open_overlay(OverlayKind::Directory, &mut fx);
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            Effect::StartQuery(QueryRequest {
+                source: SourceId::Zoxide,
+                ..
+            })
+        )));
+        // The current directory is never offered; frequency puts /srv/app first.
+        assert_eq!(directory_paths(&deck), ["/srv/app", "/opt/tools"]);
+        assert_eq!(
+            deck.overlay().unwrap().to_view(5).rows[0]
+                .secondary
+                .as_deref(),
+            Some("recent")
+        );
+
+        // Moving the selection makes it follow /opt/tools by identity.
+        act(&mut deck, Action::MenuNext);
+        let current = deck.generation;
+        directory_reply(
+            &mut deck,
+            current,
+            &[
+                ("/srv/app", 9000),
+                ("/home/me/work", 8000),
+                ("/var/log", 100),
+            ],
+        );
+        assert_eq!(
+            directory_paths(&deck),
+            ["/srv/app", "/opt/tools", "/var/log"]
+        );
+        let overlay = deck.overlay().unwrap();
+        assert_eq!(overlay.selected_key(), Some("/opt/tools"));
+        assert_eq!(
+            overlay.accept(),
+            Some(OverlayAccept::SubmitCommand("cd -- /opt/tools".into()))
+        );
+
+        act(&mut deck, Action::Submit);
+        assert_eq!(deck.mode(), Mode::Submitting);
+        assert_eq!(deck.session.restore_draft.as_deref(), Some("make test"));
+    }
+
+    #[test]
+    fn directory_jump_matches_folder_names_first() {
+        let mut deck = booted(DeckConfig::default());
+        for cwd in ["/home/me/src/zdeck", "/zz/data/eck"] {
+            deck.note_directory(cwd);
+        }
+        let mut fx = Vec::new();
+        deck.open_overlay(OverlayKind::Directory, &mut fx);
+        typed(&mut deck, "zdeck");
+        assert_eq!(
+            directory_paths(&deck).first().map(String::as_str),
+            Some("/home/me/src/zdeck")
+        );
+    }
+
+    #[test]
+    fn directory_jump_explains_first_run_and_missing_zoxide() {
+        let mut deck = booted(DeckConfig::default());
+        let mut fx = Vec::new();
+        deck.open_overlay(OverlayKind::Directory, &mut fx);
+        let hint = |deck: &Deck| deck.overlay().unwrap().to_view(5).empty_hint;
+        assert_eq!(
+            hint(&deck).as_deref(),
+            Some("No directories visited yet · cd somewhere to add one")
+        );
+        deck.handle(
+            Event::Query(QueryReply {
+                generation: deck.generation,
+                source: SourceId::Zoxide,
+                outcome: Err(crate::proto::QueryError::Unavailable),
+            }),
+            &mut fx,
+        );
+        assert_eq!(
+            hint(&deck).as_deref(),
+            Some("No directories visited yet · cd somewhere to add one")
+        );
+        typed(&mut deck, "zz");
+        assert_eq!(hint(&deck).as_deref(), Some("No matching directories"));
     }
 
     #[test]

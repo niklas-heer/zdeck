@@ -539,8 +539,8 @@ fn empty_hint_is_hidden_when_rows_match() {
 
 #[test]
 fn empty_hint_can_be_cleared() {
-    let mut overlay = OverlayState::new(OverlayKind::Directory);
-    overlay.set_empty_hint(Some("zoxide not installed".to_owned()));
+    let mut overlay = OverlayState::new(OverlayKind::Files);
+    overlay.set_empty_hint(Some("file walk failed".to_owned()));
     overlay.set_empty_hint(None);
     assert_eq!(overlay.to_view(5).empty_hint, None);
     overlay.set_empty_hint(Some(String::new()));

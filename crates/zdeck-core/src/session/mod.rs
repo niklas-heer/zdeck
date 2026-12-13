@@ -9,7 +9,7 @@ mod column;
 mod history;
 
 pub use column::ColumnTracker;
-pub use history::LocalHistory;
+pub use history::{LocalHistory, MAX_LOCAL_HISTORY};
 
 use crate::proto::{Micros, Mode};
 

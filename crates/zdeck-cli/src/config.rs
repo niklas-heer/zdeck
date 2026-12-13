@@ -143,6 +143,12 @@ pub struct FileConfig {
     pub statusbar: StatusBarConfig,
     /// `auto` (the default), `omarchy`, a preset name, or a path to a TOML theme file.
     pub theme: Option<String>,
+    /// Save completed runs across sessions. Off by default.
+    pub local_history: bool,
+    /// Number of completed runs to keep (1 to 1000).
+    pub history_limit: Option<usize>,
+    /// Literal substrings excluded from the local run log.
+    pub history_exclude: Vec<String>,
     /// Hosted shell: automatic detection (default), `zsh`, `bash`, or a path.
     pub shell: Option<String>,
     /// Behavior of `Up` on a single-line prompt: `search` (default) or `cycle`.

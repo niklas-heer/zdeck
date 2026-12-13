@@ -6,6 +6,8 @@ mod config_write;
 // and calls `run_doctor_with_args`, leaving that wrapper unused in this binary.
 #[allow(dead_code)]
 mod doctor;
+mod history;
+mod history_store;
 mod plugins;
 mod reactor;
 mod settings;
@@ -29,6 +31,8 @@ zdeck - one install for Bash and Zsh
 
 Usage:
   zdeck [options]             Start an interactive Bash or Zsh session
+  zdeck history [status|clear|forget <command>]
+                              Inspect or delete saved zdeck history
   zdeck doctor [--json] [--shell <auto|zsh|bash|path>]
                               Check the environment and optional integrations
   zdeck plugins <check|test|diff|list|trust|iface> [options]
@@ -47,6 +51,7 @@ Usage:
 
 Options:
   -l, --login                 Start the selected shell as a login shell
+      --private               Skip saved zdeck history for this session
       --native                Run the plain shell with no zdeck hooks (raw passthrough)
       --theme <name|path>     Use a built-in theme or a TOML theme file for this session
       --shell <auto|zsh|bash|path>
@@ -77,6 +82,8 @@ const USAGE_ERROR: u8 = 2;
 enum Command {
     /// Interactive (or `--native`) session.
     Run(Options),
+    /// Manage saved runs.
+    History(history::Command),
     /// Environment diagnostics.
     Doctor {
         /// Emit JSON instead of a text table.
@@ -157,6 +164,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Ok(Command::History(action)) => history::manage(action),
         Ok(Command::Tour) => tour::run(),
         Ok(Command::Version) => {
             println!("zdeck {}", env!("CARGO_PKG_VERSION"));
@@ -228,6 +236,20 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     while let Some(arg) = iter.next() {
         let at_start = std::mem::replace(&mut first, false);
         match arg {
+            "history" if at_start => {
+                let command = match iter.next() {
+                    None | Some("status") => history::Command::Status,
+                    Some("clear") => history::Command::Clear,
+                    Some("forget") => history::Command::Forget(
+                        iter.next()
+                            .ok_or("history forget needs one quoted command")?
+                            .to_owned(),
+                    ),
+                    _ => return Err("use history status, clear or forget <command>".into()),
+                };
+                return no_more(iter, Command::History(command));
+            }
+            "--private" => options.private = true,
             "doctor" if at_start => return parse_doctor(iter),
             "plugins" if at_start => return parse_plugins(iter),
             "widgets" if at_start => {
@@ -795,6 +817,7 @@ mod tests {
     fn session_flags_combine() {
         let expected = Options {
             login: true,
+            private: false,
             native: true,
             shell: Some(ShellFlag::Zsh(PathBuf::from("/opt/zsh"))),
             config_path: Some(PathBuf::from("/tmp/zdeck.toml")),

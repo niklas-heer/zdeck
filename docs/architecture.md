@@ -169,6 +169,12 @@ Completion, history, and Git providers run on a bounded worker pool. Each reques
 
 Blocking reads stay on their own threads, so a slow provider or a slow PTY read never delays a keypress.
 
+### History and directory visits
+
+Each completed submission supplies a run with the working directory from before it ran. Ctrl-R filters these runs before it deduplicates them, so a retry that succeeds leaves the earlier failure visible under `@failed`. Alt-C ranks directory visits by frequency and recency. Atuin and Zoxide can add results to these lists.
+
+When [local history](configuration.md#local-history) is on, the CLI filters completed submissions before queuing them for a background writer. It restores saved runs for explicit searches at startup. The shell history seed and the ghost suggestion list stay separate from the file.
+
 ### Task previews
 
 The plugin worker gives each built-in completer and the task preview parser the same snapshot of the nearest project files. It never asks a runner to execute or expand a task. For steps that look like they contain credentials, the worker keeps only a placeholder and the highest warning level. It discards the raw text and any explanation that could quote an argument.

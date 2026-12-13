@@ -9,6 +9,13 @@
 mod config;
 
 #[allow(dead_code)]
+#[path = "../src/history.rs"]
+mod history;
+#[allow(dead_code)]
+#[path = "../src/history_store.rs"]
+mod history_store;
+
+#[allow(dead_code)]
 #[path = "../src/config_write.rs"]
 mod config_write;
 

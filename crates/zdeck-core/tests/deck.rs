@@ -1421,15 +1421,24 @@ fn missing_overlay_tools_show_an_empty_hint() {
     h.boot();
     h.stdin(b"\x12");
     unavailable(&mut h, SourceId::Atuin);
-    assert_eq!(overlay_hint(&h).as_deref(), Some("atuin not installed"));
+    assert_eq!(
+        overlay_hint(&h).as_deref(),
+        Some("No matching runs · Save history in zdeck settings → Behavior")
+    );
     h.stdin(b"\x1b");
     h.feed(Event::Timer(TimerId::ESC_DISAMBIGUATE));
     assert!(h.deck.overlay().is_none());
 
     h.stdin(b"\x1bc");
-    assert_eq!(overlay_hint(&h), None);
+    assert_eq!(
+        overlay_hint(&h).as_deref(),
+        Some("No directories visited yet · cd somewhere to add one")
+    );
     unavailable(&mut h, SourceId::Zoxide);
-    assert_eq!(overlay_hint(&h).as_deref(), Some("zoxide not installed"));
+    assert_eq!(
+        overlay_hint(&h).as_deref(),
+        Some("No directories visited yet · cd somewhere to add one")
+    );
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! Interactive overlay state for the drawer pickers.
 //!
-//! The pickers are Atuin history (`Ctrl-R`), Zoxide directory jump (`Alt-C`), the fuzzy
+//! The pickers are Atuin history (`Ctrl-R`), directory jump (`Alt-C`, built-in recent
+//! directories merged with optional Zoxide entries), the fuzzy
 //! file picker (`Ctrl-T`), the live-preview theme picker (`F2`), and the last-output
 //! token picker (`Alt-O` / `Ctrl-O`).
 //!
@@ -13,6 +14,7 @@
 //! path, or theme name) when late provider replies or streamed file batches re-rank the
 //! list. Until then the selection stays pinned to the best match at the top.
 
+pub mod directories;
 mod filter;
 mod history_query;
 pub mod matcher;
@@ -233,7 +235,12 @@ pub struct OverlayState {
     history: Vec<HistoryEntry>,
     history_draft_bytes: usize,
     local_records: usize,
+    /// Built-in recent directories first, then provider (Zoxide) entries.
     directories: Vec<DirectoryEntry>,
+    /// How many leading `directories` come from the built-in visit log.
+    recent_directories: usize,
+    /// Current directory, never offered as a jump target.
+    directory_cwd: String,
     files: Vec<FileEntry>,
     themes: Vec<(String, String)>,
     /// Tokens from the last command's output, in source order.
@@ -284,6 +291,8 @@ impl OverlayState {
             history_draft_bytes: 0,
             local_records: 0,
             directories: Vec::new(),
+            recent_directories: 0,
+            directory_cwd: String::new(),
             files: Vec::new(),
             themes: Vec::new(),
             output: Vec::new(),
@@ -750,11 +759,56 @@ impl OverlayState {
         self.refresh_from(anchor);
     }
 
-    /// Replaces the directory entries and re-ranks, keeping the selection by identity.
+    /// Replaces the provider (Zoxide) directory entries and re-ranks, keeping
+    /// the selection by identity.
+    ///
+    /// Built-in recent directories stay first; provider entries that repeat
+    /// one of them or the current directory are dropped.
     pub fn set_directories(&mut self, entries: Vec<DirectoryEntry>) {
         let anchor = self.anchor();
-        self.directories = entries;
+        let recent = self
+            .directories
+            .get(..self.recent_directories)
+            .map(<[DirectoryEntry]>::to_vec)
+            .unwrap_or_default();
+        let (merged, recent_len) = directories::merge(recent, entries, &self.directory_cwd);
+        self.directories = merged;
+        self.recent_directories = recent_len;
         self.refresh_from(anchor);
+    }
+
+    /// Shows the built-in recent directories for the `Alt-C` overlay at once,
+    /// without waiting for Zoxide, and remembers `cwd` so it is never listed.
+    ///
+    /// Provider entries already received are kept after the recent ones.
+    ///
+    /// ```
+    /// use zdeck_core::overlay::OverlayState;
+    /// use zdeck_core::proto::{DirectoryEntry, OverlayKind};
+    ///
+    /// let dir = |path: &str| DirectoryEntry { path: path.into(), score_millis: 1 };
+    /// let mut overlay = OverlayState::new(OverlayKind::Directory);
+    /// overlay.set_recent_directories(vec![dir("/srv/app"), dir("/here")], "/here");
+    /// overlay.set_directories(vec![dir("/srv/app"), dir("/opt")]);
+    /// let paths: Vec<&str> = overlay.directory_entries().iter().map(|e| e.path.as_str()).collect();
+    /// assert_eq!(paths, ["/srv/app", "/opt"]);
+    /// ```
+    pub fn set_recent_directories(&mut self, recent: Vec<DirectoryEntry>, cwd: &str) {
+        let anchor = self.anchor();
+        cwd.clone_into(&mut self.directory_cwd);
+        let provider = self
+            .directories
+            .split_off(self.recent_directories.min(self.directories.len()));
+        let (merged, recent_len) = directories::merge(recent, provider, &self.directory_cwd);
+        self.directories = merged;
+        self.recent_directories = recent_len;
+        self.refresh_from(anchor);
+    }
+
+    /// Returns whether directory entry `raw` comes from the built-in visit log.
+    #[must_use]
+    pub const fn is_recent_directory(&self, raw: usize) -> bool {
+        raw < self.recent_directories
     }
 
     /// Appends one streamed batch of the file walk and re-ranks, keeping the selection.
@@ -953,8 +1007,9 @@ impl OverlayState {
 
     /// Ranks every raw entry: best score first, then the kind's tie-break.
     ///
-    /// Ties fall back to recency for history (earlier is newer), frecency for
-    /// directories, shorter-then-lexicographic paths for files, and registry
+    /// Ties fall back to recency for history (earlier is newer), built-in recent
+    /// directories then Zoxide frecency for directories (whose own name matching
+    /// the query earns a bonus), shorter-then-lexicographic paths for files, and registry
     /// order for themes and source order for output tokens.
     fn ranked(&mut self) -> Vec<usize> {
         let mut matcher = self.matcher();
@@ -986,14 +1041,9 @@ impl OverlayState {
                 self.history_unknown = unknown.difference(&seen).count();
                 ranked
             }
-            OverlayKind::Directory => filter::rank(
-                &mut matcher,
-                self.directories.iter().map(|entry| entry.path.as_str()),
-                |a, b| {
-                    let score = |raw: usize| self.directories.get(raw).map(|e| e.score_millis);
-                    score(b).cmp(&score(a))
-                },
-            ),
+            OverlayKind::Directory => {
+                directories::rank(&mut matcher, &self.directories, self.recent_directories)
+            }
             OverlayKind::Files => filter::rank(
                 &mut matcher,
                 self.files.iter().map(|entry| entry.path.as_str()),

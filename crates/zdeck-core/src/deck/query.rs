@@ -170,23 +170,18 @@ impl Deck {
                     self.redraw_if_prompt(effects);
                 }
             }
-            SourceId::Atuin | SourceId::Zoxide if *error == QueryError::Unavailable => {
-                let overlay_kind = self.overlay.as_ref().map(OverlayState::kind);
-                let hint = match (source, overlay_kind) {
-                    (SourceId::Atuin, Some(OverlayKind::History)) => Some("atuin not installed"),
-                    (SourceId::Zoxide, Some(OverlayKind::Directory)) => {
-                        Some("zoxide not installed")
-                    }
-                    _ => None,
-                };
-                if let Some(hint) = hint {
-                    self.overlay_empty_hint = Some(hint.to_owned());
-                    self.redraw_if_prompt(effects);
-                } else if source == SourceId::Atuin
-                    && overlay_kind.is_none()
-                    && generation == self.generation
-                    && self.session.mode() == Mode::Prompt
+            SourceId::Atuin
+                if *error == QueryError::Unavailable && generation == self.generation =>
+            {
+                if self
+                    .overlay
+                    .as_ref()
+                    .is_some_and(|overlay| overlay.kind() == OverlayKind::History)
                 {
+                    self.overlay_empty_hint =
+                        Some("No matching runs · Save history in zdeck settings → Behavior".into());
+                    self.redraw_if_prompt(effects);
+                } else if self.overlay.is_none() && self.session.mode() == Mode::Prompt {
                     self.local_ghost();
                     self.redraw(effects);
                 }

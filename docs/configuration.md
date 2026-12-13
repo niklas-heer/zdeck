@@ -26,7 +26,10 @@ Pass `--config <path>` to load a different file for one session.
 
 | Key | Type | Default | Allowed values | Meaning |
 | --- | --- | --- | --- | --- |
-| `shell` | string | `"zsh"` | `"zsh"`, `"bash"`, `"auto"`, or a path to a `zsh` or `bash` executable | Shell to host. `"auto"` follows `$SHELL` and falls back to Zsh. A `--shell`, `--zsh`, or `--bash` flag overrides it. See [Bash](bash.md). |
+| `shell` | string | `"auto"` | `"zsh"`, `"bash"`, `"auto"` or a path | Follow [the installed shell](bash.md#how-zdeck-picks-a-shell). Command-line flags take precedence. |
+| `local_history` | boolean | `false` | `true` or `false` | Save completed commands for [later searches](#local-history). |
+| `history_limit` | integer | `1000` | `1` to `1000` | Maximum saved runs. A byte limit can reduce the count. |
+| `history_exclude` | array of strings | `[]` | Literal text | Skip a run if its command or directory contains any listed string. |
 | `theme` | string | `"auto"` | `"auto"`, `"omarchy"`, a preset name, or a TOML file path | Active color theme. See [Themes](#themes). |
 | `up_key_mode` | string | `"search"` | `"search"` or `"cycle"` | `"search"` opens the History Recall drawer on `Up`; `"cycle"` steps inline without a drawer. |
 | `icons` | boolean | `false` | `true` or `false` | `true` uses Nerd Font glyphs; `false` uses portable Unicode (falling back to ASCII on non-UTF-8 locales). |
@@ -59,7 +62,7 @@ Pass `--config <path>` to load a different file for one session.
 ### Example
 
 ```toml
-shell = "zsh"
+shell = "auto"
 theme = "auto"
 up_key_mode = "search"
 icons = true
@@ -74,6 +77,29 @@ gs = "git status -s"
 gco = "git checkout"
 gp = "git push"
 ```
+
+## Local history
+
+To find a failure after restarting zdeck, open `zdeck settings`, choose **Behavior** and turn on **Save history**. The change applies at the next launch. You can also put these options above the first table in your config.
+
+```toml
+local_history = true
+history_limit = 500
+history_exclude = ["private-project", "customer-data"]
+```
+
+Press `Ctrl-R` and type `@here @failed`. A successful retry leaves the earlier failure searchable. Restored commands appear only in history search. Their directories also appear in `Alt-C`. Exclusions match literal, case-sensitive text on save and load. Adding an exclusion or switching off history leaves existing records on disk.
+
+zdeck stores command text, directory, exit status, duration and time in plain text in `$XDG_STATE_HOME/zdeck/history.jsonl`, usually `~/.local/state/zdeck/history.jsonl`. Bash and Zsh share the file. Its permissions are `0600` and the directory uses `0700`. Only completed submissions qualify. zdeck never copies imported shell history into this file.
+
+**Start a command with a space to skip saving it.**
+
+zdeck also skips multiline commands, lines over 4 KiB and history expansion such as `!!`. It filters common credential patterns but can miss secrets. It cannot see all the history rules in your shell startup files.
+
+- `zdeck --private` skips this file for one session. Your shell and Atuin still follow their own settings.
+- `zdeck history status` shows the default configuration and storage location.
+- `zdeck history forget 'make test'` removes every exact match. Avoid putting a secret in the argument because the shell can record it.
+- `zdeck history clear` deletes all saved zdeck runs. Open sessions keep their in-memory copies until you close them. These commands leave shell and Atuin records alone.
 
 ## Status bar
 
@@ -178,12 +204,12 @@ Each table supports `fg`, `bg`, `bold`, `dim`, `italic`, `underlined`, and `reve
 | `XDG_STATE_HOME` | Base directory for Omarchy's `omarchy/current/theme/colors.toml` and `zdeck/trusted-plugins.json` (mode `0600`). |
 | `XDG_CACHE_HOME` | Cache directory for Cobra verdicts (`zdeck/cobra-verdicts.json`, mode `0600`), compiled plugin bytecode (`zdeck/plugins/`), and the local `whatis` command-summary index (`zdeck/whatis-v1.tsv`, mode `0600`). |
 | `XDG_RUNTIME_DIR` | Private directory for the shell control FIFOs (falls back to `/tmp`). |
-| `SHELL` | Shell to host when `shell = "auto"` or `--shell auto`. |
+| `SHELL` | First choice for automatic detection. Use an absolute path to an executable Bash or Zsh. |
 | `NO_COLOR` | Disables all colors when non-empty. |
 | `TERM`, `COLORTERM` | Used for truecolor detection (256-color downgrade when absent) and `zdeck doctor`. |
 
 ## `zdeck doctor`
 
-Run `zdeck doctor` (or `zdeck doctor --json`) to inspect `zsh`, optional helpers (`carapace`, `atuin`, `zoxide`, `git`), local command knowledge (`apropos` cache and local `tldr` pages), terminal variables, Omarchy theme detection, active config path, and effective settings (`theme`, `up_key_mode`, `icons`, `cobra_complete`, `[abbr]` count).
+Run `zdeck doctor` to check your shell, optional tools and local manuals. The report shows your terminal settings, theme, config path and active preferences. Use `zdeck doctor --json` for machine-readable output.
 
 Run `zdeck doctor --shell bash` (or `--shell <path>`) to inspect a Bash executable instead. The report shows the detected Bash version, its feature tier, and which features a newer Bash would unlock. See [Bash](bash.md#check-your-setup).

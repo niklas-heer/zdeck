@@ -89,6 +89,9 @@ pub struct Deck {
     status_segments: Vec<crate::StatusSegment>,
     recall: Option<RecallState>,
     history: LocalHistory,
+    recent_dirs: Vec<String>,
+    runs: std::collections::VecDeque<crate::HistoryEntry>,
+    completed_history: Option<crate::HistoryEntry>,
     generation: Generation,
     completion_ctx: Option<CursorContext>,
     raw_candidates: Vec<Candidate>,
@@ -155,6 +158,9 @@ impl Deck {
             status_segments: Vec::new(),
             recall: None,
             history: LocalHistory::new(),
+            recent_dirs: Vec::new(),
+            runs: std::collections::VecDeque::new(),
+            completed_history: None,
             generation: Generation::default(),
             completion_ctx: None,
             raw_candidates: Vec::new(),
@@ -294,6 +300,29 @@ impl Deck {
     #[must_use]
     pub fn submitted_text(&self) -> &str {
         &self.session.submitted_text
+    }
+
+    /// Restores completed runs for explicit history and directory searches.
+    /// These never become automatic suggestions or shell history entries.
+    pub fn restore_history(&mut self, runs: Vec<crate::HistoryEntry>) {
+        for entry in runs {
+            if let Some(cwd) = &entry.cwd {
+                self.note_directory(cwd);
+            }
+            self.remember_run(entry);
+        }
+    }
+
+    fn remember_run(&mut self, entry: crate::HistoryEntry) {
+        if self.runs.len() >= crate::session::MAX_LOCAL_HISTORY {
+            self.runs.pop_front();
+        }
+        self.runs.push_back(entry);
+    }
+
+    /// Returns a newly completed submission once, for optional host storage.
+    pub const fn take_completed_history(&mut self) -> Option<crate::HistoryEntry> {
+        self.completed_history.take()
     }
 
     /// Returns the local session history, oldest first.

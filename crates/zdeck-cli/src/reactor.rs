@@ -93,6 +93,8 @@ const RESTORE_FALLBACK: &[u8] = b"\x1b[?2004l\x1b[?25h\x1b[0m";
 pub struct Options {
     /// Launch the shell as a login shell.
     pub login: bool,
+    /// Bypass the local zdeck run log.
+    pub private: bool,
     /// Transparent passthrough to the plain shell without any `zdeck` hooks.
     pub native: bool,
     /// Shell chosen with `--shell`, `--zsh`, or `--bash`.
@@ -236,6 +238,7 @@ fn run(options: &Options) -> io::Result<i32> {
     for warning in [warning, shell_warning].into_iter().flatten() {
         eprintln!("zdeck: config: {warning}");
     }
+    let (journal, runs) = crate::history::Journal::start(&file_cfg, options.private);
     let mut deck_config = session_config(&file_cfg, shell.kind, &nonce);
     let env = ThemeEnv::detect(file_cfg.nerd_font_icons());
     let spec = file_cfg.theme_spec().to_owned();
@@ -281,9 +284,12 @@ fn run(options: &Options) -> io::Result<i32> {
     let position = deck_config.status_bar.position;
 
     let size = session.size;
+    let mut deck = Deck::new(deck_config, size);
+    deck.restore_history(runs);
     let mut reactor = Reactor {
         status,
-        deck: Deck::new(deck_config, size),
+        journal,
+        deck,
         presenter: Presenter::new(theme.clone(), size),
         session,
         shell_kind: shell.kind,
@@ -767,6 +773,7 @@ impl ExitWatch {
 
 /// Deck-mode reactor state owned by the main thread.
 struct Reactor {
+    journal: Option<crate::history::Journal>,
     status: statusbar::Controller,
     deck: Deck,
     presenter: Presenter,
@@ -800,6 +807,11 @@ impl Reactor {
         }
         let mut effects = Vec::new();
         self.deck.handle(event, &mut effects);
+        if let (Some(journal), Some(entry)) =
+            (&mut self.journal, self.deck.take_completed_history())
+        {
+            journal.record(entry);
+        }
         self.execute_all(effects)
     }
 
@@ -978,6 +990,9 @@ impl Reactor {
     fn shutdown(&mut self) {
         self.pool.cancel_before(zdeck_core::Generation(u64::MAX));
         self.session.hang_up();
+        if let Some(journal) = self.journal.take() {
+            journal.finish();
+        }
     }
 }
 
