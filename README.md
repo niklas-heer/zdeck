@@ -5,7 +5,7 @@
 <p align="center">
   <strong>A fast inline IDE interface for your real Zsh or Bash session.</strong><br>
   Keep your <code>.zshrc</code> or <code>.bashrc</code>, aliases, functions, hooks, and full-screen terminal apps.<br>
-  Find project tasks with <code>Alt-T</code> and jump to compiler errors with <code>Alt-O</code>. Get live completions, command X-Ray warnings, history recall, fuzzy file search, sandboxed Morrow plugins and Omarchy themes.
+  Find a task, check what it runs and jump to a failing line. Keep your Zsh or Bash setup.
 </p>
 
 <p align="center">
@@ -15,24 +15,27 @@
   <a href="docs/plugins.md">Plugins</a> ·
   <a href="#everyday-keys">Keys</a> ·
   <a href="#themes-and-settings">Themes &amp; Settings</a> ·
-  <a href="docs/architecture.md">Architecture</a>
+  <a href="docs/architecture.md">Architecture</a> ·
+  <a href="docs/roadmap.md">Roadmap</a>
 </p>
 
 ---
 
 <p align="center">
-  <img src="docs/assets/demo.gif" alt="Live zdeck v0.4 session showing command tags, zero-config mise task completions, Alt-O output token picking, live Command X-Ray guardrails, grouped git completions with the info panel, Up-key history recall, Ctrl-T fuzzy file picker, F2 live theme switching, and Ctrl-R history search" width="90%">
+  <img src="docs/assets/demo.gif" alt="In Zsh, Alt-T reveals a cleanup warning and a build task. After make check fails, Alt-O and Ctrl-E prepare nvim at the Rust error. Ctrl-R finds the failed command again." width="90%">
 </p>
+
+**Try it in a sample project.** Run `zdeck tour` to practice the shortcuts. The tour uses sample data and never starts a shell. Press `Ctrl-C` to leave at any time.
+
+The tour and task previews are available [from source](#from-source-cargo).
 
 ## Why zdeck
 
-Most modern shells ask you to leave Zsh behind and rewrite your setup. Plain Zsh plugins fight Zsh's line editor over cursor rows and keystrokes.
-
-`zdeck` runs your real Zsh inside a persistent pseudo-terminal (PTY) and draws a compact interactive prompt at the bottom of your terminal. While you edit a command, `zdeck` owns the prompt. Once you press `Enter`, `zdeck` steps aside and hands the raw terminal to Zsh. Full-screen tools like `vim`, `btop`, `less`, and `ssh` behave as before, along with pipelines and job control.
+`zdeck` runs Zsh or Bash inside a persistent pseudo-terminal (PTY) and draws a compact interactive prompt at the bottom of your terminal. While you edit a command, `zdeck` owns the prompt. Once you press `Enter`, `zdeck` steps aside and hands the raw terminal to your shell. Full-screen tools like `vim`, `btop`, `less`, and `ssh` behave as before, along with pipelines and job control.
 
 ## Measured performance
 
-Every hot path runs in compiled Rust with zero async runtime overhead and lazy Zsh `compinit` (deferred until the first `compadd` completion). Measured on Linux `x86_64` with the stripped release binary:
+These measurements come from the v0.4 release binary on Linux `x86_64` with Morrow 0.8. The current source uses Morrow 1.0.
 
 | Metric | zdeck v0.4 | Notes |
 | --- | ---: | --- |
@@ -406,6 +409,8 @@ mise run bench-check # release hot-path latency benchmarks with p95 budget check
 mise run soak        # 20,000-seed release DST soak campaign
 mise run clean-debug # clear Rust debug build artifacts
 ```
+
+To regenerate the demo on Linux, run `mise run build` and `uv run scripts/demo.py`. The script records a real Zsh session in a temporary home. It compiles a small Rust project with a deliberate type error, then adds key labels and playback timing. It uses rustup, Make, Neovim, Git, fontconfig, JetBrainsMono Nerd Font and Liberation Sans.
 
 ## License
 
