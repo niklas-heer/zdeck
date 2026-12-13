@@ -143,6 +143,8 @@ While you type, `zdeck` runs a pure local analyzer over the entire command buffe
 
 ### Sandboxed user and repository plugins (`zdeck plugins`)
 
+Try a completion before installing it. Run `zdeck plugins new deploy --dir .`, then `zdeck plugins try deploy.mr --line 'deploy b'`. The [mock host](docs/plugins.md#preview-completions-with-plugins-try) shows which data the plugin requested and what each match would insert.
+
 Write custom completers in typed `.mr` files (or configure `zdeck` with a pure `config.mr` file). Every plugin is typechecked, contract-verified, and statically capability-audited via `export_reaches` before executing a single instruction, and runs in cooperative fuel-bounded slices so new keystrokes preempt running scripts immediately:
 
 - **Scaffold, fuzz, and diff in seconds**: run `zdeck plugins new mytool`, audit capabilities with `zdeck plugins check` or `zdeck plugins diff <old> <new> --fail-on-added`, and run unit plus shrinking property fuzz tests with `zdeck plugins test --fuzz`.
@@ -289,6 +291,7 @@ Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](h
 | `zdeck themes` | List built-in color themes (with swatches on color TTYs, plain names when piped) |
 | `zdeck doctor [--shell ...] [--json]` | Check active shell, Bash version/tier, optional tools, Omarchy theme, and config health |
 | `zdeck plugins new <name> [--commands a,b]` | Scaffold a typed Morrow `.mr` completer with built-in mocked tests |
+| `zdeck plugins try <file> --line <text> [--json]` | Preview completions, insertion and mock host calls |
 | `zdeck plugins check <file> [--json]` | Typecheck and statically audit a `.mr` plugin's capabilities |
 | `zdeck plugins test <file> [--fuzz] [--json]` | Run a `.mr` plugin's sandboxed `test`, `mock`, and shrinking property fuzz suite |
 | `zdeck plugins diff <old> <new> [--fail-on-added] [--json]` | Diff static host capability reachability between two plugin versions or reach snapshots |

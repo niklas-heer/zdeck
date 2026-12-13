@@ -33,6 +33,8 @@ Usage:
                               Check, test/fuzz, diff capabilities, list, or manage plugin trust
   zdeck plugins new <name> [--dir <path>] [--commands <a,b>] [--force]
                               Write a starter completer plugin that passes check and test
+  zdeck plugins try <file> --line <text> [--cursor <n>] [--json]
+                              Preview a plugin's menu for a typed line with a mock host
   zdeck settings              Change theme, icons, keys, and abbreviations interactively
   zdeck themes                List color themes with swatches (plain names when piped)
   zdeck version               Print the version
@@ -254,7 +256,7 @@ fn parse_settings<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command
 fn parse_plugins<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
     let Some(sub) = rest.next() else {
         return Err(
-            "plugins requires a subcommand (new, check, test, diff, list, trust, or iface)"
+            "plugins requires a subcommand (new, check, test, try, diff, list, trust, or iface)"
                 .to_owned(),
         );
     };
@@ -284,8 +286,9 @@ fn parse_plugins<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command,
         }
         "check" => parse_plugins_check(rest),
         "test" => parse_plugins_test(rest),
+        "try" => parse_plugins_try(rest),
         other => Err(format!(
-            "unknown plugins subcommand '{other}' (expected new, check, test, diff, list, trust, or iface)"
+            "unknown plugins subcommand '{other}' (expected new, check, test, try, diff, list, trust, or iface)"
         )),
     }
 }
@@ -413,6 +416,82 @@ fn parse_plugins_diff<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Com
         json,
         config_path,
     }))
+}
+
+/// Parses `zdeck plugins try <file> --line <text> [--cursor <n>] [--cwd <path>]
+/// [--branch <name>]... [--remote <name>]... [--ssh-host <alias>]...
+/// [--env NAME=VALUE]... [--file NAME=PATH]... [--json] [--config <path>]`.
+fn parse_plugins_try<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
+    let mut options = plugins::TryOptions::default();
+    let mut path: Option<PathBuf> = None;
+    let mut line: Option<String> = None;
+    while let Some(arg) = rest.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+            _ => (arg, None),
+        };
+        let mut value = |name: &str| -> Result<&'a str, String> {
+            inline
+                .or_else(|| rest.next())
+                .ok_or_else(|| format!("{name} requires a value"))
+        };
+        match flag {
+            "--json" if inline.is_none() => options.json = true,
+            "--line" => line = Some(value("--line")?.to_owned()),
+            "--cursor" => {
+                let raw = value("--cursor")?;
+                options.cursor =
+                    Some(raw.parse::<usize>().map_err(|_| {
+                        format!("--cursor expects a character position, got '{raw}'")
+                    })?);
+            }
+            "--cwd" => options.cwd = Some(value("--cwd")?.to_owned()),
+            "--branch" => push_mock(&mut options.mock.branches, value("--branch")?),
+            "--remote" => push_mock(&mut options.mock.remotes, value("--remote")?),
+            "--ssh-host" => push_mock(&mut options.mock.ssh_hosts, value("--ssh-host")?),
+            "--env" => {
+                let (name, val) = key_value("--env", "NAME=VALUE", value("--env")?)?;
+                options.mock.env.push((name, val));
+            }
+            "--file" => {
+                let (name, file) = key_value("--file", "NAME=PATH", value("--file")?)?;
+                options.mock.files.push((name, PathBuf::from(file)));
+            }
+            "--config" => {
+                options.config_path = Some(path_value("--config", Some(value("--config")?))?);
+            }
+            _ if arg.starts_with('-') => {
+                return Err(format!("unknown plugins try option '{arg}'"));
+            }
+            _ if path.is_some() => return Err(format!("unexpected extra argument '{arg}'")),
+            _ => path = Some(PathBuf::from(arg)),
+        }
+    }
+    let Some(path) = path else {
+        return Err("plugins try requires a .mr plugin path".to_owned());
+    };
+    let Some(line) = line else {
+        return Err(
+            "plugins try requires --line '<command line>' (for example --line 'git checkout ma')"
+                .to_owned(),
+        );
+    };
+    options.path = path;
+    options.line = line;
+    Ok(Command::Plugins(plugins::PluginsCommand::Try(options)))
+}
+
+/// Appends a repeatable mock answer, replacing the defaults on first use.
+fn push_mock(list: &mut Option<Vec<String>>, value: &str) {
+    list.get_or_insert_with(Vec::new).push(value.to_owned());
+}
+
+/// Splits a `NAME=VALUE` flag argument.
+fn key_value(flag: &str, shape: &str, raw: &str) -> Result<(String, String), String> {
+    match raw.split_once('=') {
+        Some((name, value)) if !name.is_empty() => Ok((name.to_owned(), value.to_owned())),
+        _ => Err(format!("{flag} expects {shape}, got '{raw}'")),
+    }
 }
 
 fn parse_u64_flag(flag: &str, value: Option<&str>) -> Result<u64, String> {

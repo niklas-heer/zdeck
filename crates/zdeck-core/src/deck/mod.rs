@@ -13,6 +13,7 @@
 //! ```
 
 mod completion;
+pub use completion::quote_for_insert as completion_insert;
 mod lifecycle;
 mod overlay;
 mod plugins;

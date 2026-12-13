@@ -56,9 +56,10 @@ Scaffold a starter plugin in `$XDG_CONFIG_HOME/zdeck/plugins/`:
 zdeck plugins new deploy --commands deploy,ship
 ```
 
-This creates `deploy.mr` with a working `complete` function, mocked `test` blocks, and a starter parameterized property test. Verify and fuzz it with:
+Open `deploy.mr` to see the `complete` function, mocked tests and a parameterized property test. Try the plugin on a sample command, then run its checks and tests.
 
 ```sh
+zdeck plugins try ~/.config/zdeck/plugins/deploy.mr --line 'deploy b'
 zdeck plugins check ~/.config/zdeck/plugins/deploy.mr
 zdeck plugins test ~/.config/zdeck/plugins/deploy.mr
 zdeck plugins test --fuzz --fuzz-cases 100 ~/.config/zdeck/plugins/deploy.mr
@@ -69,6 +70,72 @@ zdeck plugins list
 Parameterized `test "name"(arg: Type)` blocks run one deterministic sample by default and expand to shrinking property fuzzing when you pass `--fuzz` (tunable with `--fuzz-cases <n>` and `--fuzz-seed <n>`). On failure, `zdeck` prints the minimized counterexample, shrink step count, and seed so you can reproduce it locally.
 
 `zdeck plugins diff <old> <new>` computes a static capability reachability diff between two `.mr` sources, compiled `.mrb` artifacts, or `morrow reach --json` snapshots. Pass `--fail-on-added` in CI to exit non-zero whenever an updated plugin widens its reachable host functions or changes an extern signature.
+
+### Preview completions with `plugins try`
+
+`zdeck plugins try` runs your plugin's `complete` function once for a command line you type and prints the menu it would show. You can see what each row inserts before you load the plugin into a shell session.
+
+```sh
+zdeck plugins try ~/.config/zdeck/plugins/deploy.mr --line 'deploy b'
+```
+
+```text
+plugin:  deploy (/home/you/.config/zdeck/plugins/deploy.mr)
+line:    "deploy b" (cursor 8, cwd /mock/project, mock host)
+context: words ["deploy"], current "b"
+
+  build  compile the project  subcommand  -> "deploy build "
+
+1 candidate · fuel 176 · peak mem 828 B · 0 host calls
+```
+
+Each row shows the value, its description, its kind, and the full command line after you accept it. The `context` line shows the words before the cursor (`ctx.words`) and the word being typed (`ctx.current`). The preview uses the same shell escaping and quote handling as the menu, so `--line "git checkout 'my"` shows `"git checkout 'my branch' "`.
+
+The CLI reads your plugin, your configuration and any fixtures you supply. The plugin gets a mock host. Its calls cannot run Git, read your environment or open project files. The preview uses your `[plugins]` capabilities and fuel limits and leaves your config, plugins and trust decisions unchanged.
+
+Use **test data only**. Reports can include arguments, mock environment values and text returned by the plugin. Each `--file` fixture must be a regular UTF-8 file of at most 128 KiB. The reader rejects symlinks at the file name.
+
+You can repeat these options to override the mock data.
+
+| Host function | Default answer | Override |
+| --- | --- | --- |
+| `zdeck.git_branches` | `main`, `develop`, `feature/login` | `--branch <name>` |
+| `zdeck.git_remotes` | `origin`, `upstream` | `--remote <name>` |
+| `zdeck.ssh_hosts` | `devbox`, `staging` | `--ssh-host <alias>` |
+| `zdeck.env` | `None` | `--env NAME=VALUE` (only for names in `[plugins] allow_env`) |
+| `zdeck.read_project_file` | `None` | `--file NAME=PATH` returns the text of the local file `PATH` |
+
+Use these options to inspect a specific cursor position or save the results.
+
+- `--cursor <n>` puts the cursor at character `n` instead of the end of the line.
+- `--cwd <path>` sets `ctx.cwd` (default `/mock/project`). The mock host never reads it.
+- `--json` reports the context, mock calls and fuel usage. Each candidate includes its `value`, escaped `insert` text and `line_after`.
+
+The report lists every host call and the answer it got, for example `zdeck.env("GIT_DEFAULT_BRANCH") -> None (pass --env GIT_DEFAULT_BRANCH=VALUE)`. A `note:` line flags problems that do not stop the preview. For example, `zdeck` would skip the plugin because the command is not in `COMMANDS`, or an `--env` name is not in `allow_env`. If `complete` traps, `try` prints the trap with its source location, the host calls made before it, and exits with status 1.
+
+### From scaffold to working completer
+
+1. Create the plugin. `--dir .` keeps it out of your live plugin directory while you work on it.
+
+   ```sh
+   zdeck plugins new deploy --commands deploy --dir .
+   ```
+
+2. Edit `subcommands()` and `flags()` in `deploy.mr`, then preview the menu as you go.
+
+   ```sh
+   zdeck plugins try deploy.mr --line 'deploy '
+   zdeck plugins try deploy.mr --line 'deploy run --'
+   ```
+
+3. If `complete` calls a host function, feed it test data.
+
+   ```sh
+   zdeck plugins try deploy.mr --line 'deploy run ma' --branch main --branch release
+   ```
+
+4. Turn the cases you checked by hand into `test` blocks, and run them with `zdeck plugins test deploy.mr`.
+5. Run `zdeck plugins check deploy.mr` to confirm the host functions it may call, then move the file into `~/.config/zdeck/plugins/`. `zdeck plugins list` confirms that `zdeck` loads it, and the running shell picks it up at the next prompt.
 
 ### Host interface (`zdeck.mr`)
 

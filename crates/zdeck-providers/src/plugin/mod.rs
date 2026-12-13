@@ -74,7 +74,7 @@ pub use self::runtime::{
 pub use self::tasks::{MAX_PROJECT_TASKS, PACKAGE_MANAGERS, ProjectTasks};
 pub use self::trust::{TRUST_FILE_NAME, TrustKey, TrustStore, TrustStoreError, default_trust_path};
 pub use self::watch::{PluginDirSnapshot, PluginFileStamp, UserPluginWatcher, UserReloadOutcome};
-pub use morrow::{FuzzOptions, REACH_DIFF_NOTE, ReachDiff, ReachSnapshot};
+pub use morrow::{FuzzOptions, HostError, REACH_DIFF_NOTE, ReachDiff, ReachSnapshot};
 
 /// Report of a plugin file that failed to load while scanning a directory.
 #[derive(Debug, Clone)]
@@ -489,7 +489,8 @@ impl PluginProvider {
 
 /// The command word routing a completion query: the first completed word, or
 /// the parsed command name.
-fn active_command(context: &CursorContext) -> Option<&str> {
+#[must_use]
+pub fn active_command(context: &CursorContext) -> Option<&str> {
     context
         .words
         .get(..context.word_index)

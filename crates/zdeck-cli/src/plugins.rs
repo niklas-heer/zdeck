@@ -1,24 +1,32 @@
-//! `zdeck plugins` subcommands: `new`, `check`, `test`, `diff`, `list`, `trust`, and `iface`.
+//! `zdeck plugins` subcommands: `new`, `check`, `test`, `try`, `diff`, `list`,
+//! `trust`, and `iface`.
 //!
 //! Exposes Morrow's static typechecker, `export_reaches` capability audit,
 //! `reach_diff` permission diffs, canonical JSON diagnostics, and sandboxed
 //! unit/property-fuzz `test`/`mock` runner directly from the `zdeck` CLI, plus
-//! a `new` scaffold that writes a working starter plugin.
+//! a `new` scaffold that writes a working starter plugin and a `try` preview
+//! that runs `complete` once against a deterministic mock host.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::IsTerminal as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Mutex;
 
 use serde::Serialize;
-use zdeck_core::TrustDecision;
+use zdeck_core::syntax::cursor_context;
+use zdeck_core::{Candidate, CandidateKind, CursorContext, QuoteState, Suffix, TrustDecision};
+use zdeck_providers::CancelToken;
 use zdeck_providers::plugin::{
-    FuzzOptions, PluginConfig, PluginLoadError, PluginProvider, REACH_DIFF_NOTE, TrustStore,
+    AuditError, Capability, CapabilityPolicy, FuzzOptions, HostError, LoadedPlugin, PluginConfig,
+    PluginHost, PluginLoadError, PluginProvider, PluginRunError, REACH_DIFF_NOTE, TrustStore,
     ZDECK_INTERFACE, check_plugin_source_with_origin, diff_plugin_files, plugin_module_name,
     test_plugin_source_with_options,
 };
+use zdeck_providers::plugin::{active_command, fs_safe};
 
 use crate::config::{FileConfig, no_color_requested};
 
@@ -48,6 +56,8 @@ pub enum PluginsCommand {
         /// Property-test fuzzing budget (`sample` by default, `fuzz` with `--fuzz`).
         fuzz: FuzzOptions,
     },
+    /// Run `complete` once for a command line against a mock host and show the menu.
+    Try(TryOptions),
     /// Compare static capability reachability between two plugin revisions or reach snapshots.
     Diff {
         /// Older `.mr`, `.mrb`, or `morrow reach --json` snapshot file.
@@ -90,6 +100,49 @@ pub enum PluginsCommand {
     },
 }
 
+/// Options for `zdeck plugins try`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TryOptions {
+    /// Path to the `.mr` or `.mrb` plugin file.
+    pub path: PathBuf,
+    /// Command line typed at the prompt.
+    pub line: String,
+    /// Cursor position in characters (defaults to the end of `line`).
+    pub cursor: Option<usize>,
+    /// Working directory string passed to the plugin (defaults to [`MOCK_CWD`]).
+    pub cwd: Option<String>,
+    /// Canned answers for host functions.
+    pub mock: MockHostData,
+    /// Emit machine-readable JSON output.
+    pub json: bool,
+    /// Optional explicit config file path.
+    pub config_path: Option<PathBuf>,
+}
+
+/// Canned host answers for `zdeck plugins try`. `None` lists use the defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MockHostData {
+    /// Answer for `zdeck.git_branches` (defaults to [`MOCK_BRANCHES`]).
+    pub branches: Option<Vec<String>>,
+    /// Answer for `zdeck.git_remotes` (defaults to [`MOCK_REMOTES`]).
+    pub remotes: Option<Vec<String>>,
+    /// Answer for `zdeck.ssh_hosts` (defaults to [`MOCK_SSH_HOSTS`]).
+    pub ssh_hosts: Option<Vec<String>>,
+    /// `NAME=VALUE` answers for `zdeck.env` (still filtered by `[plugins] allow_env`).
+    pub env: Vec<(String, String)>,
+    /// `NAME=PATH` fixtures: `zdeck.read_project_file(NAME)` returns the text at `PATH`.
+    pub files: Vec<(String, PathBuf)>,
+}
+
+/// Working directory the preview reports to the plugin unless `--cwd` is given.
+pub const MOCK_CWD: &str = "/mock/project";
+/// Branches the mock host returns unless `--branch` is given.
+pub const MOCK_BRANCHES: &[&str] = &["main", "develop", "feature/login"];
+/// Remotes the mock host returns unless `--remote` is given.
+pub const MOCK_REMOTES: &[&str] = &["origin", "upstream"];
+/// SSH aliases the mock host returns unless `--ssh-host` is given.
+pub const MOCK_SSH_HOSTS: &[&str] = &["devbox", "staging"];
+
 /// Action for `zdeck plugins trust`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustSubcommand {
@@ -124,6 +177,10 @@ pub fn run(command: &PluginsCommand) -> ExitCode {
         } => {
             let cfg = load_plugin_config(config_path.as_deref());
             run_test(path, *json, &cfg, fuzz)
+        }
+        PluginsCommand::Try(options) => {
+            let cfg = load_plugin_config(options.config_path.as_deref());
+            run_try(options, &cfg)
         }
         PluginsCommand::Diff {
             old,
@@ -356,6 +413,7 @@ pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
 
 // Tests run with `zdeck plugins test <file>`. Use `mock` to fake host calls,
 // for example: `mock zdeck.git_branches = |cwd| ["main"]`.
+// Preview the menu for a typed line with `zdeck plugins try <file> --line '{{FIRST}} b'`.
 
 fn at(words: List<String>, current: String) -> zdeck.Context {
     zdeck.Context(words: words, current: current, cwd: "/tmp")
@@ -450,6 +508,11 @@ fn run_new(
     println!("    zdeck plugins check {shown}");
     println!("  Run its test blocks:");
     println!("    zdeck plugins test {shown}");
+    println!("  Preview the menu for a command line (mock host, nothing runs):");
+    println!(
+        "    zdeck plugins try {shown} --line '{} b'",
+        commands.first().map_or(name, String::as_str)
+    );
     match cfg.dir.as_deref() {
         Some(plugin_dir) if same_dir(plugin_dir, &out_dir) => {
             println!("  Confirm zdeck loads it:");
@@ -743,6 +806,465 @@ fn run_list(json: bool, cfg: &PluginConfig) -> ExitCode {
     }
 }
 
+/// One host function call answered by [`MockHost`].
+#[derive(Debug, Clone, Serialize)]
+struct HostCallLog {
+    /// The call as the plugin made it, for example `zdeck.git_branches("/mock/project")`.
+    call: String,
+    /// What the mock host answered.
+    answer: String,
+}
+
+/// Deterministic [`PluginHost`] for `zdeck plugins try`.
+///
+/// It never runs `git`, never reads the environment, and never opens project
+/// files: every answer comes from [`MockHostData`] or the documented defaults.
+struct MockHost {
+    branches: Vec<String>,
+    remotes: Vec<String>,
+    ssh_hosts: Vec<String>,
+    env: Vec<(String, String)>,
+    /// Fixture text keyed by the name the plugin passes to `read_project_file`.
+    files: Vec<(String, String)>,
+    calls: Mutex<Vec<HostCallLog>>,
+}
+
+/// Only the user supplies fixture paths. A plugin sees just the registered
+/// name and cannot choose a path, follow a symlink, or block on a FIFO.
+fn read_fixture(path: &Path) -> Option<String> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base = fs_safe::open_dir(dir)?;
+    let name = path.file_name()?.to_str()?;
+    let fs_safe::Probe::Found(file) = fs_safe::open_confined_regular(&base, &[name]) else {
+        return None;
+    };
+    fs_safe::read_capped_text(&file, fs_safe::MAX_PROJECT_FILE_BYTES)
+}
+
+impl MockHost {
+    /// Builds the mock host, reading every `--file` fixture up front.
+    fn new(data: &MockHostData) -> Result<Self, String> {
+        let defaults = |given: &Option<Vec<String>>, fallback: &[&str]| {
+            given
+                .clone()
+                .unwrap_or_else(|| fallback.iter().map(|item| (*item).to_owned()).collect())
+        };
+        let mut files = Vec::with_capacity(data.files.len());
+        for (name, path) in &data.files {
+            let text = read_fixture(path).ok_or_else(|| {
+                format!("cannot read fixture for --file {name}={}. Use a regular UTF-8 file up to 128 KiB.", path.display())
+            })?;
+            files.push((name.clone(), text));
+        }
+        Ok(Self {
+            branches: defaults(&data.branches, MOCK_BRANCHES),
+            remotes: defaults(&data.remotes, MOCK_REMOTES),
+            ssh_hosts: defaults(&data.ssh_hosts, MOCK_SSH_HOSTS),
+            env: data.env.clone(),
+            files,
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn record(&self, call: String, answer: String) {
+        if let Ok(mut calls) = self.calls.lock() {
+            calls.push(HostCallLog { call, answer });
+        }
+    }
+
+    fn take_calls(&self) -> Vec<HostCallLog> {
+        self.calls
+            .lock()
+            .map(|mut calls| std::mem::take(&mut *calls))
+            .unwrap_or_default()
+    }
+
+    fn file(&self, name: &str) -> Option<&str> {
+        self.files
+            .iter()
+            .find(|(fixture, _)| fixture == name)
+            .map(|(_, text)| text.as_str())
+    }
+}
+
+impl PluginHost for MockHost {
+    fn git_branches(&self, cwd: &str, _cancel: &CancelToken) -> Result<Vec<String>, HostError> {
+        self.record(
+            format!("zdeck.git_branches({cwd:?})"),
+            format!("{:?}", self.branches),
+        );
+        Ok(self.branches.clone())
+    }
+
+    fn git_remotes(&self, cwd: &str, _cancel: &CancelToken) -> Result<Vec<String>, HostError> {
+        self.record(
+            format!("zdeck.git_remotes({cwd:?})"),
+            format!("{:?}", self.remotes),
+        );
+        Ok(self.remotes.clone())
+    }
+
+    fn env(&self, name: &str) -> Option<String> {
+        let value = self
+            .env
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone());
+        let answer = value.as_ref().map_or_else(
+            || format!("None (pass --env {name}=VALUE)"),
+            |value| format!("Some({value:?})"),
+        );
+        self.record(format!("zdeck.env({name:?})"), answer);
+        value
+    }
+
+    fn read_project_file(
+        &self,
+        _host_cwd: &str,
+        name: &str,
+        _cancel: &CancelToken,
+    ) -> Option<String> {
+        let text = self.file(name).map(str::to_owned);
+        let answer = text.as_ref().map_or_else(
+            || format!("None (pass --file {name}=PATH)"),
+            |text| format!("Some(<{} bytes>)", text.len()),
+        );
+        self.record(format!("zdeck.read_project_file({name:?})"), answer);
+        text
+    }
+
+    fn project_file_depth(
+        &self,
+        _host_cwd: &str,
+        name: &str,
+        _cancel: &CancelToken,
+    ) -> Option<usize> {
+        self.file(name).map(|_| 0)
+    }
+
+    fn ssh_hosts(&self, _cancel: &CancelToken) -> Vec<String> {
+        self.record(
+            "zdeck.ssh_hosts()".to_owned(),
+            format!("{:?}", self.ssh_hosts),
+        );
+        self.ssh_hosts.clone()
+    }
+}
+
+#[derive(Serialize)]
+struct TryReport {
+    ok: bool,
+    plugin: String,
+    path: String,
+    line: String,
+    cursor: usize,
+    cwd: String,
+    host: &'static str,
+    context: TryContext,
+    commands: Option<Vec<String>>,
+    routed: bool,
+    candidates: Vec<TryRow>,
+    host_calls: Vec<HostCallLog>,
+    stats: TryStats,
+    notes: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct TryContext {
+    command: Option<String>,
+    words: Vec<String>,
+    current: String,
+    quote: &'static str,
+}
+
+#[derive(Serialize)]
+struct TryRow {
+    /// Value as the plugin returned it (what the menu shows).
+    value: String,
+    /// Shell-escaped value zdeck inserts.
+    insert: String,
+    description: Option<String>,
+    kind: &'static str,
+    weight: Option<u32>,
+    /// The whole command line after accepting this candidate.
+    line_after: String,
+}
+
+#[derive(Serialize)]
+struct TryStats {
+    fuel_used: u64,
+    mem_peak: u64,
+    slices: u64,
+    host_calls: u64,
+}
+
+fn run_try(options: &TryOptions, cfg: &PluginConfig) -> ExitCode {
+    let json = options.json;
+    let fail = |message: String| {
+        print_try_error(&message, json);
+        ExitCode::from(CHECK_FAILURE)
+    };
+    let char_count = options.line.chars().count();
+    let cursor = options.cursor.unwrap_or(char_count);
+    if cursor > char_count {
+        return fail(format!(
+            "--cursor {cursor} is past the end of the line ({char_count} characters)"
+        ));
+    }
+    let byte_cursor = options
+        .line
+        .char_indices()
+        .nth(cursor)
+        .map_or(options.line.len(), |(idx, _)| idx);
+    let host = match MockHost::new(&options.mock) {
+        Ok(host) => host,
+        Err(message) => return fail(message),
+    };
+    let plugin = match LoadedPlugin::from_file(&options.path, &cfg.policy, &cfg.limits) {
+        Ok(plugin) => plugin,
+        Err(err) => {
+            print_load_error(&err, json);
+            return ExitCode::from(CHECK_FAILURE);
+        }
+    };
+    let cwd = options.cwd.as_deref().unwrap_or(MOCK_CWD);
+    let ctx = cursor_context(&options.line, byte_cursor);
+    let active = active_command(&ctx);
+    let routed = plugin.matches_command(active);
+
+    let mut notes = preflight_notes(&plugin, active, &options.mock, cfg);
+
+    let outcome = match plugin.run_complete(
+        &ctx,
+        cwd,
+        &host,
+        &cfg.policy,
+        &cfg.limits,
+        &CancelToken::new(),
+    ) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            print_run_error(&err, &plugin, &host.take_calls(), json);
+            return ExitCode::from(CHECK_FAILURE);
+        }
+    };
+    let host_calls = host.take_calls();
+    if outcome.candidates.len() >= cfg.limits.max_candidates {
+        notes.push(format!(
+            "output was capped at {} candidates ([plugins] max_candidates)",
+            cfg.limits.max_candidates
+        ));
+    }
+    let candidates: Vec<TryRow> = outcome
+        .candidates
+        .iter()
+        .map(|candidate| try_row(&options.line, &ctx, candidate))
+        .collect();
+    let report = TryReport {
+        ok: true,
+        plugin: plugin.name().to_owned(),
+        path: options.path.display().to_string(),
+        line: options.line.clone(),
+        cursor,
+        cwd: cwd.to_owned(),
+        host: "mock",
+        context: TryContext {
+            command: active.map(str::to_owned),
+            words: ctx.words.get(..ctx.word_index).unwrap_or_default().to_vec(),
+            current: ctx.current_word.clone(),
+            quote: quote_label(ctx.in_quotes),
+        },
+        commands: plugin.commands().map(<[String]>::to_vec),
+        routed,
+        candidates,
+        host_calls,
+        stats: TryStats {
+            fuel_used: outcome.stats.fuel_used,
+            mem_peak: outcome.stats.mem_peak,
+            slices: outcome.slices,
+            host_calls: outcome.host_calls,
+        },
+        notes,
+    };
+    if json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(text) => println!("{text}"),
+            Err(err) => return fail(err.to_string()),
+        }
+    } else {
+        print!("{}", render_try_report(&report));
+    }
+    ExitCode::SUCCESS
+}
+
+/// Warnings known before the plugin runs: routing misses and ignored `--env`.
+fn preflight_notes(
+    plugin: &LoadedPlugin,
+    active: Option<&str>,
+    mock: &MockHostData,
+    cfg: &PluginConfig,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if !plugin.matches_command(active) {
+        let listed = plugin.commands().unwrap_or_default().join(", ");
+        notes.push(format!(
+            "zdeck would not run this plugin here: the command is {} but COMMANDS lists {listed}",
+            active.map_or_else(|| "missing".to_owned(), |cmd| format!("`{cmd}`")),
+        ));
+    }
+    for (name, _) in &mock.env {
+        if !cfg.policy.permits_env(name) {
+            notes.push(format!(
+                "--env {name} has no effect: add \"{name}\" to [plugins] allow_env to let plugins read it"
+            ));
+        }
+    }
+    notes
+}
+
+/// One preview row for `candidate`, including the line after accepting it.
+fn try_row(line: &str, ctx: &CursorContext, candidate: &Candidate) -> TryRow {
+    TryRow {
+        value: candidate.display.clone(),
+        insert: candidate.value.clone(),
+        description: candidate.description.clone(),
+        kind: kind_label(candidate.kind),
+        weight: candidate.weight,
+        line_after: line_after_accept(line, ctx, &candidate.value, candidate.suffix),
+    }
+}
+
+const fn quote_label(quote: QuoteState) -> &'static str {
+    match quote {
+        QuoteState::None => "none",
+        QuoteState::Single => "single",
+        QuoteState::Double => "double",
+        QuoteState::AnsiC => "ansi-c",
+    }
+}
+
+/// Renders the human `zdeck plugins try` report.
+fn render_try_report(report: &TryReport) -> String {
+    let mut out = String::new();
+    let ctx = &report.context;
+    let _ = writeln!(out, "plugin:  {} ({})", report.plugin, report.path);
+    let _ = writeln!(
+        out,
+        "line:    {:?} (cursor {}, cwd {}, mock host)",
+        report.line, report.cursor, report.cwd
+    );
+    let _ = writeln!(
+        out,
+        "context: words {:?}, current {:?}",
+        ctx.words, ctx.current
+    );
+    let _ = writeln!(out);
+    if report.candidates.is_empty() {
+        let _ = writeln!(out, "  (no candidates)");
+    } else {
+        let value_width = report
+            .candidates
+            .iter()
+            .map(|row| row.value.chars().count())
+            .max()
+            .unwrap_or(0);
+        let desc_width = report
+            .candidates
+            .iter()
+            .map(|row| row.description.as_deref().map_or(0, |d| d.chars().count()))
+            .max()
+            .unwrap_or(0);
+        for row in &report.candidates {
+            let _ = write!(out, "  {:<value_width$}  ", row.value);
+            if desc_width > 0 {
+                let desc = row.description.as_deref().unwrap_or("");
+                let _ = write!(out, "{desc:<desc_width$}  ");
+            }
+            let _ = writeln!(out, "{:<10}  -> {:?}", row.kind, row.line_after);
+        }
+    }
+    let _ = writeln!(out);
+    let count = report.candidates.len();
+    let _ = writeln!(
+        out,
+        "{count} candidate{} · fuel {} · peak mem {} B · {} host call{}",
+        if count == 1 { "" } else { "s" },
+        report.stats.fuel_used,
+        report.stats.mem_peak,
+        report.stats.host_calls,
+        if report.stats.host_calls == 1 {
+            ""
+        } else {
+            "s"
+        },
+    );
+    if !report.host_calls.is_empty() {
+        let _ = writeln!(out, "host calls (mock answers):");
+        for call in &report.host_calls {
+            let _ = writeln!(out, "  {} -> {}", call.call, call.answer);
+        }
+    }
+    for note in &report.notes {
+        let _ = writeln!(out, "note: {note}");
+    }
+    // Metadata such as paths and COMMANDS can include terminal escapes.
+    out.retain(|c| c == '\n' || (!c.is_control() && !zdeck_core::output::is_invisible(c)));
+    out
+}
+
+/// Prints a trap or call failure from `complete`, with the host calls made before it.
+fn print_run_error(err: &PluginRunError, plugin: &LoadedPlugin, calls: &[HostCallLog], json: bool) {
+    if json {
+        print_try_error(&err.to_string(), true);
+        return;
+    }
+    let use_color = std::io::stderr().is_terminal() && !no_color_requested();
+    eprintln!("{}", err.render_human(plugin.sources(), use_color));
+    for call in calls {
+        eprintln!(
+            "  host call before the error: {} -> {}",
+            call.call, call.answer
+        );
+    }
+}
+
+fn print_try_error(message: &str, json: bool) {
+    if json {
+        if let Ok(text) = serde_json::to_string(&ErrorEnvelope {
+            ok: false,
+            error: message.to_owned(),
+        }) {
+            println!("{text}");
+        }
+    } else {
+        eprintln!("zdeck plugins try: {message}");
+    }
+}
+
+/// Short label for the candidate kinds a plugin can return.
+const fn kind_label(kind: CandidateKind) -> &'static str {
+    match kind {
+        CandidateKind::Subcommand => "subcommand",
+        CandidateKind::Flag => "flag",
+        CandidateKind::Branch => "branch",
+        CandidateKind::File => "file",
+        CandidateKind::Directory => "directory",
+        _ => "value",
+    }
+}
+
+/// The command line after accepting a candidate whose shell-escaped value is
+/// `value`, replacing the word under the cursor like the interactive menu does.
+fn line_after_accept(line: &str, ctx: &CursorContext, value: &str, suffix: Suffix) -> String {
+    let replacement = zdeck_core::deck::completion_insert(ctx.in_quotes, value, suffix);
+    let before = line.get(..ctx.replace_span.start).unwrap_or(line);
+    let after = line.get(ctx.replace_span.end..).unwrap_or("");
+    format!("{before}{replacement}{after}")
+}
+
 fn print_load_error(err: &PluginLoadError, json: bool) {
     if json {
         if let Some(diags_json) = err.diagnostics_json() {
@@ -756,5 +1278,90 @@ fn print_load_error(err: &PluginLoadError, json: bool) {
     } else {
         let use_color = std::io::stderr().is_terminal() && !no_color_requested();
         eprintln!("{}", err.render_human(use_color));
+        if let Some(hint) = capability_hint(err) {
+            eprintln!("{hint}");
+        }
+    }
+}
+
+/// Suggests the config change that permits host capabilities a plugin was
+/// refused, or `None` when the error is not a fixable capability denial.
+fn capability_hint(err: &PluginLoadError) -> Option<String> {
+    let PluginLoadError::Audit(AuditError::DisallowedCapabilities { denied }) = err else {
+        return None;
+    };
+    let refused: BTreeSet<Capability> = denied
+        .iter()
+        .filter_map(|name| Capability::from_name(name))
+        .collect();
+    if refused.is_empty() {
+        return None;
+    }
+    // `allow_capabilities` replaces the defaults, so the example keeps them.
+    let mut example = CapabilityPolicy::default().allowed;
+    example.extend(refused.iter().copied());
+    let quoted = |caps: &BTreeSet<Capability>| {
+        caps.iter()
+            .map(|cap| format!("\"{}\"", cap.short_name()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Some(format!(
+        "hint: [plugins] allow_capabilities does not include {}. The list replaces the defaults, for example:\n  [plugins]\n  allow_capabilities = [{}]",
+        quoted(&refused),
+        quoted(&example),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn after(line: &str, value: &str, suffix: Suffix) -> String {
+        let ctx = cursor_context(line, line.len());
+        line_after_accept(line, &ctx, value, suffix)
+    }
+
+    #[test]
+    fn unquoted_word_is_replaced_with_value_and_suffix() {
+        assert_eq!(
+            after("git checkout ma", "main", Suffix::Space),
+            "git checkout main "
+        );
+        assert_eq!(after("ls sr", "src/", Suffix::None), "ls src/");
+        assert_eq!(after("x --fl", "--flag", Suffix::Equals), "x --flag=");
+    }
+
+    #[test]
+    fn open_quotes_are_closed_and_escapes_rewritten() {
+        assert_eq!(
+            after("git checkout 'my", "my\\ branch", Suffix::Space),
+            "git checkout 'my branch' "
+        );
+        assert_eq!(after("echo \"a", "a\\$b", Suffix::Space), "echo \"a\\$b\" ");
+        assert_eq!(
+            after("echo 'i", "it\\'s", Suffix::Space),
+            "echo 'it'\\''s' "
+        );
+    }
+
+    #[test]
+    fn active_command_uses_the_first_word_before_the_cursor() {
+        let ctx = cursor_context("FOO=1 deploy b", 14);
+        assert_eq!(active_command(&ctx), Some("deploy"));
+    }
+
+    #[test]
+    fn capability_hint_keeps_defaults_and_adds_refused() {
+        let err = PluginLoadError::Audit(AuditError::DisallowedCapabilities {
+            denied: vec!["zdeck.read_project_file".to_owned()],
+        });
+        let hint = capability_hint(&err).unwrap_or_default();
+        assert!(hint.contains("\"read_project_file\""), "{hint}");
+        assert!(hint.contains("\"git_branches\""), "{hint}");
+        let unknown = PluginLoadError::Audit(AuditError::DisallowedCapabilities {
+            denied: vec!["other.thing".to_owned()],
+        });
+        assert_eq!(capability_hint(&unknown), None);
     }
 }

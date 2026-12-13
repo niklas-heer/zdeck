@@ -318,7 +318,8 @@ pub(super) fn info_key(ctx: &CursorContext) -> InfoKey {
 /// Unquoted words insert `value` verbatim. Inside an open quote, the opening
 /// quote is kept, the backslash-escaped `value` is re-escaped for that quote
 /// kind, and the quote is closed only before a trailing space.
-pub(super) fn quote_for_insert(quote: QuoteState, value: &str, suffix: Suffix) -> String {
+#[must_use]
+pub fn quote_for_insert(quote: QuoteState, value: &str, suffix: Suffix) -> String {
     let (open, close) = match quote {
         QuoteState::None => {
             let mut out = value.to_owned();
