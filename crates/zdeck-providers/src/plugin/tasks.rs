@@ -451,12 +451,55 @@ fn nearest_manifests(
         return None;
     }
     let nearest = depths.iter().map(|(_, depth)| *depth).min()?;
-    let readable = depths
+    let mut readable: Vec<_> = depths
         .into_iter()
         .filter(|(_, depth)| *depth == nearest)
         .map(|(name, _)| name)
         .collect();
+    if ambiguous_names(&readable)
+        && let Some(dir) = Path::new(cwd)
+            .ancestors()
+            .nth(nearest)?
+            .to_str()
+            .and_then(|path| host.workspace_dir(path))
+    {
+        prefer_exact_names(&mut readable, &dir, cancel);
+    }
     Some((nearest, readable))
+}
+
+fn ambiguous_names(names: &[&str]) -> bool {
+    names
+        .iter()
+        .any(|a| names.iter().any(|b| a != b && a.eq_ignore_ascii_case(b)))
+}
+
+// On a case-insensitive volume a single Makefile can satisfy both Make
+// probes. Keep the actual directory spelling, retaining runner precedence
+// when both entries really exist. Never open a name supplied by readdir.
+fn prefer_exact_names(names: &mut Vec<&str>, dir: &std::os::fd::OwnedFd, cancel: &CancelToken) {
+    let Ok(entries) = rustix::fs::Dir::read_from(dir) else {
+        return;
+    };
+    let mut exact = BTreeSet::new();
+    for (index, entry) in entries.enumerate() {
+        // If a listing is incomplete, keep the runner's original search order.
+        if index >= 2048 || cancel.is_cancelled() {
+            return;
+        }
+        let Ok(entry) = entry else {
+            return;
+        };
+        if let Some(&name) = names
+            .iter()
+            .find(|name| name.as_bytes() == entry.file_name().to_bytes())
+        {
+            exact.insert(name);
+        }
+    }
+    names.retain(|name| {
+        exact.contains(name) || !exact.iter().any(|actual| actual.eq_ignore_ascii_case(name))
+    });
 }
 
 /// The allowlisted package manager named by the nearest `packageManager`
@@ -549,4 +592,26 @@ pub fn has_task_manifest(cwd: &str, host: &dyn PluginHost) -> bool {
             )
         }))
         .any(|name| host.project_file_depth(cwd, name, &cancel).is_some())
+}
+
+#[cfg(test)]
+mod spelling_tests {
+    use super::*;
+    #[test]
+    fn ambiguous_probes_keep_only_existing_spellings_in_runner_order() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = crate::plugin::fs_safe::open_dir(root.path()).unwrap();
+        std::fs::write(root.path().join("Makefile"), "").unwrap();
+        std::fs::write(root.path().join("JustFile"), "").unwrap();
+        let mut names = vec!["makefile", "Makefile", "justfile", "Justfile", "JustFile"];
+        assert!(ambiguous_names(&names));
+        prefer_exact_names(&mut names, &dir, &CancelToken::new());
+        assert_eq!(names, ["Makefile", "JustFile"]);
+        if !root.path().join("makefile").exists() {
+            std::fs::write(root.path().join("makefile"), "").unwrap();
+            let mut both = vec!["makefile", "Makefile"];
+            prefer_exact_names(&mut both, &dir, &CancelToken::new());
+            assert_eq!(both, ["makefile", "Makefile"]);
+        }
+    }
 }

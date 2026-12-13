@@ -362,6 +362,11 @@ fn snapshot(
             }
         }
     }
+    let mut readable: Vec<_> = files.iter().map(|(name, _)| *name).collect();
+    if super::ambiguous_names(&readable) {
+        super::prefer_exact_names(&mut readable, dir, cancel);
+        files.retain(|(file, _)| readable.contains(file));
+    }
     ScopedHost { runner, files }
 }
 
