@@ -67,7 +67,7 @@ Bracketed paste always inserts text literally and never submits, even when it co
 | --- | --- |
 | `Up`, `Ctrl-P` | Open History Recall mode (`up_key_mode = "search"`), step older, or move up in multiline / selected completion menu. |
 | `Down`, `Ctrl-N` | Step newer in History Recall, enter completion menu, or move down in multiline buffer. |
-| `F4`, `Alt-K` | Search actions by name. Try `failed`, `tasks` or `status bar`. Choosing an action keeps the draft intact. |
+| `F4`, `Alt-K` | Search actions by name. Try `next`, `failed`, `tasks` or `status bar`. Choosing an action keeps the draft intact. |
 | `Ctrl-R` | Open multi-token fuzzy history search overlay. |
 | `Ctrl-T` | Open streaming fuzzy file picker overlay. |
 | `Alt-T`, `F3` | Search project tasks by command, description, package or path. |
@@ -92,6 +92,16 @@ With `up_key_mode = "search"` (the default), pressing `Up` on a single-line prom
 | `Esc`, `Ctrl-C` | Restore original draft and cursor, and close recall. |
 
 Late Atuin replies enrich row metadata and append older entries below the selection without ever changing the text in the editor (invariant I14). Set `up_key_mode = "cycle"` in `config.toml` for drawer-free inline cycling.
+
+### Suggested commands
+
+Press `F4`, type `next` and press `Enter`. Each suggestion explains why it appears. Search by command or reason. Press `Enter` to put the command at your prompt, `Esc` to keep your draft, or `Ctrl-_` after accepting to undo.
+
+- **After an error** zdeck highlights **Suggest next commands** in `F4` when it recognizes a mistake. For example, if `git statsu` fails, you can review `git status`. A failed `cd` offers `ls -a` so you can check directory names.
+- **In a Git repository** the list reflects staged, unstaged and untracked files. Use `F3` for tasks declared by the project.
+- **After a repeated sequence** zdeck can suggest the next step. If you twice followed `cargo check` with `cargo test` successfully here, look for `cargo test` after the next successful check.
+
+Suggestions use a small list of built-in commands. The picker looks at up to 256 recent pairs of commands from this session. It ignores saved history, commands from other directories and arbitrary arguments. It creates no new history file. A separate `Enter` at the prompt runs the command.
 
 ### History filters in `Ctrl-R`
 

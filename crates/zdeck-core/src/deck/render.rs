@@ -135,6 +135,14 @@ impl Deck {
         {
             return None;
         }
+        // Compiler diagnostics already have a direct path to the failing line.
+        if self.last_exit != 101 && self.recovery().is_some() {
+            return Some(if self.hints.output_hint {
+                "F4 help · Alt-O output"
+            } else {
+                "F4 help"
+            });
+        }
         if self.hints.output_hint {
             return Some("Alt-O output");
         }

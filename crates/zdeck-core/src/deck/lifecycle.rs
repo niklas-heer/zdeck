@@ -473,11 +473,12 @@ impl Deck {
                     self.status_segments.clear();
                     self.osc7_seq = None;
                     self.xray.set_task(None);
-                    if self
-                        .overlay
-                        .as_ref()
-                        .is_some_and(|o| o.kind() == crate::OverlayKind::Tasks)
-                    {
+                    if self.overlay.as_ref().is_some_and(|o| {
+                        matches!(
+                            o.kind(),
+                            crate::OverlayKind::Tasks | crate::OverlayKind::Suggestions
+                        )
+                    }) {
                         self.close_overlay(effects, false);
                     }
                 }

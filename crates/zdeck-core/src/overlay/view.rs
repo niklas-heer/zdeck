@@ -57,7 +57,7 @@ impl OverlayState {
             .filter_map(|(offset, &raw)| {
                 let absolute = start.saturating_add(offset);
                 let mut row = self.row_view(raw, absolute == self.selected)?;
-                let text = if self.kind == OverlayKind::Tasks {
+                let text = if matches!(self.kind, OverlayKind::Tasks | OverlayKind::Suggestions) {
                     &self.tasks.get(raw)?.searchable
                 } else {
                     &row.primary
@@ -76,6 +76,10 @@ impl OverlayState {
             empty_hint: if len == 0 {
                 self.empty_hint
                     .clone()
+                    .or_else(|| {
+                        (self.kind == OverlayKind::Suggestions)
+                            .then(|| "No match · Backspace to change the filter".to_owned())
+                    })
                     .or_else(|| self.history_empty_hint())
                     .or_else(|| self.directory_empty_hint())
             } else {
@@ -91,7 +95,9 @@ impl OverlayState {
     fn footer_hint(&self) -> String {
         match self.kind {
             OverlayKind::History => self.history_footer(),
-            OverlayKind::Tasks => String::from("Enter edit · Up/Down navigate · Esc cancel"),
+            OverlayKind::Tasks | OverlayKind::Suggestions => {
+                String::from("Enter edit · Up/Down navigate · Esc cancel")
+            }
             OverlayKind::Directory => String::from("Enter cd · Up/Down navigate · Esc cancel"),
             OverlayKind::Files | OverlayKind::Output if self.marked.is_empty() => {
                 String::from("Enter insert · Tab mark · Esc cancel")
@@ -198,18 +204,20 @@ impl OverlayState {
             OverlayKind::Output => self.output.get(raw).map(|token| {
                 output_row(token, selected, self.marked.contains(token.value.as_str()))
             }),
-            OverlayKind::Tasks => self.tasks.get(raw).map(|row| OverlayRowView {
-                primary: row.display_command.clone(),
-                secondary: row.description.clone(),
-                selected,
-                match_indices: Vec::new(),
-                meta: RowMeta {
-                    label: row.workspace.clone(),
-                    ..RowMeta::default()
-                },
-                marked: false,
-                is_dir: false,
-            }),
+            OverlayKind::Tasks | OverlayKind::Suggestions => {
+                self.tasks.get(raw).map(|row| OverlayRowView {
+                    primary: row.display_command.clone(),
+                    secondary: row.description.clone(),
+                    selected,
+                    match_indices: Vec::new(),
+                    meta: RowMeta {
+                        label: row.workspace.clone(),
+                        ..RowMeta::default()
+                    },
+                    marked: false,
+                    is_dir: false,
+                })
+            }
             OverlayKind::Trust => self.trust.get(raw).map(|row| trust_row(row, selected)),
         }
     }

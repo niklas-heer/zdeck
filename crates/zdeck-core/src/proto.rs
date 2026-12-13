@@ -448,6 +448,8 @@ pub enum Action {
     OpenActionsOverlay,
     /// Browse failures with a fresh history filter.
     OpenFailedHistory,
+    /// Ask for editable commands based on this session and directory.
+    OpenSuggestions,
     /// Prepare a command for a single output token (Ctrl+E in the picker).
     PrepareOutputCommand,
     /// Open the repository plugin trust review overlay (Alt+P).
@@ -1803,6 +1805,8 @@ pub enum OverlayKind {
     Output,
     /// `Alt-T` / `F3` project task picker.
     Tasks,
+    /// On-demand suggestions for the current prompt.
+    Suggestions,
     /// `Alt-P` repository plugin trust review overlay.
     Trust,
 }

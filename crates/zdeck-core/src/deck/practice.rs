@@ -54,6 +54,9 @@ impl Practice {
         if let Some(overlay) = self.deck.overlay() {
             return match overlay.kind() {
                 OverlayKind::Tasks => "Choose mise run test. Enter puts it at the prompt.",
+                OverlayKind::Suggestions => {
+                    "Enter puts the suggestion at the prompt. Ctrl-C clears the line."
+                }
                 OverlayKind::Output => "Ctrl-E prepares an editor command for the selected file.",
                 OverlayKind::History => {
                     "Type @failed to find earlier failures. Enter recalls a command."

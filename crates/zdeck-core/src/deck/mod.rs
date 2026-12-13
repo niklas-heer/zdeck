@@ -30,6 +30,7 @@ mod prompt;
 mod query;
 mod recall;
 mod render;
+mod suggestions;
 mod xray;
 
 use std::collections::VecDeque;

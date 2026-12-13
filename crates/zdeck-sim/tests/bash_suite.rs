@@ -1805,7 +1805,8 @@ fn check_overlay_enter(
     submits: &[&str],
 ) -> Check {
     // An early Enter in the task picker (no row yet) keeps it and the draft.
-    let early_task_enter = kind == OverlayKind::Tasks && world.deck.editor_text() == before.buffer;
+    let early_task_enter = matches!(kind, OverlayKind::Tasks | OverlayKind::Suggestions)
+        && world.deck.editor_text() == before.buffer;
     ensure(
         world.deck.overlay().is_none() || early_task_enter || kind == OverlayKind::Actions,
         "I1",
@@ -1857,7 +1858,10 @@ fn check_overlay_enter(
                 || format!("Themes Enter: commits {commits:?}, submits {submits:?}"),
             )?;
         }
-        OverlayKind::Output | OverlayKind::Trust | OverlayKind::Tasks => {
+        OverlayKind::Output
+        | OverlayKind::Trust
+        | OverlayKind::Tasks
+        | OverlayKind::Suggestions => {
             ensure(submits.is_empty(), "I1", || {
                 format!("{kind:?} Enter submitted {submits:?}")
             })?;

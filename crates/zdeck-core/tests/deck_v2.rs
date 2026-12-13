@@ -1258,3 +1258,89 @@ fn a_successful_retry_keeps_the_failure_and_restored_runs_do_not_feed_suggestion
         }
     }
 }
+
+#[test]
+fn recover_a_typo_without_losing_a_draft_or_submitting() {
+    let mut h = H::boot(base_config());
+    h.typed("gti status");
+    h.stdin(ENTER);
+    h.finish(127, "2000.000000", "2000.300000", "/home/me");
+    assert_eq!(
+        h.deck.view().status.shortcut_hint.as_deref(),
+        Some("F4 help")
+    );
+    h.typed("my draft");
+    h.stdin(b"\x1bOS");
+    assert_eq!(
+        h.deck.overlay().unwrap().selected_key(),
+        Some("Suggest next commands")
+    );
+    let effects = h.stdin(ENTER);
+    assert_eq!(queries(&effects), Vec::new());
+    assert_eq!(submits(&effects), Vec::<String>::new());
+    assert_eq!(h.deck.editor_text(), "my draft");
+    assert_eq!(h.overlay_kind(), Some(OverlayKind::Suggestions));
+    assert_eq!(h.deck.overlay().unwrap().selected_key(), Some("git status"));
+    h.typed("typo");
+    assert_eq!(submits(&h.stdin(ENTER)), Vec::<String>::new());
+    assert_eq!(h.deck.editor_text(), "git status");
+    h.stdin(UNDO);
+    assert_eq!(h.deck.editor_text(), "my draft");
+}
+
+#[test]
+fn suggestions_explain_git_state_and_only_use_successful_local_pairs() {
+    let mut h = H::boot(base_config());
+    for command in ["pwd", "ls", "pwd", "ls", "pwd"] {
+        h.typed(command);
+        h.stdin(ENTER);
+        h.finish(0, "2000.000000", "2000.300000", "/home/me");
+    }
+    h.reply(
+        Generation(500),
+        SourceId::Git,
+        QueryData::GitStatus(Some(zdeck_core::GitStatusInfo {
+            staged: 1,
+            unstaged: 2,
+            ..Default::default()
+        })),
+    );
+    h.stdin(b"\x1bOSnext\r");
+    let rows = h.deck.overlay().unwrap().to_view(8).rows;
+    assert_eq!(rows[0].primary, "ls");
+    assert!(rows[0].secondary.as_ref().unwrap().contains("Often next"));
+    assert_eq!(rows[1].primary, "git diff --staged");
+    assert_eq!(rows[2].primary, "git diff");
+    h.meta("/elsewhere");
+    assert!(h.deck.overlay().is_none());
+    h.stdin(b"\x1bOSnext\r");
+    assert_eq!(h.deck.overlay().unwrap().selected_key(), Some("ls -a"));
+}
+
+#[test]
+fn suggestions_ignore_restored_history_failed_steps_and_arbitrary_arguments() {
+    let mut h = H::with_history(base_config(), &["git status"]);
+    let mut previous = entry("git log");
+    previous.exit_code = Some(0);
+    previous.cwd = Some("/home/me".into());
+    h.deck.restore_history(vec![previous]);
+    for (command, code) in [
+        ("cargo check", 1),
+        ("git diff; echo token", 0),
+        (" git status", 0),
+        ("echo private", 0),
+    ] {
+        h.typed(command);
+        h.stdin(ENTER);
+        h.finish(code, "2000.000000", "2000.300000", "/home/me");
+    }
+    h.stdin(b"\x1bOSnext\r");
+    let rows = h.deck.overlay().unwrap().to_view(8).rows;
+    assert_eq!(
+        rows.iter().map(|r| r.primary.as_str()).collect::<Vec<_>>(),
+        ["ls -a", "pwd"]
+    );
+    h.typed("nothingmatches");
+    assert_eq!(submits(&h.stdin(ENTER)), Vec::<String>::new());
+    assert_eq!(h.overlay_kind(), Some(OverlayKind::Suggestions));
+}

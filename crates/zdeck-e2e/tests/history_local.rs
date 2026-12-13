@@ -123,3 +123,32 @@ fn bash_history_privacy_and_action_picker() {
 fn zsh_history_privacy_and_action_picker() {
     round_trip("zsh");
 }
+
+fn fix_typo(shell: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = boot(shell, dir.path(), "", false);
+    run(&s, "gti() { return 127; }");
+    run(&s, "gti status");
+    s.wait_for_screen_contains("F4 help", T).unwrap();
+    let mark = s.raw_len();
+    s.send_bytes(b"\x1bOS\r").unwrap();
+    s.wait_for_screen_contains("Possible typo", T).unwrap();
+    s.send_bytes(b"\r").unwrap();
+    s.wait_until("corrected command awaiting Enter", T, |s| {
+        s.cursor_after("git status")
+    })
+    .unwrap();
+    assert!(!s.raw_since(mark).windows(7).any(|b| b == b"\x1b]133;C"));
+    s.send_bytes(b"\x15").unwrap();
+    s.wait_for_prompt(T).unwrap();
+    finish(s);
+}
+
+#[test]
+fn bash_review_a_correction_before_running_it() {
+    fix_typo("bash");
+}
+#[test]
+fn zsh_review_a_correction_before_running_it() {
+    fix_typo("zsh");
+}

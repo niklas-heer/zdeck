@@ -88,6 +88,12 @@ const ACTIONS: &[(&str, &str, &str, crate::Action)] = &[
         crate::Action::ToggleInfoPanel,
     ),
     (
+        "Suggest next commands",
+        "This session",
+        "help fix typo recovery workflow suggest here",
+        crate::Action::OpenSuggestions,
+    ),
+    (
         "Review repository plugins",
         "Alt-P",
         "trust morrow",
@@ -468,9 +474,19 @@ impl OverlayState {
         overlay
     }
 
-    pub(crate) fn actions() -> Self {
+    pub(crate) fn actions(recover: bool) -> Self {
         let mut overlay = Self::new(OverlayKind::Actions);
         overlay.refresh();
+        if recover
+            && let Some(index) = overlay.visible.iter().position(|&i| {
+                matches!(
+                    ACTIONS.get(i),
+                    Some((_, _, _, crate::Action::OpenSuggestions))
+                )
+            })
+        {
+            overlay.selected = index;
+        }
         overlay
     }
 
@@ -986,6 +1002,7 @@ impl OverlayState {
             | OverlayKind::Themes
             | OverlayKind::Actions
             | OverlayKind::Tasks
+            | OverlayKind::Suggestions
             | OverlayKind::Trust => {}
         }
         let raw = *self.visible.get(self.selected)?;
@@ -994,7 +1011,7 @@ impl OverlayState {
                 .history
                 .get(raw)
                 .map(|entry| OverlayAccept::ReplaceBuffer(entry.command.clone())),
-            OverlayKind::Tasks => self
+            OverlayKind::Tasks | OverlayKind::Suggestions => self
                 .tasks
                 .get(raw)
                 .map(|row| OverlayAccept::ReplaceBuffer(row.task.command.clone())),
@@ -1061,7 +1078,9 @@ impl OverlayState {
             OverlayKind::Actions => ACTIONS.get(raw).map(|(name, ..)| *name),
             OverlayKind::Themes => self.themes.get(raw).map(|(name, _)| name.as_str()),
             OverlayKind::Output => self.output.get(raw).map(|token| token.value.as_str()),
-            OverlayKind::Tasks => self.tasks.get(raw).map(|row| row.task.command.as_str()),
+            OverlayKind::Tasks | OverlayKind::Suggestions => {
+                self.tasks.get(raw).map(|row| row.task.command.as_str())
+            }
             OverlayKind::Trust => None,
         }
     }
@@ -1074,6 +1093,7 @@ impl OverlayState {
             OverlayKind::Actions
             | OverlayKind::Themes
             | OverlayKind::Tasks
+            | OverlayKind::Suggestions
             | OverlayKind::Output
             | OverlayKind::Trust => OverlayMatcher::new(&self.query),
         }
@@ -1141,7 +1161,7 @@ impl OverlayState {
                 self.themes.iter().map(|(name, _)| name.as_str()),
                 |_, _| Ordering::Equal,
             ),
-            OverlayKind::Tasks => filter::rank(
+            OverlayKind::Tasks | OverlayKind::Suggestions => filter::rank(
                 &mut matcher,
                 self.tasks.iter().map(|row| row.searchable.as_str()),
                 |_, _| Ordering::Equal,

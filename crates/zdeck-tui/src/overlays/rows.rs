@@ -11,7 +11,7 @@ use crate::widgets::row::{RowSpec, paint_row, row_pills};
 
 /// Renders the visible rows, one per line, from the top of `area` down.
 pub(super) fn render_rows(buf: &mut Buffer, area: Rect, overlay: &OverlayView, theme: &Theme) {
-    if overlay.kind == OverlayKind::Tasks {
+    if matches!(overlay.kind, OverlayKind::Tasks | OverlayKind::Suggestions) {
         super::tasks::render_rows(buf, area, &overlay.rows, theme);
         return;
     }
@@ -35,9 +35,11 @@ fn render_row(
     };
     let (lead, text, base) = match overlay.kind {
         // Tasks render through their own column layout; the arm keeps the match exhaustive.
-        OverlayKind::History | OverlayKind::Directory | OverlayKind::Tasks => {
-            (Vec::new(), row.primary.clone(), base)
-        }
+        OverlayKind::History
+        | OverlayKind::Directory
+        | OverlayKind::Actions
+        | OverlayKind::Tasks
+        | OverlayKind::Suggestions => (Vec::new(), row.primary.clone(), base),
         // Audit details stay inline so a narrow drawer never hides them as a dropped pill.
         OverlayKind::Trust => {
             let text = match row.secondary.as_deref() {
@@ -63,7 +65,6 @@ fn render_row(
             };
             (lead, row.primary.clone(), base)
         }
-        OverlayKind::Actions => (Vec::new(), row.primary.clone(), base),
         OverlayKind::Themes => (
             vec![
                 StyledSpan::new(theme.glyph(Glyph::Theme), Role::SelectionAccent),

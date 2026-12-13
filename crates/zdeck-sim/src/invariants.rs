@@ -539,9 +539,12 @@ impl InvariantChecker {
             }
         }
 
-        let picker = before
-            .overlay
-            .filter(|kind| matches!(kind, OverlayKind::Tasks | OverlayKind::Output));
+        let picker = before.overlay.filter(|kind| {
+            matches!(
+                kind,
+                OverlayKind::Tasks | OverlayKind::Suggestions | OverlayKind::Output
+            )
+        });
         let Some(kind) = picker else {
             return Ok(());
         };
@@ -569,8 +572,8 @@ impl InvariantChecker {
             Some(_) => true,
             None => false,
         };
-        if kind == OverlayKind::Tasks
-            && after.overlay != Some(OverlayKind::Tasks)
+        if matches!(kind, OverlayKind::Tasks | OverlayKind::Suggestions)
+            && after.overlay != Some(kind)
             && dismissed_without_accept
         {
             ensure(after.editor == before.editor, "I15", || {
@@ -1078,8 +1081,10 @@ fn check_overlay_enter(
     submits: &[&str],
 ) -> Check {
     // An early Enter in the task picker (no row yet) keeps it open on purpose.
-    let may_stay_open =
-        before.overlay_kind == Some(OverlayKind::Tasks) && before.overlay_replacement.is_none();
+    let may_stay_open = matches!(
+        before.overlay_kind,
+        Some(OverlayKind::Tasks | OverlayKind::Suggestions)
+    ) && before.overlay_replacement.is_none();
     ensure(
         world.deck.overlay().is_none()
             || may_stay_open
@@ -1131,7 +1136,7 @@ fn check_overlay_enter(
                 })?;
             }
         }
-        Some(OverlayKind::Tasks) => {
+        Some(OverlayKind::Tasks | OverlayKind::Suggestions) => {
             ensure(submits.is_empty(), "I15", || {
                 format!("Tasks overlay Enter submitted {submits:?}")
             })?;

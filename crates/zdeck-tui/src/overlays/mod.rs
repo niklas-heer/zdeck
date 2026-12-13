@@ -81,6 +81,7 @@ const fn kind_label(kind: OverlayKind) -> (&'static str, Glyph) {
         OverlayKind::Actions => ("Actions", Glyph::Command),
         OverlayKind::Themes => ("Themes", Glyph::Theme),
         OverlayKind::Output => ("Output", Glyph::Command),
+        OverlayKind::Suggestions => ("Suggested commands", Glyph::Command),
         OverlayKind::Tasks => ("Project tasks", Glyph::Command),
         OverlayKind::Trust => ("Repo Plugins", Glyph::Info),
     }
@@ -152,7 +153,9 @@ fn title_spans(overlay: &OverlayView, width: u16, theme: &Theme) -> Vec<StyledSp
 /// Default key hints per kind, used when the view supplies none.
 const fn default_hint(kind: OverlayKind) -> &'static str {
     match kind {
-        OverlayKind::History | OverlayKind::Tasks => "Enter edit · Up/Down navigate · Esc cancel",
+        OverlayKind::History | OverlayKind::Tasks | OverlayKind::Suggestions => {
+            "Enter edit · Up/Down navigate · Esc cancel"
+        }
         OverlayKind::Directory => "Enter cd · Up/Down navigate · Esc cancel",
         OverlayKind::Files | OverlayKind::Output => "Enter insert · Tab mark · Esc cancel",
         OverlayKind::Actions => "Enter choose · Up/Down navigate · Esc cancel",
@@ -206,6 +209,7 @@ fn render_search(frame: &mut Frame<'_>, area: Rect, overlay: &OverlayView, theme
         | OverlayKind::Themes
         | OverlayKind::Output
         | OverlayKind::Tasks
+        | OverlayKind::Suggestions
         | OverlayKind::Trust => DIRECTORY_PROMPT,
     };
     let prompt_width = text_width(prompt);

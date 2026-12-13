@@ -105,7 +105,11 @@ impl Deck {
         let kind = overlay.kind();
         let accepted = overlay.accept();
         // An early Enter cannot select an unseen task or dismiss a pending search.
-        if matches!(kind, OverlayKind::Tasks | OverlayKind::Actions) && accepted.is_none() {
+        if matches!(
+            kind,
+            OverlayKind::Tasks | OverlayKind::Suggestions | OverlayKind::Actions
+        ) && accepted.is_none()
+        {
             return;
         }
         if kind == OverlayKind::Tasks {
@@ -210,6 +214,7 @@ impl Deck {
             | OverlayKind::Actions
             | OverlayKind::Themes
             | OverlayKind::Output
+            | OverlayKind::Suggestions
             | OverlayKind::Tasks
             | OverlayKind::Trust => {}
         }
@@ -231,6 +236,7 @@ impl Deck {
                 | OverlayKind::Actions
                 | OverlayKind::Themes
                 | OverlayKind::Output
+                | OverlayKind::Suggestions
                 | OverlayKind::Tasks
                 | OverlayKind::Trust
         ) {
@@ -304,6 +310,7 @@ impl Deck {
                 },
             ),
             OverlayKind::Actions
+            | OverlayKind::Suggestions
             | OverlayKind::Themes
             | OverlayKind::Output
             | OverlayKind::Trust => return None,
@@ -328,6 +335,7 @@ impl Deck {
             OverlayKind::Actions
             | OverlayKind::History
             | OverlayKind::Directory
+            | OverlayKind::Suggestions
             | OverlayKind::Tasks => {}
             OverlayKind::Trust => return,
         }
@@ -336,7 +344,11 @@ impl Deck {
         }
         let mut overlay = if kind == OverlayKind::Actions {
             self.hints.actions_discovered = true;
-            OverlayState::actions()
+            OverlayState::actions(self.recovery().is_some())
+        } else if kind == OverlayKind::Suggestions {
+            let mut list = OverlayState::new(kind);
+            list.set_tasks(self.suggestions(), false);
+            list
         } else if kind == OverlayKind::Tasks {
             self.hints.tasks_discovered = true;
             OverlayState::tasks(self.config.task_picker_enabled)
