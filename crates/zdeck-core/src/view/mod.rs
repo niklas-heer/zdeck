@@ -35,7 +35,10 @@ pub fn compute_desired_height(
 ) -> u16 {
     let max_total = size.rows.saturating_sub(1).max(1);
     let clamped_editor = editor_lines.clamp(1, config.max_editor_lines.max(1));
-    let raw = 1u16
+    let raw = config
+        .status_bar
+        .position
+        .rows()
         .saturating_add(clamped_editor)
         .saturating_add(drawer_rows);
     raw.min(max_total)
@@ -47,7 +50,10 @@ pub fn empty_view(mode: Mode, size: Size, config: &DeckConfig) -> ViewModel {
     ViewModel {
         mode,
         size,
-        status: StatusView::default(),
+        status: StatusView {
+            bar: config.status_bar.clone(),
+            ..StatusView::default()
+        },
         editor: EditorView::default(),
         drawer: DrawerView::None,
         desired_height: compute_desired_height(size, 1, 0, config),
@@ -153,8 +159,14 @@ pub fn build_view_model(
     };
     let editor = wrap_editor_view(editor, size.cols, config.max_editor_lines);
     let editor_lines = u16::try_from(editor.lines.len()).unwrap_or(u16::MAX);
-    let desired_height =
+    let mut desired_height =
         compute_desired_height(size, editor_lines, drawer_rows(&drawer, config), config);
+    // Keep an advisory visible even when the ordinary bar is hidden.
+    if status.bar.position == crate::StatusPosition::Hidden && status.risk.is_some() {
+        desired_height = desired_height
+            .saturating_add(1)
+            .min(size.rows.saturating_sub(1).max(1));
+    }
 
     ViewModel {
         mode,

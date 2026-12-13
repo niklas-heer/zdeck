@@ -13,6 +13,9 @@ impl Deck {
     // ------------------------------------------------------------------
 
     pub(super) fn on_query(&mut self, reply: QueryReply, effects: &mut Vec<Effect>) {
+        if reply.source == SourceId::Git && reply.generation < self.git_generation {
+            return;
+        }
         let data = match reply.outcome {
             Ok(data) => data,
             Err(error) => {

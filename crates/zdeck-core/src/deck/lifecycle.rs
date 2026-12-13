@@ -337,9 +337,14 @@ impl Deck {
         if self.git_queried.as_ref() == Some(&key) {
             return;
         }
+        // Git has its own generation floor in the provider pool. Typing
+        // never expires a branch lookup, but changing the prompt does.
+        if self.git_queried.is_some() {
+            self.git_generation = self.git_generation.next();
+        }
         self.git_queried = Some(key);
         effects.push(Effect::StartQuery(QueryRequest {
-            generation: self.generation,
+            generation: self.git_generation,
             source: SourceId::Git,
             kind: QueryKind::GitStatus {
                 cwd: self.last_meta.cwd.clone(),
@@ -409,6 +414,7 @@ impl Deck {
             effects.push(Effect::CancelTimer(TimerId::BOOT_TIMEOUT));
         }
         self.session.awaiting_cursor = false;
+        self.status_segments.clear();
         self.decoder.set_expecting_cursor_report(false);
         let bottom = CursorPos {
             row: self.size.rows.saturating_sub(1),
@@ -452,6 +458,11 @@ impl Deck {
             ShellFrame::State(meta) => {
                 let changed_dir = meta.cwd != self.last_meta.cwd;
                 if changed_dir {
+                    if self.git_queried.take().is_some() {
+                        self.git_generation = self.git_generation.next();
+                    }
+                    self.git = None;
+                    self.status_segments.clear();
                     self.osc7_seq = None;
                     self.xray.set_task(None);
                     if self

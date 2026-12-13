@@ -11,6 +11,34 @@ impl Deck {
     // Rendering
     // ------------------------------------------------------------------
 
+    /// Install host data only at the prompt for which it was sampled. Ticks
+    /// do not advance the editor generation or restart completion.
+    pub fn update_status(
+        &mut self,
+        seq: crate::Seq,
+        cwd: &str,
+        segments: Vec<crate::StatusSegment>,
+        effects: &mut Vec<Effect>,
+    ) {
+        if self.mode() != Mode::Prompt
+            || self.last_meta.seq != seq
+            || self.last_meta.cwd != cwd
+            || self.config.status_bar.position == crate::StatusPosition::Hidden
+            || self.status_segments == segments
+        {
+            return;
+        }
+        self.status_segments = segments;
+        self.view_cache
+            .status
+            .bar
+            .segments
+            .clone_from(&self.status_segments);
+        if self.viewport_height.is_some() {
+            effects.push(Effect::Present(PresentOp::Draw));
+        }
+    }
+
     pub(super) fn max_rows(&self) -> usize {
         usize::from(self.config.max_menu_rows.max(1))
     }
@@ -23,12 +51,17 @@ impl Deck {
 
     /// Rebuilds the view, grows the viewport when needed, and draws.
     pub(super) fn redraw(&mut self, effects: &mut Vec<Effect>) {
+        let before = self.view_cache.status.bar.position;
         self.refresh_view();
         let Some(current) = self.viewport_height else {
             return;
         };
         let desired = self.view_cache.desired_height;
-        if desired > current {
+        // Preserve the classic grow-only viewport. A bottom line must
+        // follow the drawer as it closes, and hidden bars release their row.
+        let top = crate::StatusPosition::Top;
+        let flexible = before != top || self.view_cache.status.bar.position != top;
+        if desired > current || (flexible && desired < current) {
             effects.push(Effect::Present(PresentOp::Grow { height: desired }));
             self.viewport_height = Some(desired);
         }
@@ -60,7 +93,11 @@ impl Deck {
     }
 
     pub(super) fn status_view(&self) -> StatusView {
+        let mut bar = self.config.status_bar.clone();
+        bar.fill_empty_lanes();
+        bar.segments.clone_from(&self.status_segments);
         StatusView {
+            bar,
             cwd: view::shorten_cwd(&self.last_meta.cwd, self.config.home.as_deref()),
             git: self.git.clone(),
             last_exit: self.last_exit,
@@ -111,6 +148,12 @@ impl Deck {
         let max = self.max_rows();
         if let Some(overlay) = &self.overlay {
             let mut view = overlay.to_view(max);
+            if overlay.kind() == crate::OverlayKind::Themes {
+                view.footer_hint = Some(format!(
+                    "Tab bar · {} · Enter apply · Esc revert",
+                    self.config.status_bar.position.name()
+                ));
+            }
             if self.config.xray_preview
                 && let Some(task) = self.highlighted_task()
                 && let Some(hint) = task_footer(&task.script, self.size.cols)

@@ -1064,3 +1064,81 @@ fn task_preview_routing_tracks_plugin_reload_and_recalled_members() {
         ));
     }
 }
+
+#[test]
+fn widget_updates_are_prompt_scoped_and_do_not_disturb_completion_or_drafts() {
+    use zdeck_core::{StatusPosition, StatusSegment};
+    let mut config = base_config();
+    config.status_bar.position = StatusPosition::Bottom;
+    let mut h = H::boot(config);
+    let seq = h.deck.last_meta().seq;
+    h.typed("echo working");
+    let generation = h.deck.generation();
+    let mut effects = Vec::new();
+    let values = vec![StatusSegment {
+        name: "clock".into(),
+        text: "12:01".into(),
+        ..StatusSegment::default()
+    }];
+    h.deck
+        .update_status(seq, "/home/me", values.clone(), &mut effects);
+    assert_eq!(effects.len(), 1);
+    assert_eq!(h.deck.view().status.bar.segments, values);
+    effects.clear();
+    h.deck.update_status(seq, "/home/me", values, &mut effects);
+    h.deck.update_status(seq, "/another", vec![], &mut effects);
+    h.deck
+        .update_status(zdeck_core::Seq(u64::MAX), "/home/me", vec![], &mut effects);
+    assert_eq!(effects, Vec::<Effect>::new());
+    assert_eq!(h.deck.generation(), generation);
+    assert_eq!(h.deck.view().status.bar.segments.len(), 1);
+    h.meta("/new");
+    h.reply(
+        Generation(0),
+        SourceId::Git,
+        QueryData::GitStatus(Some(zdeck_core::GitStatusInfo {
+            branch: "old-project".into(),
+            ..Default::default()
+        })),
+    );
+    assert!(h.deck.view().status.git.is_none());
+    assert_eq!(
+        h.deck.view().status.bar.segments,
+        Vec::<StatusSegment>::new()
+    );
+    h.stdin(ENTER);
+    h.deck.update_status(
+        h.deck.last_meta().seq,
+        "/new",
+        vec![StatusSegment::default()],
+        &mut effects,
+    );
+    assert_eq!(effects, Vec::<Effect>::new());
+}
+
+#[test]
+fn f2_cycles_status_placement_and_esc_reverts_without_changing_the_prompt() {
+    use zdeck_core::StatusPosition::{Both, Bottom, Hidden, Top};
+    let mut h = H::boot(DeckConfig {
+        available_themes: vec![("dark".into(), "demo".into())],
+        active_theme: "dark".into(),
+        ..base_config()
+    });
+    h.typed("echo working");
+    for expected in [Bottom, Both, Hidden, Top] {
+        h.stdin(b"\x1bOQ");
+        h.stdin(b"\t");
+        assert_eq!(h.deck.view().status.bar.position, expected);
+        h.esc();
+        assert_eq!(
+            h.deck.view().status.bar.position,
+            h.deck.config().status_bar.position
+        );
+        assert_ne!(h.deck.config().status_bar.position, expected);
+        h.stdin(b"\x1bOQ\t");
+        assert_eq!(submits(&h.stdin(ENTER)), Vec::<String>::new());
+        assert_eq!(h.deck.view().status.bar.position, expected);
+        assert_eq!(h.deck.view().desired_height, 1 + expected.rows());
+    }
+    assert_eq!(submits(&h.stdin(ENTER)), vec!["echo working"]);
+}

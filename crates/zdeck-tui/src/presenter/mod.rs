@@ -119,7 +119,7 @@ impl Presenter {
         out: &mut dyn Write,
     ) -> io::Result<()> {
         let mut buf = Vec::new();
-        self.clamp_geometry();
+        self.clamp_geometry(&mut buf)?;
         match op {
             PresentOp::Open { height, anchor } => {
                 if let Some(pos) = anchor {
@@ -166,7 +166,7 @@ impl Presenter {
     }
 
     /// Re-fits the open viewport after a terminal resize.
-    fn clamp_geometry(&mut self) {
+    fn clamp_geometry(&mut self, buf: &mut Vec<u8>) -> io::Result<()> {
         let size_changed = self
             .terminal
             .as_ref()
@@ -177,8 +177,12 @@ impl Presenter {
         if let Some(height) = self.viewport_height {
             let height = self.clamp_height(height);
             self.viewport_height = Some(height);
-            self.viewport_top = self.viewport_top.min(self.size.rows.saturating_sub(height));
+            // Clamping the top upward would erase transcript lines above
+            // the old band. Scroll them into history before repainting.
+            let start = self.viewport_top.min(self.size.rows.saturating_sub(1));
+            self.viewport_top = self.reserve(buf, u32::from(start), height)?;
         }
+        Ok(())
     }
 
     /// First free row at or below the cursor anchor (may equal `rows` when off-screen).

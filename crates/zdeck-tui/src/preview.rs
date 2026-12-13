@@ -76,6 +76,7 @@ fn sample_status() -> StatusView {
         is_ssh: false,
         risk: None,
         plugin_badge: None,
+        bar: zdeck_core::StatusBar::default(),
         shortcut_hint: None,
     }
 }

@@ -1562,9 +1562,121 @@ impl StyledLine {
     }
 }
 
+/// Placement inside the prompt viewport. Full-screen applications own the terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatusPosition {
+    /// Above the editor, as in the original layout.
+    #[default]
+    Top,
+    /// Below the editor and any drawer.
+    Bottom,
+    /// Standard top line plus the configured bottom line.
+    Both,
+    /// No persistent status line.
+    Hidden,
+}
+
+impl StatusPosition {
+    /// Configuration spelling.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+            Self::Both => "both",
+            Self::Hidden => "hidden",
+        }
+    }
+    /// Next placement in the F2 picker.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Both,
+            Self::Both => Self::Hidden,
+            Self::Hidden => Self::Top,
+        }
+    }
+    /// Additional rows in the viewport, with one row always left for editing.
+    #[must_use]
+    pub const fn rows(self) -> u16 {
+        match self {
+            Self::Hidden => 0,
+            Self::Both => 2,
+            Self::Top | Self::Bottom => 1,
+        }
+    }
+}
+
+/// A sanitized, single-line widget result from a background worker.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StatusSegment {
+    /// Layout key.
+    pub name: String,
+    /// Plain text, with no terminal escape sequences.
+    pub text: String,
+    /// Semantic theme style.
+    pub style: String,
+    /// Higher priorities survive longer in narrow windows.
+    pub priority: u8,
+    /// Optional decorative glyph.
+    pub icon: String,
+}
+
+/// Layout and cached data for one prompt. Empty lanes select the classic line.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StatusBar {
+    /// Placement in the inline viewport.
+    pub position: StatusPosition,
+    /// Left-aligned widget names.
+    pub left: Vec<String>,
+    /// Centered widget names.
+    pub center: Vec<String>,
+    /// Right-aligned widget names.
+    pub right: Vec<String>,
+    /// Text between widgets.
+    pub separator: String,
+    /// Show decorative glyphs.
+    pub icons: bool,
+    /// Actual hosted shell, independent of the login shell.
+    pub shell: String,
+    /// Cached dynamic values. Missing widgets take no space.
+    pub segments: Vec<StatusSegment>,
+}
+
+impl StatusBar {
+    /// Supply useful defaults for a placement-only configuration. The classic
+    /// top line stays untouched, including in an existing configuration.
+    pub fn fill_empty_lanes(&mut self) {
+        if !(self.left.is_empty() && self.center.is_empty() && self.right.is_empty()) {
+            return;
+        }
+        match self.position {
+            StatusPosition::Top | StatusPosition::Hidden => return,
+            StatusPosition::Bottom => {
+                self.left = vec!["shell".into(), "directory".into(), "git".into()];
+                self.right = vec![
+                    "venv".into(),
+                    "ssh".into(),
+                    "duration".into(),
+                    "jobs".into(),
+                    "clock".into(),
+                ];
+            }
+            StatusPosition::Both => {
+                self.left = vec!["shell".into(), "languages".into()];
+                self.right = vec!["clock".into()];
+            }
+        }
+        self.center = vec!["project".into()];
+    }
+}
+
 /// Render-ready status line data.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StatusView {
+    /// User layout and background widget values.
+    pub bar: StatusBar,
     /// Display working directory (shortened with `~` when applicable).
     pub cwd: String,
     /// Optional Git working tree status.
@@ -1804,6 +1916,8 @@ pub enum UpKeyMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct DeckConfig {
+    /// Status bar layout and host data.
+    pub status_bar: StatusBar,
     /// Handshake timeout before falling back to `Mode::Degraded`.
     pub boot_timeout: Micros,
     /// Lone Escape disambiguation timeout.
@@ -1883,6 +1997,11 @@ impl DeckConfig {
 impl Default for DeckConfig {
     fn default() -> Self {
         Self {
+            status_bar: StatusBar {
+                separator: " · ".into(),
+                icons: true,
+                ..StatusBar::default()
+            },
             boot_timeout: Micros::from_secs(5),
             esc_timeout: Micros::from_millis(25),
             cursor_query_timeout: Micros::from_millis(800),

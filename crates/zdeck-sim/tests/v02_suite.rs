@@ -307,6 +307,45 @@ fn theme_picker_previews_then_commits_or_reverts() {
 }
 
 #[test]
+fn status_positions_preserve_scrollback_and_the_draft_through_drawers_and_resize() {
+    use zdeck_core::StatusPosition::{Both, Bottom, Hidden, Top};
+
+    for seed in [7, 23, 71] {
+        let (mut world, mut checker) = prompt_world(seed);
+        world.stdin(b"keep_this_draft");
+        for position in [Bottom, Both, Hidden, Top] {
+            world.stdin(Key::F2.bytes());
+            world.stdin(b"\t");
+            assert_eq!(world.deck.view().status.bar.position, position);
+            checker.observe(&world).unwrap();
+            checker.check_scrollback(&world).unwrap();
+            world.stdin(b"\r");
+            assert_eq!(world.deck.overlay().map(OverlayState::kind), None);
+            assert_eq!(world.deck.config().status_bar.position, position);
+            checker.observe(&world).unwrap();
+            checker.check_scrollback(&world).unwrap();
+
+            world.stdin(Key::CtrlT.bytes());
+            world.run_until_quiet(Micros::from_secs(1));
+            assert_eq!(
+                world.deck.overlay().map(OverlayState::kind),
+                Some(OverlayKind::Files)
+            );
+            for size in [Size::new(40, 10), Size::new(40, 5), Size::new(80, 24)] {
+                world.resize(size);
+                world.run_until_quiet(Micros::from_secs(1));
+                checker.observe(&world).unwrap();
+                checker.check_scrollback(&world).unwrap();
+                assert_eq!(world.deck.editor_text(), "keep_this_draft");
+                assert!(world.deck.view().desired_height < size.rows);
+            }
+            assert!(world.deck.overlay().is_none());
+        }
+        assert_eq!(submitted(&world), Vec::<String>::new());
+    }
+}
+
+#[test]
 fn recall_enter_submits_exact_visible_text_and_esc_restores_draft() {
     let history = [
         Action::Command("echo alpha_one".into()),

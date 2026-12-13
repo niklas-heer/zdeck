@@ -59,6 +59,11 @@ impl Deck {
             Action::MenuPrev => overlay.select_prev(max),
             Action::MenuPageDown => overlay.page_down(max),
             Action::MenuPageUp => overlay.page_up(max),
+            Action::OverlayToggleMark if overlay.kind() == OverlayKind::Themes => {
+                let position = self.config.status_bar.position;
+                self.bar_before_preview.get_or_insert(position);
+                self.config.status_bar.position = position.next();
+            }
             Action::OverlayToggleMark => {
                 if !overlay.toggle_mark(max) {
                     return;
@@ -187,6 +192,11 @@ impl Deck {
             return;
         };
         self.overlay_empty_hint = None;
+        if let Some(position) = self.bar_before_preview.take()
+            && revert_theme
+        {
+            self.config.status_bar.position = position;
+        }
         match overlay.kind() {
             OverlayKind::Files => effects.push(Effect::CancelSource(SourceId::Files)),
             OverlayKind::Themes if revert_theme => effects.push(Effect::RevertTheme),
