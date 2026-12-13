@@ -244,6 +244,70 @@ fn has_url_userinfo(text: &str) -> bool {
     userinfo.contains(':')
 }
 
+/// Conservative display filter for project scripts and their summaries.
+/// Command namespaces such as `auth::login` and `auth:test` aren't credentials.
+#[must_use]
+pub fn sensitive_script(text: &str) -> bool {
+    if text.contains("-----BEGIN ") {
+        return true;
+    }
+    let mut words = text.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        let field = word.trim_matches(['\'', '"']);
+        if contains_secret(word)
+            || field.split_once("://").is_some_and(|(_, rest)| {
+                rest.split(['/', '?', '#'])
+                    .next()
+                    .is_some_and(|authority| authority.contains('@'))
+            })
+            || field
+                .split_once('=')
+                .is_some_and(|(key, _)| credential_field(key))
+            || field.split_once(':').is_some_and(|(key, _)| {
+                matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "authorization" | "proxy-authorization" | "x-api-key"
+                )
+            })
+            || words.peek().is_some()
+                && (field.eq_ignore_ascii_case("bearer")
+                    || field.starts_with("--") && credential_field(field))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn credential_field(key: &str) -> bool {
+    let key = key
+        .trim_start_matches('-')
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "auth",
+        "authorization",
+        "api_key",
+        "apikey",
+        "credential",
+        "credentials",
+        "private_key",
+        "access_key",
+        "secret_key",
+    ]
+    .iter()
+    .any(|name| {
+        key == *name
+            || key
+                .strip_suffix(name)
+                .is_some_and(|prefix| prefix.ends_with('_'))
+    })
+}
+
 /// Returns whether any credential-shaped token starts at a word boundary in `word`.
 fn contains_secret(word: &str) -> bool {
     let mut prev: Option<char> = None;

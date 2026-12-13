@@ -162,6 +162,7 @@ impl Sim {
         let entries = commands
             .iter()
             .map(|command| ProjectTask {
+                preview: None,
                 command: (*command).to_owned(),
                 description: None,
             })

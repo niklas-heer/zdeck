@@ -288,6 +288,10 @@ const fn default_data(kind: &QueryKind) -> QueryData {
             done: true,
             truncated: false,
         },
+        QueryKind::TaskPreview { .. } => QueryData::TaskPreview {
+            cwd: String::new(),
+            task: None,
+        },
         QueryKind::Preview { .. } => QueryData::Preview(Vec::new()),
         QueryKind::ProjectTasks { .. } => QueryData::ProjectTasks {
             entries: Vec::new(),

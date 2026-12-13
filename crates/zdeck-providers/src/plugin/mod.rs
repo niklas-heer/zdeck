@@ -508,6 +508,17 @@ impl Provider for PluginProvider {
             QueryKind::Complete { context, cwd, .. } => self
                 .complete(context, cwd, cancel)
                 .map(QueryData::Candidates),
+            QueryKind::TaskPreview { cwd, command } => self
+                .builtins
+                .as_ref()
+                .ok_or(QueryError::Unavailable)
+                .and_then(|builtins| {
+                    builtins.preview_task(cwd, command, self.host.as_ref(), cancel)
+                })
+                .map(|task| QueryData::TaskPreview {
+                    cwd: cwd.clone(),
+                    task,
+                }),
             QueryKind::ProjectTasks { cwd } => {
                 self.project_tasks(cwd, cancel)
                     .map(|found| QueryData::ProjectTasks {

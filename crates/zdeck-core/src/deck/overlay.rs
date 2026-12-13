@@ -102,6 +102,9 @@ impl Deck {
         if kind == OverlayKind::Tasks && accepted.is_none() {
             return;
         }
+        if kind == OverlayKind::Tasks {
+            self.xray.set_task(overlay.selected_task().cloned());
+        }
         // Accepting nothing from the theme picker must not leave a preview applied.
         self.close_overlay(effects, accepted.is_none());
         match accepted {

@@ -30,7 +30,8 @@ enum State {
 }
 
 /// Returns whether `ch` is an invisible bidirectional control or zero-width character.
-pub(super) const fn is_invisible(ch: char) -> bool {
+#[must_use]
+pub const fn is_invisible(ch: char) -> bool {
     matches!(
         ch,
         '\u{00AD}'

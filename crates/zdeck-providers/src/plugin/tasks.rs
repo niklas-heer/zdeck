@@ -17,6 +17,8 @@
 //!   a task named `-rf` can never become an option.
 //! - Results are capped at [`MAX_PROJECT_TASKS`] and report truncation.
 
+mod scripts;
+
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -97,12 +99,11 @@ pub struct ProjectTasks {
 
 /// Host view for one built-in that can read only the manifests in the nearest
 /// manifest directory and has no other capability.
-struct ScopedHost<'a> {
-    inner: &'a dyn PluginHost,
-    readable: Vec<&'static str>,
+struct ScopedHost {
+    files: Vec<(&'static str, String)>,
 }
 
-impl PluginHost for ScopedHost<'_> {
+impl PluginHost for ScopedHost {
     fn git_branches(&self, _cwd: &str, _cancel: &CancelToken) -> Result<Vec<String>, HostError> {
         Err(HostError::new(String::from(
             "unavailable during task discovery",
@@ -121,15 +122,14 @@ impl PluginHost for ScopedHost<'_> {
 
     fn read_project_file(
         &self,
-        host_cwd: &str,
+        _host_cwd: &str,
         name: &str,
-        cancel: &CancelToken,
+        _cancel: &CancelToken,
     ) -> Option<String> {
-        if self.readable.contains(&name) {
-            self.inner.read_local_manifest(host_cwd, name, cancel)
-        } else {
-            None
-        }
+        self.files
+            .iter()
+            .find(|(file, _)| *file == name)
+            .map(|(_, text)| text.clone())
     }
 }
 
@@ -148,23 +148,58 @@ impl BuiltinPlugins {
     ) -> Result<ProjectTasks, QueryError> {
         let mut out = ProjectTasks::default();
         let mut seen = BTreeSet::new();
+        let mut groups = Vec::new();
         for source in TASK_SOURCES {
             if cancel.is_cancelled() {
                 return Err(QueryError::Cancelled);
             }
-            let found = self.source_tasks(source, cwd, host, cancel)?;
+            let found = self.source_tasks(source, cwd, host, cancel, None)?;
             out.truncated |= found.truncated;
-            for task in found.entries {
-                if out.entries.len() >= MAX_PROJECT_TASKS {
-                    out.truncated = true;
-                    return Ok(out);
-                }
-                if seen.insert(task.command.clone()) {
-                    out.entries.push(task);
-                }
-            }
+            let mut rows = found.entries;
+            rows.retain(|task| seen.insert(task.command.clone()));
+            groups.push(rows);
         }
+        // Share the cap across sources, giving unused space to larger
+        // groups. Keep the original runner order in the finished picker.
+        let mut remaining = MAX_PROJECT_TASKS;
+        let mut ordered: Vec<_> = groups.iter_mut().collect();
+        ordered.sort_by_key(|group| group.len());
+        let count = ordered.len();
+        for (i, group) in ordered.into_iter().enumerate() {
+            let quota = remaining
+                .checked_div(count.saturating_sub(i))
+                .unwrap_or_default();
+            if group.len() > quota {
+                group.truncate(quota);
+                out.truncated = true;
+            }
+            remaining = remaining.saturating_sub(group.len());
+        }
+        out.entries = groups.into_iter().flatten().collect();
         Ok(out)
+    }
+
+    pub(super) fn preview_task(
+        &self,
+        cwd: &str,
+        command: &str,
+        host: &dyn PluginHost,
+        cancel: &CancelToken,
+    ) -> Result<Option<ProjectTask>, QueryError> {
+        let Some((runner, _)) = command.split_once(' ') else {
+            return Ok(None);
+        };
+        let Some(source) = TASK_SOURCES.iter().find(|s| match s.runner {
+            Runner::PackageScripts => PACKAGE_MANAGERS.contains(&runner),
+            _ => s.words.first() == Some(&runner),
+        }) else {
+            return Ok(None);
+        };
+        let found = self.source_tasks(source, cwd, host, cancel, Some(runner))?;
+        Ok(found
+            .entries
+            .into_iter()
+            .find(|task| task.command == command))
     }
 
     fn source_tasks(
@@ -173,6 +208,7 @@ impl BuiltinPlugins {
         cwd: &str,
         host: &dyn PluginHost,
         cancel: &CancelToken,
+        typed_runner: Option<&str>,
     ) -> Result<ProjectTasks, QueryError> {
         let Some((idx, spec)) = BUILTIN_SPECS
             .iter()
@@ -190,17 +226,38 @@ impl BuiltinPlugins {
         let Some(dir) = Path::new(cwd).ancestors().nth(depth).and_then(Path::to_str) else {
             return Ok(ProjectTasks::default());
         };
-        let scoped = ScopedHost {
-            inner: host,
-            readable,
-        };
+        // Freeze one snapshot for both completion and inspection. Make has
+        // a search order distinct from its list of permitted reads.
+        let mut readable = readable;
+        if source.runner == Runner::Make {
+            readable.sort_by_key(|file| match *file {
+                "GNUmakefile" => 0,
+                "makefile" => 1,
+                _ => 2,
+            });
+        }
+        let files = readable
+            .into_iter()
+            .filter_map(|file| {
+                host.read_local_manifest(dir, file, cancel)
+                    .map(|text| (file, text))
+            })
+            .take(if source.runner == Runner::Mise { 2 } else { 1 })
+            .collect();
+        let scoped = ScopedHost { files };
         let prefix = match source.runner {
             Runner::Mise => String::from("mise run"),
             Runner::Just => String::from("just"),
             Runner::Make if depth == 0 => String::from("make"),
             Runner::Make => format!("make -C {}", vec![".."; depth].join("/")),
             Runner::PackageScripts => {
-                format!("{} run", package_manager(cwd, depth, host, cancel))
+                let Some((_, manifest)) = scoped.files.first() else {
+                    return Ok(ProjectTasks::default());
+                };
+                let runner = typed_runner
+                    .filter(|r| PACKAGE_MANAGERS.contains(r))
+                    .unwrap_or_else(|| package_manager(cwd, depth, manifest, host, cancel));
+                format!("{runner} run")
             }
         };
 
@@ -224,6 +281,7 @@ impl BuiltinPlugins {
             entries: Vec::new(),
             truncated: candidates.len() > MAX_PROJECT_TASKS,
         };
+        let scripts = scripts::Scripts::parse(source.runner, &scoped.files, prefix == "npm run");
         for candidate in candidates.into_iter().take(MAX_PROJECT_TASKS) {
             // `display` holds the raw name; `value` is already escaped for insertion.
             let name = candidate.display;
@@ -233,9 +291,17 @@ impl BuiltinPlugins {
             let Some(quoted) = quote_literal_word(&name) else {
                 continue;
             };
+            let preview = scripts.preview(&name, depth);
+            let description = candidate.description.filter(|text| {
+                !zdeck_core::output::sensitive_script(text)
+                    && !preview
+                        .as_ref()
+                        .is_some_and(|p| p.script.contains(scripts::HIDDEN))
+            });
             out.entries.push(ProjectTask {
                 command: format!("{prefix} {quoted}"),
-                description: candidate.description,
+                preview,
+                description,
             });
         }
         Ok(out)
@@ -280,10 +346,11 @@ fn nearest_manifests(
 /// ancestor `package.json` up to the repository root (never further than
 /// manifest reads may reach, and at most [`MAX_PACKAGE_MANAGER_LOOKUPS`]
 /// directories), because workspaces usually declare the package manager only
-/// at their root. The first declaration decides.
+/// at their root. Prefer a declaration, then the nearest lockfile, then npm.
 fn package_manager(
     cwd: &str,
     depth: usize,
+    manifest: &str,
     host: &dyn PluginHost,
     cancel: &CancelToken,
 ) -> &'static str {
@@ -293,16 +360,23 @@ fn package_manager(
         .skip(depth)
         .take(root_depth.saturating_add(1).saturating_sub(depth))
         .take(MAX_PACKAGE_MANAGER_LOOKUPS);
-    for dir in dirs {
+    let mut lockfile = None;
+    for (index, dir) in dirs.enumerate() {
         if cancel.is_cancelled() {
             break;
         }
         let Some(dir) = dir.to_str() else {
             break;
         };
-        let declared = host
-            .read_local_manifest(dir, "package.json", cancel)
-            .and_then(|src| serde_json::from_str::<Value>(&src).ok())
+        let parent;
+        let text = if index == 0 {
+            Some(manifest)
+        } else {
+            parent = host.read_local_manifest(dir, "package.json", cancel);
+            parent.as_deref()
+        };
+        let declared = text
+            .and_then(|src| serde_json::from_str::<Value>(src).ok())
             .and_then(|doc| doc.get("packageManager").cloned());
         if let Some(declared) = declared {
             return declared
@@ -312,8 +386,11 @@ fn package_manager(
                 .copied()
                 .unwrap_or("npm");
         }
+        lockfile = lockfile.or_else(|| host.lockfile_runner(dir));
     }
-    "npm"
+    lockfile
+        .filter(|runner| PACKAGE_MANAGERS.contains(runner))
+        .unwrap_or("npm")
 }
 
 /// Cursor context completing the first task argument after `words`.

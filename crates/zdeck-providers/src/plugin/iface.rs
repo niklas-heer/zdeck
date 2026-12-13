@@ -56,7 +56,7 @@ pub fn from_morrow_candidates(
         let description = row
             .description
             .map(|desc| sanitize_display(&desc))
-            .filter(|desc| !desc.is_empty());
+            .filter(|desc| !desc.is_empty() && !zdeck_core::output::sensitive_script(desc));
         let kind = match row.kind {
             bindings::Kind::Subcommand => CandidateKind::Subcommand,
             bindings::Kind::Flag => CandidateKind::Flag,
@@ -109,15 +109,8 @@ pub(crate) fn sanitize_display(text: &str) -> String {
 
 const fn is_unsafe_char(ch: char) -> bool {
     ch.is_control()
-        || matches!(
-            ch,
-            '\u{00AD}'
-                | '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{FEFF}'
-        )
+        || zdeck_core::output::is_invisible(ch)
+        || matches!(ch, '\u{2028}' | '\u{2029}' | '\u{2065}')
 }
 
 /// Escapes shell metacharacters with backslashes so an unquoted completion

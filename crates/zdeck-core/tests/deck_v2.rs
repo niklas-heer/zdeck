@@ -823,10 +823,12 @@ fn task_picker_matches_descriptions_and_only_inserts_the_command() {
     let tasks = QueryData::ProjectTasks {
         entries: vec![
             zdeck_core::ProjectTask {
+                preview: None,
                 command: "just serve".into(),
                 description: Some("Start café server".into()),
             },
             zdeck_core::ProjectTask {
+                preview: None,
                 command: "npm run café".into(),
                 description: None,
             },
@@ -906,4 +908,122 @@ fn task_hint_tracks_the_shell_directory_and_retires_after_first_open() {
     assert!(h.deck.overlay().is_none());
     h.feed(status("/elsewhere"));
     assert!(h.deck.view().status.shortcut_hint.is_none());
+}
+
+fn deploy_task() -> zdeck_core::ProjectTask {
+    zdeck_core::ProjectTask {
+        command: "mise run deploy".into(),
+        description: Some("Publish the site".into()),
+        preview: Some(zdeck_core::TaskPreview {
+            source: "mise.toml".into(),
+            hidden_risk: None,
+            script: "echo preparing\nrm -rf /".into(),
+        }),
+    }
+}
+
+#[test]
+fn task_xray_scans_past_the_description_and_only_stages_the_runner() {
+    let mut h = H::boot(DeckConfig {
+        show_info_panel: true,
+        ..base_config()
+    });
+    let generation = queries(&h.stdin(b"\x1bt"))[0].0;
+    h.reply(
+        generation,
+        SourceId::Plugin,
+        QueryData::ProjectTasks {
+            entries: vec![deploy_task()],
+            truncated: false,
+        },
+    );
+    assert_eq!(
+        h.deck.view().status.risk,
+        Some(zdeck_core::RiskSeverity::Danger)
+    );
+    let DrawerView::Overlay(view) = &h.deck.view().drawer else {
+        panic!("no task picker")
+    };
+    assert!(
+        view.footer_hint
+            .as_deref()
+            .unwrap()
+            .contains("echo preparing")
+    );
+    assert_eq!(submits(&h.stdin(ENTER)), Vec::<String>::new());
+    assert_eq!(h.deck.editor_text(), "mise run deploy");
+    let DrawerView::InfoOnly(info) = &h.deck.view().drawer else {
+        panic!("no task info")
+    };
+    assert!(info.title.contains("mise.toml"));
+    assert!(info.summary.contains("rm -rf /"));
+    assert_eq!(info.risk[0].severity, zdeck_core::RiskSeverity::Danger);
+    h.typed("ment");
+    assert_eq!(h.deck.view().status.risk, None);
+    assert_eq!(submits(&h.stdin(ENTER)), ["mise run deployment"]);
+}
+
+#[test]
+fn redacted_tasks_show_the_static_warning_in_the_picker_and_at_the_prompt() {
+    let mut h = H::boot(DeckConfig {
+        show_info_panel: true,
+        ..base_config()
+    });
+    let generation = queries(&h.stdin(b"\x1bt"))[0].0;
+    let mut task = deploy_task();
+    let preview = task.preview.as_mut().unwrap();
+    preview.script = "[sensitive script hidden]".into();
+    preview.hidden_risk = Some(zdeck_core::RiskSeverity::Danger);
+    h.reply(
+        generation,
+        SourceId::Plugin,
+        QueryData::ProjectTasks {
+            entries: vec![task],
+            truncated: false,
+        },
+    );
+    assert_eq!(
+        h.deck.view().status.risk,
+        Some(zdeck_core::RiskSeverity::Danger)
+    );
+    assert_eq!(submits(&h.stdin(ENTER)), Vec::<String>::new());
+    assert_eq!(
+        h.deck.view().status.risk,
+        Some(zdeck_core::RiskSeverity::Danger)
+    );
+    let DrawerView::InfoOnly(info) = &h.deck.view().drawer else {
+        panic!("no task info")
+    };
+    assert_eq!(info.risk[0].title, "Hidden task step");
+}
+
+#[test]
+fn typed_task_xray_matches_command_directory_and_generation_without_blocking_enter() {
+    let mut h = H::boot(DeckConfig {
+        plugins_enabled: true,
+        ..base_config()
+    });
+    h.typed("mise run deploy");
+    let generation = h.deck.generation();
+    let fx = h.feed(Event::Timer(TimerId::COMPLETION_DEBOUNCE));
+    assert!(queries(&fx).iter().any(|(_, _, kind)| matches!(kind,
+        QueryKind::TaskPreview { command, .. } if command == "mise run deploy")));
+    let reply = |cwd: &str| QueryData::TaskPreview {
+        cwd: cwd.into(),
+        task: Some(deploy_task()),
+    };
+    h.reply(generation, SourceId::Plugin, reply("/wrong"));
+    assert_eq!(h.deck.view().status.risk, None);
+    h.reply(generation, SourceId::Plugin, reply("/home/me"));
+    assert_eq!(
+        h.deck.view().status.risk,
+        Some(zdeck_core::RiskSeverity::Danger)
+    );
+    h.meta("/elsewhere");
+    assert_eq!(h.deck.view().status.risk, None);
+    h.stdin(CTRL_U);
+    h.typed("mise run deploy");
+    h.reply(generation, SourceId::Plugin, reply("/elsewhere"));
+    assert_eq!(h.deck.view().status.risk, None);
+    assert_eq!(submits(&h.stdin(ENTER)), ["mise run deploy"]);
 }

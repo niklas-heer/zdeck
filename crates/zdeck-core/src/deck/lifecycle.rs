@@ -453,6 +453,7 @@ impl Deck {
                 let changed_dir = meta.cwd != self.last_meta.cwd;
                 if changed_dir {
                     self.osc7_seq = None;
+                    self.xray.set_task(None);
                     if self
                         .overlay
                         .as_ref()

@@ -35,8 +35,8 @@ Pass `--config <path>` to load a different file for one session.
 | `show_info_panel` | boolean | `true` | `true` or `false` | Show the contextual info panel next to completions at startup (`F1` toggles per session). |
 | `output_capture` | boolean | `true` | `true` or `false` | Capture bounded output of the last foreground command in memory for the `Alt-O` / `Ctrl-O` token picker. |
 | `output_capture_bytes` | integer | `131072` | `4096` to `4194304` | Maximum raw bytes retained in the output capture ring buffer (default 128 KiB). |
-| `guardrails` | boolean | `true` | `true` or `false` | Enable pure advisory X-Ray safety badges (`CAUTION` / `DANGER`) in the info panel and status bar. |
-| `xray_preview` | boolean | `true` | `true` or `false` | Enable live approximate glob previews and shell variable existence checks (`set` / `empty` / `unset`). |
+| `guardrails` | boolean | `true` | `true` or `false` | Show advisory X-Ray warnings for prompt commands and project tasks. Warnings never block Enter. |
+| `xray_preview` | boolean | `true` | `true` or `false` | Show declared task commands, approximate glob matches and shell variable status (`set` / `empty` / `unset`). Turn off `guardrails` separately to hide warnings. |
 | `command_knowledge` | boolean | `true` | `true` or `false` | Enrich command completions and the info panel from disk-cached `apropos`/`whatis` summaries, local `tldr`/`tealdeer` pages, and binary path/script provenance (never executes user binaries). |
 | `max_menu_rows` | integer | `8` | `1` to `30` | Maximum visible completion, recall, or overlay rows. |
 | `max_editor_lines` | integer | `8` | `1` to `24` | Maximum visible editor lines before vertical scrolling. |

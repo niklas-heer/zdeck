@@ -338,6 +338,12 @@ impl OverlayState {
         self.refresh();
     }
 
+    pub(crate) fn selected_task(&self) -> Option<&ProjectTask> {
+        self.tasks
+            .get(*self.visible.get(self.selected)?)
+            .map(|row| &row.task)
+    }
+
     /// The output action applies only to one explicit, unmarked selection.
     pub(crate) fn selected_output(&self) -> Option<&OutputToken> {
         if self.kind != OverlayKind::Output || !self.marked.is_empty() {

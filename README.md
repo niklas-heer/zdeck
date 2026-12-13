@@ -53,7 +53,11 @@ Run `mise run bench-check` to reproduce the microbenchmarks locally with automat
 
 Press **`Alt-T`** or **`F3`** in a project. Search by command or description across mise, just, Make and package scripts. In this repository, try typing `test-e2e`. Press `Esc` to keep your draft or `Enter` to put `mise run test-e2e` at the prompt. Review the command and press `Enter` again to run it.
 
+Highlight a task to preview its first step. At the prompt, Task X-Ray shows the source file and the declared commands. You can also type the exact command the picker would prepare.
+
 If a command fails and prints `src/lib.rs:42:7`, press **`Alt-O`** then **`Ctrl-E`**. The picker focuses the first source location and prepares an editor command such as `vim +42 -- src/lib.rs`. Review it and press `Enter` to open the file.
+
+To find the failed command again, press **`Ctrl-R`** and type `@here @failed`. Add a word like `make` to narrow the results. [History filters](docs/keybindings.md#history-filters-in-ctrl-r) work on commands from the current session even without Atuin.
 
 ### Live command tags, alias expansions, and validity highlighting
 
@@ -121,7 +125,11 @@ Project file reads are strictly read-only, confined between your working directo
   <img src="docs/assets/screenshot-project-tasks.png" alt="zdeck built-in mise completer showing project tasks and descriptions from mise.toml alongside the contextual info panel" width="90%">
 </p>
 
-### Live Command X-Ray and advisory footgun guardrails
+### Live Command X-Ray
+
+X-Ray checks the text of project tasks for the same risky commands it looks for at the prompt. It reads a snapshot of the nearest manifests, including simple local dependencies and npm pre/post scripts. It checks up to 32 tasks and 8 KiB of script text. It hides scripts that look like they contain credentials.
+
+Treat this as a preview. X-Ray cannot see through imports, variable expansion, generated commands or files changed since the scan. Review unfamiliar project files before you run a task, even if you see no warning.
 
 While you type, `zdeck` runs a pure local analyzer over the entire command buffer (expanding aliases and unwrapping `sudo`/`doas`/`env`) and surfaces pre-flight checks in the info panel and status bar:
 

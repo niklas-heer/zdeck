@@ -327,6 +327,33 @@ fn bash_alt_o_ctrl_e_prepares_editor_and_enter_inserts_literally() {
     exercise_output_editor_and_insert(bash());
 }
 
+/// A late line in the recipe changes the advisory badge even when the
+/// description looks harmless. No part of that recipe runs during inspection.
+#[test]
+fn task_xray_shows_the_script_and_retracts_the_warning_after_edits() {
+    let s = boot(
+        Session::builder()
+            .size(100, 26)
+            .file(
+                "proj/Makefile",
+                "## Prepare output\nclean:\n\t@echo preparing\n\t@rm -rf target\n",
+            )
+            .cwd("proj"),
+    );
+    let mark = s.raw_len();
+    s.send_bytes(ALT_T).unwrap();
+    s.wait_for_screen_contains("CAUTION", T).unwrap();
+    s.wait_for_screen_contains("+1 more", T).unwrap();
+    s.send_bytes(ENTER).unwrap();
+    wait_buffer(&s, "❯ make clean");
+    s.wait_for_screen_contains("Task X-Ray", T).unwrap();
+    s.wait_for_screen_contains("rm -rf target", T).unwrap();
+    s.send_bytes(b"er").unwrap();
+    s.wait_for_screen_lacks("CAUTION", T).unwrap();
+    s.wait_for_screen_lacks("Task X-Ray", T).unwrap();
+    assert_not_executed(&s, mark, "inspecting a Make target");
+}
+
 #[test]
 fn bash_history_filters_work_without_an_external_history_database() {
     let s = boot(bash());

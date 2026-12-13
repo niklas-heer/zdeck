@@ -71,7 +71,18 @@ impl Deck {
             jobs: self.last_meta.jobs,
             venv: self.last_meta.venv.clone(),
             is_ssh: self.config.is_ssh,
-            risk: crate::xray::highest_severity(self.xray.risk()),
+            risk: if self.config.guardrails
+                && let Some(task) = self.highlighted_task()
+            {
+                crate::xray::highest_severity(&crate::xray::analyze_risk(
+                    &task.script,
+                    &self.names,
+                    self.git.as_ref(),
+                ))
+                .max(task.hidden_risk)
+            } else {
+                crate::xray::highest_severity(self.xray.risk())
+            },
             plugin_badge: self.plugin_badge(),
             shortcut_hint: self.shortcut_hint().map(str::to_owned),
         }
@@ -100,6 +111,12 @@ impl Deck {
         let max = self.max_rows();
         if let Some(overlay) = &self.overlay {
             let mut view = overlay.to_view(max);
+            if self.config.xray_preview
+                && let Some(task) = self.highlighted_task()
+                && let Some(hint) = task_footer(&task.script, self.size.cols)
+            {
+                view.footer_hint = Some(hint);
+            }
             if let Some(command) = self.output_command() {
                 let tool = command.split_whitespace().next().unwrap_or_default();
                 let action = if tool == "git" { "git show" } else { tool };
@@ -177,4 +194,32 @@ impl Deck {
             }),
         }
     }
+}
+
+/// Show the first declared line and make additional steps visible even on a
+/// narrow terminal. Leave room for the drawer border and surrounding padding.
+fn task_footer(script: &str, cols: u16) -> Option<String> {
+    use unicode_width::UnicodeWidthStr;
+    let mut lines = script.lines();
+    let first = lines.next()?;
+    let count = lines.count();
+    let suffix = if count == 0 {
+        String::new()
+    } else {
+        format!("  +{count} more")
+    };
+    let width = usize::from(cols.saturating_sub(6)).saturating_sub(suffix.width());
+    if width < 26 {
+        return None;
+    }
+    let mut hint = format!("Enter edit · {first}");
+    if hint.width() > width {
+        hint = hint.chars().take(width).collect();
+        while hint.width() >= width {
+            hint.pop();
+        }
+        hint.push('…');
+    }
+    hint.push_str(&suffix);
+    Some(hint)
 }

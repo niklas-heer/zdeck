@@ -6,7 +6,7 @@ use crate::proto::{
     Effect, Generation, GlobPreview, InfoView, Mode, QueryKind, QueryRequest, RiskDiagnostic,
     ShellRequest, SourceId, VarPreview,
 };
-use crate::xray;
+use crate::{OverlayKind, ProjectTask, TaskPreview, xray};
 
 /// Title of an info panel synthesized only to carry X-Ray content.
 pub const XRAY_TITLE: &str = "X-Ray";
@@ -14,6 +14,8 @@ pub const XRAY_TITLE: &str = "X-Ray";
 /// X-Ray state owned by [`Deck`].
 #[derive(Debug, Clone, Default)]
 pub(super) struct XRayState {
+    /// Only valid for the exact command and directory it describes.
+    task: Option<ProjectTask>,
     /// Buffer and Git branch the cached diagnostics were computed for.
     risk_key: Option<(String, Option<String>)>,
     /// Cached advisory diagnostics for the current buffer.
@@ -33,8 +35,14 @@ pub(super) struct XRayState {
 }
 
 impl XRayState {
+    pub(super) fn set_task(&mut self, task: Option<ProjectTask>) {
+        self.task = task;
+        self.invalidate_risk();
+    }
+
     /// Forgets previews, which go stale once a command runs.
     pub(super) fn clear_previews(&mut self) {
+        self.set_task(None);
         self.globs.clear();
         self.globs_answered = None;
         self.globs_pending = None;
@@ -57,6 +65,14 @@ impl XRayState {
 impl Deck {
     /// Recomputes risk diagnostics when the buffer or Git branch changed.
     pub(super) fn refresh_risk(&mut self) {
+        if self
+            .xray
+            .task
+            .as_ref()
+            .is_some_and(|t| t.command != self.editor.text().trim_end())
+        {
+            self.xray.set_task(None);
+        }
         if !self.config.guardrails {
             self.xray.risk.clear();
             self.xray.risk_key = None;
@@ -73,11 +89,73 @@ impl Deck {
             return;
         }
         self.xray.risk = xray::analyze_risk(text, &self.names, self.git.as_ref());
+        if let Some(preview) = self.task_preview() {
+            let mut diagnostics =
+                xray::analyze_risk(&preview.script, &self.names, self.git.as_ref());
+            if let Some(severity) = preview.hidden_risk {
+                diagnostics.push(RiskDiagnostic {
+                    severity,
+                    title: "Hidden task step".into(),
+                    reason: "A hidden step contains a risky command. Review the project file."
+                        .into(),
+                });
+            }
+            self.xray.risk.extend(diagnostics);
+            self.xray
+                .risk
+                .sort_by_key(|r| std::cmp::Reverse(r.severity));
+            self.xray.risk.truncate(xray::MAX_DIAGNOSTICS);
+        }
         self.xray.risk_key = Some((text.to_owned(), branch.map(str::to_owned)));
+    }
+
+    fn task_preview(&self) -> Option<&TaskPreview> {
+        self.xray.task.as_ref()?.preview.as_ref()
+    }
+
+    /// Inspect only exact runner invocations. The worker matches against the
+    /// same quoted commands as the picker, never shell-evaluated arguments.
+    fn request_task_preview(&self, effects: &mut Vec<Effect>) {
+        if !self.config.task_picker_enabled
+            || !self.config.plugins_enabled
+            || !(self.config.guardrails || self.config.xray_preview)
+            || self.task_preview().is_some()
+        {
+            return;
+        }
+        let command = self.editor.text().trim_end();
+        let Some((runner, args)) = command.split_once(' ') else {
+            return;
+        };
+        let relevant = match runner {
+            "just" | "make" => !args.is_empty(),
+            "mise" | "npm" | "yarn" | "bun" | "pnpm" => args.starts_with("run "),
+            _ => false,
+        };
+        if relevant && command.len() <= 1024 && !command.contains(['\n', '\r']) {
+            effects.push(Effect::StartQuery(QueryRequest {
+                generation: self.generation,
+                source: SourceId::Plugin,
+                kind: QueryKind::TaskPreview {
+                    cwd: self.last_meta.cwd.clone(),
+                    command: command.to_owned(),
+                },
+            }));
+        }
+    }
+
+    /// Snapshot of the highlighted task. The prompt draft underneath stays intact.
+    pub(super) fn highlighted_task(&self) -> Option<&TaskPreview> {
+        let picker = self.overlay.as_ref()?;
+        if picker.kind() != OverlayKind::Tasks {
+            return None;
+        }
+        picker.selected_task()?.preview.as_ref()
     }
 
     /// Issues glob and variable previews for the current buffer after the debounce.
     pub(super) fn start_xray_preview(&mut self, effects: &mut Vec<Effect>) {
+        self.request_task_preview(effects);
         if !self.config.xray_preview {
             return;
         }
@@ -186,6 +264,16 @@ impl Deck {
         } else {
             (Vec::new(), Vec::new())
         };
+        if self.config.xray_preview
+            && let Some(preview) = self.task_preview()
+        {
+            return Some(InfoView {
+                title: format!("Task X-Ray · {}", preview.source),
+                summary: preview.script.lines().collect::<Vec<_>>().join("  →  "),
+                risk,
+                ..InfoView::default()
+            });
+        }
         if risk.is_empty() && globs.is_empty() && vars.is_empty() {
             return base;
         }

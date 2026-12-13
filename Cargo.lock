@@ -890,6 +890,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "toml",
  "zdeck-core",
 ]
 

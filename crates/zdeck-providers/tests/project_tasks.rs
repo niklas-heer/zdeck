@@ -64,11 +64,11 @@ fn commands(found: &ProjectTasks) -> Vec<&str> {
         .collect()
 }
 
-fn task(command: &str, description: Option<&str>) -> ProjectTask {
-    ProjectTask {
-        command: command.to_owned(),
-        description: description.map(str::to_owned),
-    }
+fn rows(tasks: &[ProjectTask]) -> Vec<(&str, Option<&str>)> {
+    tasks
+        .iter()
+        .map(|t| (t.command.as_str(), t.description.as_deref()))
+        .collect()
 }
 
 const MISE_TOML: &str = r#"
@@ -107,17 +107,17 @@ fn lists_every_runner_in_order_with_literal_quoting() {
     let found = tasks_in(&builtin_provider(), root.path());
     assert!(!found.truncated);
     assert_eq!(
-        found.entries,
+        rows(&found.entries),
         vec![
-            task("mise run build:release", Some("cargo build --release")),
-            task("mise run fmt", Some("Check formatting")),
-            task("just build", Some("Build the project")),
-            task("just test", None),
-            task("make all", Some("Build everything")),
-            task("make build", Some("Compile")),
-            task("npm run lint", Some("eslint .")),
-            task("npm run 'build; rm -rf ~'", Some("echo gotcha")),
-            task("npm run '$(touch pwned)'", Some("echo nope")),
+            ("mise run build:release", Some("cargo build --release")),
+            ("mise run fmt", Some("Check formatting")),
+            ("just build", Some("Build the project")),
+            ("just test", None),
+            ("make all", Some("Build everything")),
+            ("make build", Some("Compile")),
+            ("npm run lint", Some("eslint .")),
+            ("npm run 'build; rm -rf ~'", Some("echo gotcha")),
+            ("npm run '$(touch pwned)'", Some("echo nope")),
         ]
     );
 }
@@ -170,6 +170,29 @@ fn package_manager_field_is_allowlisted_with_npm_fallback() {
             "{declared}"
         );
     }
+}
+
+#[test]
+fn package_lockfiles_are_optional_confined_hints_and_declarations_win() {
+    let root = repo();
+    let dir = root.path().join("pkg");
+    write(&dir, "package.json", r#"{"scripts":{"test":"echo ok"}}"#);
+    let provider = builtin_provider();
+    let tasks = || tasks_in(&provider, &dir);
+    write(root.path(), "pnpm-lock.yaml", &"x".repeat(150_000));
+    assert_eq!(commands(&tasks()), ["pnpm run test"]);
+    std::os::unix::fs::symlink(dir.join("package.json"), dir.join("yarn.lock")).expect("link");
+    assert_eq!(commands(&tasks()), ["pnpm run test"]);
+    write(&dir, "bun.lockb", "binary");
+    assert_eq!(commands(&tasks()), ["bun run test"]);
+    write(&dir, "package-lock.json", "{}");
+    assert_eq!(commands(&tasks()), ["npm run test"]);
+    write(
+        root.path(),
+        "package.json",
+        r#"{"packageManager":"yarn@4"}"#,
+    );
+    assert_eq!(commands(&tasks()), ["yarn run test"]);
 }
 
 #[test]
@@ -313,7 +336,9 @@ fn cancellation_is_reported() {
 fn results_are_bounded_and_report_truncation() {
     let root = repo();
     let mut scripts = String::new();
+    let mut make = String::new();
     for idx in 0..MAX_PROJECT_TASKS + 40 {
+        writeln!(make, "target{idx}:").expect("format");
         if idx > 0 {
             scripts.push(',');
         }
@@ -325,9 +350,12 @@ fn results_are_bounded_and_report_truncation() {
         &format!(r#"{{"scripts": {{{scripts}}}}}"#),
     );
     write(root.path(), "justfile", JUSTFILE);
+    write(root.path(), "Makefile", &make);
 
     let found = tasks_in(&builtin_provider(), root.path());
     assert!(found.truncated);
+    assert!(found.entries.iter().any(|t| t.command == "make target0"));
+    assert!(found.entries.iter().any(|t| t.command == "npm run s0"));
     assert_eq!(found.entries.len(), MAX_PROJECT_TASKS);
     assert_eq!(
         found.entries.first().map(|t| t.command.as_str()),
@@ -382,10 +410,10 @@ fn provider_run_answers_project_tasks_queries() {
     };
     assert!(!truncated);
     assert_eq!(
-        entries,
+        rows(&entries),
         vec![
-            task("just build", Some("Build the project")),
-            task("just test", None)
+            ("just build", Some("Build the project")),
+            ("just test", None)
         ]
     );
 }
@@ -405,4 +433,163 @@ fn task_hint_respects_file_boundaries_and_discovery_pins_the_directory() {
     assert!(host.read_local_manifest(cwd, "Makefile", &cancel).is_none());
     symlink(root.path().join("Makefile"), subdir.join("Makefile")).expect("symlink");
     assert!(!has_task_manifest(cwd, &host));
+}
+
+#[test]
+fn previews_include_literal_steps_and_local_dependencies_without_expansion() {
+    let root = repo();
+    write(
+        root.path(),
+        "mise.toml",
+        r#"
+[tasks.build]
+run = "cargo build"
+depends = ["verify"]
+[tasks.verify]
+depends = ["build"]
+run = ["echo ready", "git reset --hard"]
+description = "Check everything"
+"#,
+    );
+    write(
+        root.path(),
+        "justfile",
+        "test: build\n    @echo {{name}}\nbuild:\n    cargo build\n",
+    );
+    write(
+        root.path(),
+        "Makefile",
+        "check: setup\n\t@echo $(NAME)\nsetup: ; echo preparing\n",
+    );
+    write(
+        root.path(),
+        "package.json",
+        r#"{"scripts":{"prelint":"echo checking","lint":"eslint .","postlint":"echo done"}}"#,
+    );
+    let tasks = tasks_in(&builtin_provider(), root.path());
+    for (command, source, expected) in [
+        (
+            "mise run verify",
+            "mise.toml",
+            "cargo build\necho ready\ngit reset --hard",
+        ),
+        ("just test", "justfile", "cargo build\necho {{name}}"),
+        ("make check", "Makefile", "echo preparing\necho $(NAME)"),
+        (
+            "npm run lint",
+            "package.json",
+            "echo checking\neslint .\necho done",
+        ),
+    ] {
+        let task = tasks
+            .entries
+            .iter()
+            .find(|t| t.command == command)
+            .expect("task");
+        let preview = task.preview.as_ref().expect("preview");
+        assert_eq!(preview.source, source);
+        assert_eq!(preview.script, expected, "{command}");
+    }
+}
+
+#[test]
+fn credentials_never_reach_the_task_picker_or_preview() {
+    let root = repo();
+    write(
+        root.path(),
+        "package.json",
+        r#"{"scripts":{
+        "build":"TOKEN=sample_canary echo ok",
+        "push":"curl -H \"Authorization: Bearer sample_canary\" https://example.test",
+        "fetch":"curl https://name:sample_canary@example.test",
+        "check":"tool --password sample_canary",
+        "hidden":"TO\u200bKEN=sample_canary echo ok",
+        "userinfo":"curl https://sample_canary@example.test"
+    }}"#,
+    );
+    let tasks = tasks_in(&builtin_provider(), root.path());
+    assert_eq!(tasks.entries.len(), 6);
+    assert!(!format!("{tasks:?}").contains("sample_canary"));
+}
+
+#[test]
+fn hidden_steps_keep_their_warning_for_each_explicit_package_runner() {
+    let root = repo();
+    write(
+        root.path(),
+        "package.json",
+        r#"{"packageManager":"pnpm@9","scripts":{
+        "clean":"TOKEN=sample_canary rm -rf /",
+        "test":"cargo test auth::login && npm run auth:test",
+        "docs":"echo Author: alice tokenizer: input --author alice"
+    }}"#,
+    );
+    let provider = builtin_provider();
+    let tasks = tasks_in(&provider, root.path());
+    for name in ["test", "docs"] {
+        let row = tasks
+            .entries
+            .iter()
+            .find(|t| t.command == format!("pnpm run {name}"))
+            .expect("task");
+        assert!(row.description.is_some());
+        assert!(
+            !row.preview
+                .as_ref()
+                .expect("preview")
+                .script
+                .contains("hidden")
+        );
+    }
+    for runner in ["npm", "pnpm", "bun", "yarn"] {
+        let command = format!("{runner} run clean");
+        let request = QueryRequest {
+            generation: Generation(13),
+            source: SourceId::Plugin,
+            kind: QueryKind::TaskPreview {
+                cwd: path_str(root.path()).into(),
+                command: command.clone(),
+            },
+        };
+        let reply = provider.run(&request, &CancelToken::new());
+        assert!(!format!("{reply:?}").contains("sample_canary"));
+        let Ok(QueryData::TaskPreview {
+            task: Some(task), ..
+        }) = reply.outcome
+        else {
+            panic!("missing preview for {command}")
+        };
+        assert_eq!(task.command, command);
+        assert_eq!(
+            task.preview.expect("preview").hidden_risk,
+            Some(zdeck_core::RiskSeverity::Danger)
+        );
+    }
+}
+
+#[test]
+fn typed_lookup_only_matches_a_canonical_task_in_this_project() {
+    let root = repo();
+    write(root.path(), "justfile", JUSTFILE);
+    let provider = builtin_provider();
+    for command in [
+        "just build",
+        "just -f other build",
+        "just build && echo extra",
+        "just bu",
+    ] {
+        let request = QueryRequest {
+            generation: Generation(13),
+            source: SourceId::Plugin,
+            kind: QueryKind::TaskPreview {
+                cwd: path_str(root.path()).into(),
+                command: command.into(),
+            },
+        };
+        let reply = provider.run(&request, &CancelToken::new());
+        let Ok(QueryData::TaskPreview { task, .. }) = reply.outcome else {
+            panic!("unexpected reply")
+        };
+        assert_eq!(task.is_some(), command == "just build");
+    }
 }

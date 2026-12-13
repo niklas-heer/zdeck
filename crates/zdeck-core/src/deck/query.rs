@@ -70,6 +70,17 @@ impl Deck {
                 }
                 self.redraw(effects);
             }
+            QueryData::TaskPreview { cwd, task } => {
+                if reply.source == SourceId::Plugin
+                    && self.overlay.is_none()
+                    && cwd == self.last_meta.cwd
+                    && let Some(task) = task
+                    && task.command == self.editor.text().trim_end()
+                {
+                    self.xray.set_task(Some(task));
+                    self.redraw(effects);
+                }
+            }
             QueryData::ProjectTasks { entries, truncated } => {
                 if reply.source == SourceId::Plugin
                     && let Some(overlay) = self.loading_tasks()
@@ -89,24 +100,34 @@ impl Deck {
                 }
             }
             QueryData::CommandInfo(data) => {
-                let key = self
-                    .info_query
-                    .as_ref()
-                    .filter(|(generation, _)| *generation == reply.generation)
-                    .map(|(_, key)| key.clone());
-                let entry = key.zip(data);
-                if reply.source == SourceId::CommandKnowledge {
-                    self.knowledge_info = entry;
-                } else {
-                    self.carapace_info = entry;
-                }
-                self.redraw(effects);
+                self.on_command_info(reply.source, reply.generation, data, effects);
             }
             QueryData::Preview(previews) => {
                 self.on_glob_previews(reply.generation, previews, effects);
             }
             QueryData::GitStatus(_) | QueryData::Files { .. } => {}
         }
+    }
+
+    fn on_command_info(
+        &mut self,
+        source: SourceId,
+        generation: Generation,
+        data: Option<crate::CommandInfoData>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let key = self
+            .info_query
+            .as_ref()
+            .filter(|(asked, _)| *asked == generation)
+            .map(|(_, key)| key.clone());
+        let entry = key.zip(data);
+        if source == SourceId::CommandKnowledge {
+            self.knowledge_info = entry;
+        } else {
+            self.carapace_info = entry;
+        }
+        self.redraw(effects);
     }
 
     fn loading_tasks(&mut self) -> Option<&mut OverlayState> {

@@ -134,6 +134,12 @@ pub trait PluginHost: Send + Sync {
         self.read_project_file(host_cwd, name, cancel).map(|_| 0)
     }
 
+    /// Detect a package manager from local lockfile names only. This is
+    /// host-side routing metadata, never a new Morrow read capability.
+    fn lockfile_runner(&self, _dir: &str) -> Option<&'static str> {
+        None
+    }
+
     /// Number of ancestor directories above `host_cwd` that project file
     /// lookups may reach (`0` when only `host_cwd` is searched, for example
     /// outside a repository).
@@ -383,6 +389,28 @@ impl PluginHost for SystemPluginHost {
 
     fn read_local_manifest(&self, dir: &str, name: &str, cancel: &CancelToken) -> Option<String> {
         super::fs_safe::read_local_manifest(&self.project_files, dir, name, cancel)
+    }
+
+    fn lockfile_runner(&self, dir: &str) -> Option<&'static str> {
+        use super::fs_safe::{Probe, open_confined_regular, open_dir};
+        let base = open_dir(std::path::Path::new(dir))?;
+        let mut found = None;
+        for (file, runner) in [
+            ("package-lock.json", "npm"),
+            ("npm-shrinkwrap.json", "npm"),
+            ("pnpm-lock.yaml", "pnpm"),
+            ("yarn.lock", "yarn"),
+            ("bun.lock", "bun"),
+            ("bun.lockb", "bun"),
+        ] {
+            if matches!(open_confined_regular(&base, &[file]), Probe::Found(_)) {
+                if found.is_some_and(|prior| prior != runner) {
+                    return Some("npm");
+                }
+                found = Some(runner);
+            }
+        }
+        found
     }
 
     fn project_root_depth(&self, host_cwd: &str) -> usize {

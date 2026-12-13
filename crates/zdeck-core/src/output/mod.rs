@@ -26,7 +26,8 @@ use std::collections::VecDeque;
 use crate::proto::OutputToken;
 
 pub use action::action_command;
-pub use token::scan_output;
+pub use render::is_invisible;
+pub use token::{scan_output, sensitive_script};
 
 /// Default number of raw output bytes retained for the last command (128 KiB).
 pub const DEFAULT_CAPTURE_BYTES: usize = 131_072;

@@ -687,6 +687,13 @@ impl Providers {
             )],
             QueryKind::GitStatus { .. } => vec![(Micros(0), QueryData::GitStatus(None))],
             QueryKind::CommandInfo { .. } => vec![(Micros(0), QueryData::CommandInfo(None))],
+            QueryKind::TaskPreview { cwd, .. } => vec![(
+                Micros(0),
+                QueryData::TaskPreview {
+                    cwd: cwd.clone(),
+                    task: None,
+                },
+            )],
             QueryKind::Preview { .. } => vec![(Micros(0), QueryData::Preview(Vec::new()))],
         };
         let generation = request.generation;

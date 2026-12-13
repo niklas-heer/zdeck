@@ -993,6 +993,8 @@ pub enum QueryKind {
         /// Active flag under cursor, if any.
         flag: Option<String>,
     },
+    /// Look up the literal script behind a typed task on a provider worker.
+    TaskPreview { cwd: String, command: String },
     /// Discover tasks once for the current project without invoking task runners.
     ProjectTasks {
         /// Shell working directory at the time the picker opened.
@@ -1040,6 +1042,11 @@ pub enum QueryData {
     GitStatus(Option<GitStatusInfo>),
     /// Contextual info panel content.
     CommandInfo(Option<CommandInfoData>),
+    /// Exact match for the current command and directory, if available.
+    TaskPreview {
+        cwd: String,
+        task: Option<ProjectTask>,
+    },
     /// Commands from the built-in project task completers.
     ProjectTasks {
         /// Commands and descriptions in discovery order.
@@ -1065,8 +1072,21 @@ pub enum QueryData {
 pub struct ProjectTask {
     /// Full command with a literal, shell-quoted task name.
     pub command: String,
+    /// Literal script for static inspection only. Never inserted or executed.
+    pub preview: Option<TaskPreview>,
     /// Display-only text from the manifest.
     pub description: Option<String>,
+}
+
+/// Bounded, display-safe snapshot from the same manifest as the task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskPreview {
+    /// Confined project filename, relative to the shell directory.
+    pub source: String,
+    /// Highest static warning on hidden steps. Never contains script text.
+    pub hidden_risk: Option<RiskSeverity>,
+    /// Literal commands before any runner-specific expansion.
+    pub script: String,
 }
 
 /// Kind of token extracted from the last foreground command's output (`Alt-O`).
