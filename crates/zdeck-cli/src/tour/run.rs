@@ -20,7 +20,7 @@ use zdeck_tui::Theme;
 use zdeck_tui::backend::DeckBackend;
 
 use super::view;
-use crate::config::{FileConfig, ThemeEnv};
+use crate::config::FileConfig;
 
 /// Enter the alternate screen, hide the cursor, and enable bracketed paste.
 const ENTER_SCREEN: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[2J";
@@ -108,8 +108,9 @@ fn farewell(ending: &Ending) -> String {
 
 fn run_interactive() -> io::Result<Ending> {
     let (file_config, _) = FileConfig::load_default();
-    let theme = file_config.session_theme(ThemeEnv::detect(file_config.nerd_font_icons()));
-    let mut tour = Tour::new(&editor_from_env());
+    let theme = file_config.session_theme(crate::terminal::theme_env(file_config.icons));
+    let editor = crate::editor::resolve_editor();
+    let mut tour = Tour::new(editor.command_name().unwrap_or_default());
 
     let (tx, rx) = mpsc::channel::<Msg>();
     let guard = TerminalGuard::enter_raw_mode()?;
@@ -129,16 +130,6 @@ fn run_interactive() -> io::Result<Ending> {
         total,
         practiced: tour.practiced().len(),
     })
-}
-
-/// `VISUAL`, then `EDITOR`, as zdeck reads them for `Ctrl-E`.
-fn editor_from_env() -> String {
-    ["VISUAL", "EDITOR"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .map(|value| value.to_string_lossy().into_owned())
-        .find(|value| !value.trim().is_empty())
-        .unwrap_or_default()
 }
 
 /// Reads input, updates the tour, and redraws until it exits.

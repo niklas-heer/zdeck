@@ -184,6 +184,20 @@ impl Deck {
                 } else {
                     format!("Enter insert · Ctrl-E {action} · Tab mark · Esc cancel")
                 });
+            } else if overlay.kind() == crate::OverlayKind::Output
+                && self.config.output_editor.is_empty()
+                && overlay.selected_output().is_some_and(|token| {
+                    matches!(
+                        token.kind,
+                        crate::OutputTokenKind::Location | crate::OutputTokenKind::Path
+                    )
+                })
+            {
+                view.footer_hint = Some(if self.size.cols < 64 {
+                    "Enter insert · no editor (set $EDITOR)".to_owned()
+                } else {
+                    "Enter insert · no editor found (set $EDITOR) · Esc cancel".to_owned()
+                });
             }
             if view.empty_hint.is_none() {
                 view.empty_hint.clone_from(&self.overlay_empty_hint);

@@ -25,7 +25,7 @@ use std::collections::VecDeque;
 
 use crate::proto::OutputToken;
 
-pub use action::action_command;
+pub use action::{SUPPORTED_EDITORS, action_command, canonical_editor_name};
 pub use render::is_invisible;
 pub use token::{scan_output, sensitive_script};
 

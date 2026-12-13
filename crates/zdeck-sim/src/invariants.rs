@@ -916,7 +916,18 @@ impl InvariantChecker {
         })?;
         let editor = world.deck.editor_text();
         let marked = world.deck.overlay().is_some_and(|o| !o.marked().is_empty());
-        if let Some((path, line)) = before.output_location.as_deref().and_then(split_location) {
+        if before.output_location.is_some()
+            && zdeck_core::output::canonical_editor_name(&world.deck.config().output_editor)
+                .is_none()
+        {
+            ensure(
+                editor == before.buffer && world.deck.overlay().is_some(),
+                "I15",
+                || "Unsupported editor changed the draft or dismissed output".into(),
+            )?;
+        } else if let Some((path, line)) =
+            before.output_location.as_deref().and_then(split_location)
+        {
             ensure(
                 world.deck.overlay().is_none()
                     && editor != before.buffer

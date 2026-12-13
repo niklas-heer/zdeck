@@ -227,12 +227,16 @@ impl Screen for Wizard<'_> {
             Action::Stay => return false,
             Action::Practice => {
                 let values = self.model.values();
-                self.practice = Some(Box::new(Practice::new(
-                    size,
-                    super::view::sample_bar(values, theme),
-                    values.up_key.to_mode(),
-                    values.show_info_panel,
-                )));
+                let editor = crate::editor::resolve_editor();
+                self.practice = Some(Box::new(
+                    Practice::new(
+                        size,
+                        super::view::sample_bar(values, theme),
+                        values.up_key.to_mode(),
+                        values.show_info_panel,
+                    )
+                    .with_editor(editor.command_name().unwrap_or_default()),
+                ));
                 return false;
             }
             Action::Change(forward) => {

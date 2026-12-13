@@ -35,6 +35,16 @@ impl Practice {
         }
     }
 
+    /// Overrides the resolved editor basename used by `Alt-O` + `Ctrl-E`.
+    ///
+    /// Pass `""` when no supported editor is installed on `PATH`.
+    #[must_use]
+    pub fn with_editor(mut self, editor: impl Into<String>) -> Self {
+        self.deck.config.output_editor = editor.into();
+        self.deck.refresh_view();
+        self
+    }
+
     /// The prompt uses the same responsive layout as a live session.
     pub fn resize(&mut self, size: Size) {
         if self.deck.size() != size {
@@ -57,7 +67,13 @@ impl Practice {
                 OverlayKind::Suggestions => {
                     "Enter puts the suggestion at the prompt. Ctrl-C clears the line."
                 }
-                OverlayKind::Output => "Ctrl-E prepares an editor command for the selected file.",
+                OverlayKind::Output => {
+                    if self.deck.config.output_editor.is_empty() {
+                        "No supported editor found on PATH. Set $EDITOR or install nvim, vim, nano, or hx."
+                    } else {
+                        "Ctrl-E prepares an editor command for the selected file."
+                    }
+                }
                 OverlayKind::History => {
                     "Type @failed to find earlier failures. Enter recalls a command."
                 }
@@ -71,8 +87,14 @@ impl Practice {
         if text == TEST {
             return "Press Enter to see a sample test failure.";
         }
-        if text == "vim +42 -- src/cart.rs" {
-            return "Ready to edit line 42. A real prompt would wait for Enter to launch Vim.";
+        let sample_loc = crate::proto::OutputToken {
+            kind: crate::proto::OutputTokenKind::Location,
+            value: "src/cart.rs:42:7".into(),
+        };
+        if crate::output::action_command(&sample_loc, &self.deck.config.output_editor).as_deref()
+            == Some(text)
+        {
+            return "Ready to edit line 42. A real prompt would wait for Enter to launch your editor.";
         }
         if self.deck.menu.is_open() {
             return "Use the arrow keys and Tab to complete. F1 toggles command help.";
@@ -327,5 +349,52 @@ mod tests {
                 assert!(practice.deck.completed_history.is_none());
             }
         }
+    }
+
+    #[test]
+    fn practice_uses_configured_editor_and_hints_when_absent() {
+        let mut nvim = prompt(UpKeyMode::Search).with_editor("nvim");
+        for key in [
+            Key::plain(KeyCode::F(3)),
+            Key::plain(KeyCode::Enter),
+            Key::plain(KeyCode::Enter),
+            Key::ctrl('o'),
+            Key::ctrl('e'),
+        ] {
+            assert!(!nvim.key(key));
+        }
+        assert_eq!(nvim.deck.editor_text(), "nvim +42 -- src/cart.rs");
+        assert!(
+            nvim.hint().contains("Ready to edit line 42"),
+            "{}",
+            nvim.hint()
+        );
+
+        let mut none = prompt(UpKeyMode::Search).with_editor("");
+        for key in [
+            Key::plain(KeyCode::F(3)),
+            Key::plain(KeyCode::Enter),
+            Key::plain(KeyCode::Enter),
+            Key::ctrl('o'),
+        ] {
+            assert!(!none.key(key));
+        }
+        assert!(
+            none.hint().contains("No supported editor"),
+            "{}",
+            none.hint()
+        );
+        let DrawerView::Overlay(view) = &none.view().drawer else {
+            panic!("expected output overlay");
+        };
+        assert!(
+            view.footer_hint
+                .as_deref()
+                .is_some_and(|h| h.contains("no editor")),
+            "{:?}",
+            view.footer_hint
+        );
+        assert!(!none.key(Key::ctrl('e')));
+        assert_eq!(none.deck.editor_text(), "");
     }
 }

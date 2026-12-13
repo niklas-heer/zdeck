@@ -234,8 +234,20 @@ fn instruction(tour: &Tour) -> String {
              The first location is focused. Prepare an editor command for it."
         }
         Stage::ReviewEdit => {
+            if tour.prompt().is_empty() {
+                return "No supported editor was found on PATH. Set $VISUAL or $EDITOR (or \
+                        install nvim, vim, nano, or hx), then press Enter to continue."
+                    .to_owned();
+            }
+            if tour.prompt().starts_with("git ") {
+                return format!(
+                    "zdeck built `{}`. Review it, then press Enter to inspect the commit. \
+                     Here nothing runs.",
+                    tour.prompt()
+                );
+            }
             return format!(
-                "zdeck built `{}` from $VISUAL or $EDITOR. Review it, then press Enter to open \
+                "zdeck built `{}` for your detected editor. Review it, then press Enter to open \
                  the file. Here nothing opens.",
                 tour.prompt()
             );
@@ -480,15 +492,26 @@ fn token_rows(tour: &Tour, theme: &Theme) -> Vec<Line<'static>> {
             theme,
         ));
     }
-    let preview = tour
-        .tokens()
-        .get(tour.selected())
-        .map(|token| tour.token_command(token));
+    let selected_token = tour.tokens().get(tour.selected());
+    let preview = selected_token.map(|token| tour.token_command(token));
     let line = match preview {
         Some(Some(command)) => Line::from(vec![
             Span::styled("  Ctrl-E prepares: ", style(theme, Role::Dimmed)),
             Span::styled(command, style(theme, Role::InfoExample)),
         ]),
+        _ if !tour.has_editor()
+            && selected_token.is_some_and(|token| {
+                matches!(
+                    token.kind,
+                    OutputTokenKind::Location | OutputTokenKind::Path
+                )
+            }) =>
+        {
+            Line::styled(
+                "  Ctrl-E needs an editor (set $EDITOR or install nvim, vim, nano, or hx)",
+                style(theme, Role::RiskCaution),
+            )
+        }
         _ => Line::styled(
             "  Ctrl-E has no command for this kind of token",
             style(theme, Role::Dimmed),

@@ -212,7 +212,7 @@ pub(super) fn interact(screen: &mut impl Screen) -> io::Result<()> {
     let _signals = SignalBridge::start(tx)?;
     let _guard = TerminalGuard::enter_raw_mode()?;
     let _screen = AltScreen::enter()?;
-    let mut themes = ThemeCache::new(ThemeEnv::detect(false));
+    let mut themes = ThemeCache::new(crate::terminal::theme_env(Some(false)));
     let mut decoder = InputDecoder::new();
     let mut terminal = new_terminal()?;
     let mut esc_armed = false;

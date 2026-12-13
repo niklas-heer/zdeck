@@ -26,6 +26,11 @@ use zdeck_tui::theme::default_omarchy_colors_path;
 use crate::config::{
     AUTO_THEME, CobraSetting, FileConfig, OMARCHY_THEME, ThemeEnv, no_color_requested,
 };
+use crate::editor::{EditorHost, EditorResolution, SystemEditorHost, find_on_path, resolve_editor};
+use crate::terminal::{
+    DesktopEnv, FontProbe, IconReason, IconResolution, Multiplexer, TerminalCapabilities,
+    TerminalEnv, resolve_icons, theme_env_for,
+};
 
 /// Outcome of one diagnostic check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,16 +85,59 @@ impl DoctorReport {
     #[must_use]
     pub fn collect(shell: &ResolvedShell) -> Self {
         let home = env_value("HOME").map(PathBuf::from);
+        let host = SystemEditorHost::from_env();
+        let editor = resolve_editor();
+        let term_env = TerminalEnv::from_env();
+        let caps = TerminalCapabilities::from_env(&term_env);
+        let fonts = FontProbe::detect(&term_env);
+        let desktop = DesktopEnv::from_env(&term_env);
+        let (config, config_warning) = FileConfig::load_default();
+
         let mut checks = shell_checks(shell, home.as_deref());
-        for name in ["carapace", "atuin", "zoxide", "git"] {
-            checks.push(probe_tool(name, first_line_version));
-        }
+        checks.push(editor_check(&editor));
+
+        let carapace = probe_tool("carapace", first_line_version);
+        let atuin = probe_tool("atuin", first_line_version);
+        let zoxide = probe_tool("zoxide", first_line_version);
+        let git = probe_tool("git", first_line_version);
+        let carapace_ok = carapace.status == Status::Ok;
+        let atuin_ok = atuin.status == Status::Ok;
+        let zoxide_ok = zoxide.status == Status::Ok;
+        checks.extend([carapace, atuin, zoxide, git]);
+
+        checks.push(starship_check(
+            &config,
+            find_on_path("starship", &host).as_deref(),
+        ));
+        checks.push(task_runners_check(&host));
         checks.push(command_knowledge_check(home.as_deref()));
+
+        checks.push(terminal_check(&caps));
         checks.push(term_check());
         checks.push(colorterm_check());
         checks.push(no_color_check());
         checks.push(runtime_dir_check());
-        checks.extend(config_checks(shell));
+        checks.push(fonts_check(&fonts, &caps, config.icons));
+        checks.push(desktop_check(&desktop, term_env.omarchy_colors));
+
+        checks.extend(config_checks(
+            shell,
+            &config,
+            config_warning,
+            &term_env,
+            &caps,
+        ));
+        checks.push(recommendations_check(&RecommendationInput {
+            editor: &editor,
+            config: &config,
+            caps: &caps,
+            fonts: &fonts,
+            desktop: &desktop,
+            omarchy_colors: term_env.omarchy_colors,
+            carapace_ok,
+            atuin_ok,
+            zoxide_ok,
+        }));
         Self { checks }
     }
 
@@ -596,12 +644,332 @@ fn runtime_dir_check() -> Check {
     }
 }
 
+/// Project task runners recognized by `Alt-T` / `F3`.
+const TASK_RUNNERS: &[&str] = &[
+    "mise", "just", "make", "npm", "pnpm", "bun", "yarn", "cargo", "task", "mask", "xc",
+];
+
+/// Reports the resolved editor for `Alt-O` + `Ctrl-E`, `zdeck tour`, and setup
+/// practice.
+#[must_use]
+pub fn editor_check(resolution: &EditorResolution) -> Check {
+    let notes: Vec<String> = resolution
+        .notes
+        .iter()
+        .map(crate::editor::EditorNote::describe)
+        .collect();
+    match (&resolution.resolved, !resolution.has_warning()) {
+        (Some(ed), true) => advisory(
+            "editor",
+            Status::Ok,
+            format!(
+                "{} at {} [source: {}]",
+                ed.command,
+                ed.path.display(),
+                ed.source.label()
+            ),
+        ),
+        (Some(ed), false) => advisory(
+            "editor",
+            Status::Warn,
+            format!(
+                "{} at {} [source: {}]; {}",
+                ed.command,
+                ed.path.display(),
+                ed.source.label(),
+                notes.join("; ")
+            ),
+        ),
+        (None, false) => advisory(
+            "editor",
+            Status::Warn,
+            format!(
+                "no supported editor found on PATH ({}); Alt-O Ctrl-E disabled for files (set $EDITOR or install nvim, vim, nano, or hx)",
+                notes.join("; ")
+            ),
+        ),
+        (None, true) => advisory(
+            "editor",
+            Status::Missing,
+            "no supported editor found on PATH; Alt-O Ctrl-E disabled for files (set $EDITOR or install nvim, vim, nano, or hx)".to_owned(),
+        ),
+    }
+}
+
+/// Reports optional `starship` status bar integration.
+#[must_use]
+pub fn starship_check(config: &FileConfig, starship_path: Option<&Path>) -> Check {
+    let in_lane = config
+        .statusbar
+        .left
+        .iter()
+        .chain(&config.statusbar.center)
+        .chain(&config.statusbar.right)
+        .any(|name| name == "starship");
+    let enabled = config.statusbar.allow_starship && in_lane;
+    match (enabled, config.statusbar.allow_starship, starship_path) {
+        (true, _, Some(path)) => advisory(
+            "starship",
+            Status::Ok,
+            format!("enabled in [statusbar] at {}", path.display()),
+        ),
+        (true, _, None) | (false, true, None) => advisory(
+            "starship",
+            Status::Warn,
+            "enabled in [statusbar], but starship not found on PATH".to_owned(),
+        ),
+        (false, true, Some(path)) => advisory(
+            "starship",
+            Status::Ok,
+            format!(
+                "permitted at {} (add \"starship\" to a [statusbar] lane to show it)",
+                path.display()
+            ),
+        ),
+        (false, false, Some(path)) => advisory(
+            "starship",
+            Status::Ok,
+            format!(
+                "available at {} (optional; enable with [statusbar] allow_starship = true)",
+                path.display()
+            ),
+        ),
+        (false, false, None) => advisory(
+            "starship",
+            Status::Missing,
+            "not found on PATH (optional)".to_owned(),
+        ),
+    }
+}
+
+/// Reports installed project task runners used by `Alt-T` / `F3`.
+#[must_use]
+pub fn task_runners_check(host: &impl EditorHost) -> Check {
+    let found: Vec<&str> = TASK_RUNNERS
+        .iter()
+        .copied()
+        .filter(|name| find_on_path(name, host).is_some())
+        .collect();
+    if found.is_empty() {
+        advisory(
+            "task-runners",
+            Status::Missing,
+            "none found on PATH (optional; Alt-T supports mise, just, make, npm, cargo, ...)"
+                .to_owned(),
+        )
+    } else {
+        advisory(
+            "task-runners",
+            Status::Ok,
+            format!("{} (for Alt-T / F3 project tasks)", found.join(", ")),
+        )
+    }
+}
+
+/// Summarizes detected terminal capabilities, color depth, UTF-8, and
+/// multiplexer/SSH context.
+#[must_use]
+pub fn terminal_check(caps: &TerminalCapabilities) -> Check {
+    let mut parts = Vec::new();
+    if let Some(emulator) = caps.emulator {
+        parts.push(emulator.to_owned());
+    }
+    if let Some(mux) = caps.multiplexer {
+        parts.push(format!("inside {}", mux.as_str()));
+    }
+    if caps.is_ssh {
+        parts.push("SSH".to_owned());
+    }
+    parts.push(if caps.utf8 { "UTF-8" } else { "non-UTF-8" }.to_owned());
+    let color = if caps.no_color {
+        "monochrome (NO_COLOR)"
+    } else if caps.ascii_only_term {
+        "basic/console"
+    } else if caps.truecolor {
+        "truecolor"
+    } else {
+        "256-color fallback"
+    };
+    parts.push(color.to_owned());
+    if caps.builtin_nerd_symbols {
+        parts.push("built-in Nerd Font symbols".to_owned());
+    }
+    let status = if caps.ascii_only_term || !caps.utf8 {
+        Status::Warn
+    } else {
+        Status::Ok
+    };
+    advisory("terminal", status, parts.join("; "))
+}
+
+/// Reports local Nerd Font availability alongside terminal built-in symbols.
+#[must_use]
+pub fn fonts_check(
+    probe: &FontProbe,
+    caps: &TerminalCapabilities,
+    config_icons: Option<bool>,
+) -> Check {
+    match probe {
+        FontProbe::SkippedSsh => advisory(
+            "fonts",
+            Status::Ok,
+            "skipped over SSH (fonts render in your local terminal)".to_owned(),
+        ),
+        FontProbe::NerdFonts(families) => {
+            let shown: Vec<&str> = families.iter().take(2).map(String::as_str).collect();
+            let extra = families.len().saturating_sub(shown.len());
+            let mut detail = if extra > 0 {
+                format!("Nerd Font detected ({}, +{extra} more)", shown.join(", "))
+            } else {
+                format!("Nerd Font detected ({})", shown.join(", "))
+            };
+            if let Some(emulator) = caps.emulator.filter(|_| caps.builtin_nerd_symbols) {
+                let _ = write!(detail, "; built-in symbols in {emulator}");
+            }
+            advisory("fonts", Status::Ok, detail)
+        }
+        FontProbe::NoneFound | FontProbe::Unavailable if caps.builtin_nerd_symbols => {
+            let emulator = caps.emulator.unwrap_or("terminal");
+            advisory(
+                "fonts",
+                Status::Ok,
+                format!("built-in Nerd Font symbols in {emulator}"),
+            )
+        }
+        FontProbe::NoneFound if config_icons == Some(true) => advisory(
+            "fonts",
+            Status::Warn,
+            "no local Nerd Font detected, but icons = true is set (install a Nerd Font or set icons = false if boxes appear)".to_owned(),
+        ),
+        FontProbe::NoneFound => advisory(
+            "fonts",
+            Status::Missing,
+            "no local Nerd Font detected (optional; using portable Unicode icons)".to_owned(),
+        ),
+        FontProbe::Unavailable => advisory(
+            "fonts",
+            Status::Ok,
+            "unable to probe local fonts (fc-list not found; using portable Unicode icons)"
+                .to_owned(),
+        ),
+    }
+}
+
+/// Reports the detected desktop environment and Omarchy live-theme status.
+#[must_use]
+pub fn desktop_check(desktop: &DesktopEnv, omarchy_colors: bool) -> Check {
+    let mut detail = desktop.summary();
+    if desktop.is_omarchy {
+        if omarchy_colors {
+            detail.push_str("; live theme colors.toml present");
+        } else {
+            detail.push_str("; colors.toml not found");
+        }
+    }
+    advisory("desktop", Status::Ok, detail)
+}
+
+/// Inputs used to assemble actionable doctor recommendations.
+#[allow(clippy::struct_excessive_bools)]
+pub struct RecommendationInput<'a> {
+    /// Editor resolution result.
+    pub editor: &'a EditorResolution,
+    /// Loaded user config.
+    pub config: &'a FileConfig,
+    /// Detected terminal capabilities.
+    pub caps: &'a TerminalCapabilities,
+    /// Local Nerd Font probe result.
+    pub fonts: &'a FontProbe,
+    /// Detected desktop environment.
+    pub desktop: &'a DesktopEnv,
+    /// Whether Omarchy `colors.toml` is present.
+    pub omarchy_colors: bool,
+    /// Whether `carapace` was detected.
+    pub carapace_ok: bool,
+    /// Whether `atuin` was detected.
+    pub atuin_ok: bool,
+    /// Whether `zoxide` was detected.
+    pub zoxide_ok: bool,
+}
+
+/// Builds concise, actionable recommendations for detected gaps without
+/// overriding user preferences.
+#[must_use]
+pub fn recommendations_check(input: &RecommendationInput<'_>) -> Check {
+    let mut recs = Vec::new();
+    if input.editor.resolved.is_none() {
+        recs.push(
+            "install nvim, vim, nano, or hx (or set $EDITOR) to enable Alt-O Ctrl-E".to_owned(),
+        );
+    }
+    if input.desktop.is_omarchy
+        && input.omarchy_colors
+        && input.config.theme_spec() != AUTO_THEME
+        && input.config.theme_spec() != OMARCHY_THEME
+    {
+        recs.push(
+            "set theme = \"auto\" (or \"omarchy\") to follow Omarchy live theme changes".to_owned(),
+        );
+    }
+    let nerd_available =
+        input.caps.builtin_nerd_symbols || matches!(input.fonts, FontProbe::NerdFonts(_));
+    if input.config.icons.is_none()
+        && input.caps.utf8
+        && !input.caps.ascii_only_term
+        && nerd_available
+    {
+        recs.push(
+            "Nerd Font available: set icons = true (or run zdeck settings) to enable Nerd Font glyphs"
+                .to_owned(),
+        );
+    } else if input.config.icons == Some(true)
+        && !input.caps.builtin_nerd_symbols
+        && matches!(input.fonts, FontProbe::NoneFound)
+    {
+        recs.push("install a Nerd Font or set icons = false if glyphs appear as boxes".to_owned());
+    }
+    if !input.caps.no_color && !input.caps.truecolor && !input.caps.ascii_only_term {
+        if input.caps.multiplexer == Some(Multiplexer::Tmux) {
+            recs.push(
+                "set COLORTERM=truecolor and enable tmux Tc/RGB for 24-bit themes".to_owned(),
+            );
+        } else if input.caps.likely_truecolor_capable() {
+            recs.push("set COLORTERM=truecolor for 24-bit theme colors".to_owned());
+        }
+    }
+    if !input.carapace_ok {
+        recs.push("install carapace for rich subcommand and flag completions".to_owned());
+    }
+    if !input.atuin_ok && !input.config.local_history {
+        recs.push(
+            "install atuin or enable local_history in zdeck settings for cross-session history search"
+                .to_owned(),
+        );
+    }
+    if !input.zoxide_ok {
+        recs.push("install zoxide for Alt-C directory jumping".to_owned());
+    }
+
+    let detail = if recs.is_empty() {
+        "all set (no changes recommended)".to_owned()
+    } else {
+        recs.join("; ")
+    };
+    advisory("recommendations", Status::Ok, detail)
+}
+
 /// Reports the user config file, its theme, the shell and v0.2 settings, and the
 /// effective numeric settings it produces.
-fn config_checks(shell: &ResolvedShell) -> Vec<Check> {
+fn config_checks(
+    shell: &ResolvedShell,
+    config: &FileConfig,
+    warning: Option<String>,
+    term_env: &TerminalEnv,
+    caps: &TerminalCapabilities,
+) -> Vec<Check> {
     let path = FileConfig::default_path();
-    let (config, warning) = FileConfig::load_default();
-    let env = ThemeEnv::detect(config.nerd_font_icons());
+    let env = theme_env_for(config.icons, caps);
+    let icon_res = resolve_icons(config.icons, caps);
 
     let file = match (warning, path) {
         (Some(warning), _) => advisory("config", Status::Warn, warning),
@@ -637,16 +1005,16 @@ fn config_checks(shell: &ResolvedShell) -> Vec<Check> {
 
     vec![
         file,
-        theme_check(&config, env),
+        theme_check(config, env),
         shell_setting_check(config.shell.as_deref(), shell),
         advisory(
             "up_key_mode",
             Status::Ok,
             config.up_key_setting().as_str().to_owned(),
         ),
-        advisory("icons", Status::Ok, icons_detail(&config, env)),
-        advisory("cobra_complete", Status::Ok, cobra_detail(&config)),
-        plugins_check(&config),
+        icons_check(config.icons, icon_res, term_env.term.as_deref()),
+        advisory("cobra_complete", Status::Ok, cobra_detail(config)),
+        plugins_check(config),
         advisory("abbr", Status::Ok, abbr_detail(config.abbr.len())),
         settings,
     ]
@@ -765,15 +1133,53 @@ fn omarchy_detail(spec: &str, colors: Option<&std::path::Path>) -> (Status, Stri
     }
 }
 
-fn icons_detail(config: &FileConfig, env: ThemeEnv) -> String {
-    match (env.icons, config.nerd_font_icons()) {
-        (IconMode::Ascii, true) => {
-            "ascii (Nerd Font requested, but the locale is not UTF-8)".to_owned()
+/// Reports effective icon glyphs and any fallback reason without overriding
+/// user preferences.
+#[must_use]
+pub fn icons_check(
+    config_icons: Option<bool>,
+    resolution: IconResolution,
+    term: Option<&str>,
+) -> Check {
+    let (status, detail) = match (resolution.mode, resolution.reason) {
+        (IconMode::Ascii, IconReason::NonUtf8Locale) if config_icons == Some(true) => (
+            Status::Warn,
+            "ascii (Nerd Font requested, but the locale is not UTF-8)".to_owned(),
+        ),
+        (IconMode::Ascii, IconReason::NonUtf8Locale) => (
+            Status::Ok,
+            "ascii (fallback: locale is not UTF-8)".to_owned(),
+        ),
+        (IconMode::Ascii, IconReason::BasicTerminal) => {
+            let name = term.unwrap_or("basic");
+            let status = if config_icons == Some(true) {
+                Status::Warn
+            } else {
+                Status::Ok
+            };
+            let prefix = if config_icons == Some(true) {
+                "Nerd Font requested, but "
+            } else {
+                ""
+            };
+            (
+                status,
+                format!(
+                    "ascii (fallback: {prefix}TERM={name} cannot reliably render Unicode/Nerd Font icons)"
+                ),
+            )
         }
-        (IconMode::Ascii, false) => "ascii (the locale is not UTF-8)".to_owned(),
-        (IconMode::NerdFont, _) => "nerd font".to_owned(),
-        (IconMode::Unicode, _) => "unicode".to_owned(),
-    }
+        (IconMode::NerdFont, _) => (
+            Status::Ok,
+            "nerd font (configured via icons = true)".to_owned(),
+        ),
+        (IconMode::Unicode, IconReason::ConfiguredUnicode) => (
+            Status::Ok,
+            "unicode (configured via icons = false)".to_owned(),
+        ),
+        (IconMode::Unicode | IconMode::Ascii, _) => (Status::Ok, "unicode (default)".to_owned()),
+    };
+    advisory("icons", status, detail)
 }
 
 fn cobra_detail(config: &FileConfig) -> String {

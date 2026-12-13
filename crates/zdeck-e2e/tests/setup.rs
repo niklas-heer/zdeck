@@ -1,5 +1,7 @@
 //! Guided setup in the real outer terminal, including the handoff to a shell.
 #![allow(clippy::unwrap_used)]
+use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt as _;
 use std::{fs, time::Duration};
 use zdeck_e2e::{Session, SessionBuilder};
 
@@ -219,10 +221,26 @@ fn review_at_the_minimum_size_can_save_all_defaults() {
     finish_shell(s);
 }
 
+fn fixture_path_with_editor(name: &str) -> (tempfile::TempDir, OsString) {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = dir.path().join(name);
+    fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut dirs = vec![dir.path().to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&existing));
+    }
+    let joined = std::env::join_paths(dirs).unwrap();
+    (dir, joined)
+}
+
 #[test]
 fn try_a_failure_without_running_commands_or_changing_setup() {
+    let (_bin_dir, path) = fixture_path_with_editor("vim");
     let mut s = fresh()
         .file("mise.toml", "[tasks.real_only]\nrun = 'touch real_flag'\n")
+        .env("PATH", path)
+        .env("EDITOR", "vim")
         .spawn()
         .unwrap();
     s.wait_for_screen_contains(WELCOME, T).unwrap();
@@ -270,4 +288,27 @@ fn review_shortcuts_and_practice_use_the_unsaved_choices() {
     assert!(config.contains("up_key_mode = \"cycle\""));
     assert!(config.contains("show_info_panel = false"));
     assert!(!config.contains("local_history"));
+}
+
+#[test]
+fn practice_resolves_omarchy_editor_to_installed_nvim() {
+    let (_bin_dir, path) = fixture_path_with_editor("nvim");
+    let mut s = fresh()
+        .arg("setup")
+        .env("PATH", path)
+        .env("EDITOR", "omarchy-launch-editor --inline")
+        .spawn()
+        .unwrap();
+    s.wait_for_screen_contains("zdeck setup", T).unwrap();
+    press(&s, b"p", "Nothing runs");
+    press(&s, b"\x1bOR", "Project tasks");
+    press(&s, b"\r", "sample test failure");
+    press(&s, b"\r", "Test failed at src/cart.rs:42:7");
+    press(&s, b"\x0f", "Output");
+    press(&s, b"\x05", "nvim +42 -- src/cart.rs");
+    s.send_bytes(b"\x1b[15~").unwrap();
+    s.wait_for_screen_contains("Which shell should zdeck use?", T)
+        .unwrap();
+    s.send_bytes(b"\x03").unwrap();
+    assert_eq!(s.wait_exit(T).unwrap(), 130);
 }

@@ -15,8 +15,16 @@ mod config;
 mod doctor;
 
 #[allow(dead_code)]
+#[path = "../src/editor.rs"]
+mod editor;
+
+#[allow(dead_code)]
 #[path = "../src/shell.rs"]
 mod shell;
+
+#[allow(dead_code)]
+#[path = "../src/terminal.rs"]
+mod terminal;
 
 use std::path::{Path, PathBuf};
 
@@ -25,12 +33,18 @@ use config::{
     path_from_env, truecolor_from, utf8_locale,
 };
 use doctor::{
-    Check, DoctorReport, ShellProbe, Status, active_shell_check, alternate_shell_check,
-    bash_features_check, bash_summary, bashrc_loads_blesh, blesh_check, newer_bash_hint,
-    shell_setting_check, source_label,
+    Check, DoctorReport, RecommendationInput, ShellProbe, Status, active_shell_check,
+    alternate_shell_check, bash_features_check, bash_summary, bashrc_loads_blesh, blesh_check,
+    desktop_check, editor_check, fonts_check, icons_check, newer_bash_hint, recommendations_check,
+    shell_setting_check, source_label, starship_check, terminal_check,
 };
+use editor::{EditorNote, EditorResolution, EditorSkipReason, EditorSource, ResolvedEditor};
 use std::ffi::{OsStr, OsString};
 use std::process::{Command, Output};
+use terminal::{
+    DesktopEnv, FontProbe, IconReason, IconResolution, Multiplexer, TerminalCapabilities,
+    TerminalEnv, resolve_icons,
+};
 use zdeck_core::{DeckConfig, Micros, UpKeyMode};
 use zdeck_providers::cobra::CobraMode;
 use zdeck_shell::{BashCapabilities, BashVersion, ResolvedShell, ShellKind, ShellSource};
@@ -394,6 +408,12 @@ fn session_themes_downgrade_without_truecolor() {
 fn doctor_reports_the_v0_2_settings() {
     let report = DoctorReport::collect(&ResolvedShell::default_zsh());
     for name in [
+        "editor",
+        "starship",
+        "task-runners",
+        "terminal",
+        "fonts",
+        "desktop",
         "theme",
         "shell",
         "up_key_mode",
@@ -401,6 +421,7 @@ fn doctor_reports_the_v0_2_settings() {
         "cobra_complete",
         "abbr",
         "config",
+        "recommendations",
     ] {
         assert!(
             report.checks.iter().any(|check| check.name == name),
@@ -904,4 +925,233 @@ pub fn config() -> Config { Config() }
     let bar = config.to_deck_config(false).status_bar;
     assert_eq!(bar.position, zdeck_core::StatusPosition::Bottom);
     assert_eq!(bar.left, ["shell", "workspace"]);
+}
+
+#[test]
+fn doctor_editor_check_covers_omarchy_fallback_warning_and_missing() {
+    let omarchy_ok = editor_check(&EditorResolution {
+        resolved: Some(ResolvedEditor {
+            command: "nvim",
+            path: PathBuf::from("/usr/bin/nvim"),
+            source: EditorSource::EditorWrapper("omarchy-launch-editor"),
+        }),
+        notes: Vec::new(),
+    });
+    assert_eq!(omarchy_ok.name, "editor");
+    assert_eq!(omarchy_ok.status, Status::Ok);
+    assert!(
+        omarchy_ok
+            .detail
+            .contains("nvim at /usr/bin/nvim [source: $EDITOR via omarchy-launch-editor]"),
+        "{}",
+        omarchy_ok.detail
+    );
+
+    let warned = editor_check(&EditorResolution {
+        resolved: Some(ResolvedEditor {
+            command: "nvim",
+            path: PathBuf::from("/usr/bin/nvim"),
+            source: EditorSource::PathFallback,
+        }),
+        notes: vec![EditorNote {
+            var: "EDITOR",
+            raw: "vim".to_owned(),
+            reason: EditorSkipReason::NotFound,
+        }],
+    });
+    assert_eq!(warned.status, Status::Warn);
+    assert!(warned.detail.contains("$EDITOR=\"vim\" not found on PATH"));
+
+    let missing = editor_check(&EditorResolution {
+        resolved: None,
+        notes: Vec::new(),
+    });
+    assert_eq!(missing.status, Status::Missing);
+    assert!(missing.detail.contains("set $EDITOR"));
+}
+
+#[test]
+fn doctor_terminal_fonts_icons_and_recommendations_respect_preferences() {
+    let env = TerminalEnv {
+        term: Some("xterm-ghostty".to_owned()),
+        ghostty: true,
+        colorterm: None,
+        tmux: true,
+        lang: Some(OsString::from("en_US.UTF-8")),
+        omarchy_env: true,
+        omarchy_colors: true,
+        desktop: Some("Hyprland".to_owned()),
+        wayland: true,
+        ..TerminalEnv::default()
+    };
+    let caps = TerminalCapabilities::from_env(&env);
+    let term = terminal_check(&caps);
+    assert_eq!(term.status, Status::Ok);
+    assert!(term.detail.contains("ghostty"), "{}", term.detail);
+    assert!(term.detail.contains("inside tmux"), "{}", term.detail);
+    assert!(
+        term.detail.contains("built-in Nerd Font symbols"),
+        "{}",
+        term.detail
+    );
+
+    let desktop = DesktopEnv::from_env(&env);
+    let desk = desktop_check(&desktop, true);
+    assert!(
+        desk.detail.contains("Omarchy on Hyprland (Wayland)"),
+        "{}",
+        desk.detail
+    );
+
+    let fonts = FontProbe::NerdFonts(vec!["JetBrainsMono Nerd Font".to_owned()]);
+    let fonts_res = fonts_check(&fonts, &caps, None);
+    assert_eq!(fonts_res.status, Status::Ok);
+    assert!(
+        fonts_res.detail.contains("JetBrainsMono Nerd Font"),
+        "{}",
+        fonts_res.detail
+    );
+
+    // Explicit `icons = false` stays Unicode and does not recommend overriding it.
+    let explicit_off = FileConfig {
+        icons: Some(false),
+        theme: Some("tokyo-night".to_owned()),
+        ..FileConfig::default()
+    };
+    let icon_res = resolve_icons(explicit_off.icons, &caps);
+    let icon_chk = icons_check(explicit_off.icons, icon_res, env.term.as_deref());
+    assert_eq!(icon_chk.status, Status::Ok);
+    assert!(icon_chk.detail.contains("icons = false"));
+
+    let recs = recommendations_check(&RecommendationInput {
+        editor: &EditorResolution {
+            resolved: Some(ResolvedEditor {
+                command: "nvim",
+                path: PathBuf::from("/usr/bin/nvim"),
+                source: EditorSource::PathFallback,
+            }),
+            notes: Vec::new(),
+        },
+        config: &explicit_off,
+        caps: &caps,
+        fonts: &fonts,
+        desktop: &desktop,
+        omarchy_colors: true,
+        carapace_ok: true,
+        atuin_ok: true,
+        zoxide_ok: true,
+    });
+    assert!(
+        !recs.detail.contains("set icons = true"),
+        "must not recommend overriding explicit icons = false: {}",
+        recs.detail
+    );
+    assert!(
+        recs.detail.contains("theme = \"auto\""),
+        "should suggest Omarchy live theme: {}",
+        recs.detail
+    );
+    assert!(
+        recs.detail.contains("tmux Tc/RGB"),
+        "should suggest tmux truecolor: {}",
+        recs.detail
+    );
+    assert_eq!(caps.multiplexer, Some(Multiplexer::Tmux));
+    assert_eq!(
+        IconResolution {
+            mode: IconMode::Unicode,
+            reason: IconReason::ConfiguredUnicode
+        },
+        icon_res
+    );
+}
+
+#[test]
+fn doctor_console_icon_fallback_and_starship_checks() {
+    // Linux console falls back to ASCII cleanly.
+    let console = TerminalCapabilities::from_env(&TerminalEnv {
+        term: Some("linux".to_owned()),
+        lang: Some(OsString::from("en_US.UTF-8")),
+        ..TerminalEnv::default()
+    });
+    let console_icons = resolve_icons(Some(true), &console);
+    assert_eq!(console_icons.mode, IconMode::Ascii);
+    assert_eq!(console_icons.reason, IconReason::BasicTerminal);
+    let console_chk = icons_check(Some(true), console_icons, Some("linux"));
+    assert_eq!(console_chk.status, Status::Warn);
+    assert!(console_chk.detail.contains("TERM=linux"));
+
+    // Starship enabled without binary warns.
+    let mut cfg = FileConfig::default();
+    cfg.statusbar.allow_starship = true;
+    cfg.statusbar.left = vec!["starship".to_owned()];
+    assert_eq!(starship_check(&cfg, None).status, Status::Warn);
+    assert_eq!(
+        starship_check(&cfg, Some(Path::new("/usr/bin/starship"))).status,
+        Status::Ok
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_binary_resolves_omarchy_editor_to_installed_nvim_when_vim_absent() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(real_bash) = find_on_inherited_path("bash") else {
+        eprintln!("skipping: no bash on PATH");
+        return;
+    };
+    let home = tempfile::tempdir().expect("tempdir");
+    let bin = home.path().join("bin");
+    std::fs::create_dir(&bin).expect("bin");
+    std::os::unix::fs::symlink(&real_bash, bin.join("bash")).expect("symlink bash");
+
+    let fake_nvim = bin.join("nvim");
+    std::fs::write(&fake_nvim, "#!/bin/sh\nexit 0\n").expect("write nvim");
+    std::fs::set_permissions(&fake_nvim, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod nvim");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_zdeck"))
+        .args(["doctor", "--json", "--shell", "bash"])
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join("config"))
+        .env("XDG_STATE_HOME", home.path().join("state"))
+        .env("PATH", &bin)
+        .env("EDITOR", "omarchy-launch-editor --inline")
+        .env_remove("VISUAL")
+        .env_remove("SHELL")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run zdeck doctor");
+    let json = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{json}");
+    assert!(
+        json.contains(r#""name":"editor","status":"ok""#),
+        "expected ok editor check: {json}"
+    );
+    assert!(
+        json.contains("nvim at ") && json.contains("omarchy-launch-editor"),
+        "{json}"
+    );
+
+    // Removing nvim leaves no supported editor: report stays healthy with a missing hint.
+    std::fs::remove_file(&fake_nvim).expect("remove nvim");
+    let output = Command::new(env!("CARGO_BIN_EXE_zdeck"))
+        .args(["doctor", "--json", "--shell", "bash"])
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join("config"))
+        .env("XDG_STATE_HOME", home.path().join("state"))
+        .env("PATH", &bin)
+        .env_remove("EDITOR")
+        .env_remove("VISUAL")
+        .env_remove("SHELL")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run zdeck doctor without editor");
+    let json = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{json}");
+    assert!(
+        json.contains(r#""name":"editor","status":"missing""#),
+        "expected missing editor check: {json}"
+    );
 }

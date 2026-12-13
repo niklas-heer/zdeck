@@ -51,7 +51,7 @@ use zdeck_shell::runtime::RuntimeDir;
 use zdeck_shell::{ResolvedShell, ShellKind};
 use zdeck_tui::{Presenter, Theme};
 
-use crate::config::{self, FileConfig, ThemeEnv};
+use crate::config::{self, FileConfig};
 use crate::config_write::{ConfigPatch, StatusBarPatch, save_config_updates};
 use crate::shell::{ShellFlag, resolve_session_shell};
 use crate::statusbar;
@@ -172,13 +172,6 @@ pub fn run_interactive(options: &Options) -> ExitCode {
     }
 }
 
-fn preferred_editor() -> Option<String> {
-    ["VISUAL", "EDITOR"]
-        .into_iter()
-        .filter_map(|key| std::env::var(key).ok())
-        .find(|value| !value.trim().is_empty())
-}
-
 fn session_config(file_cfg: &FileConfig, kind: ShellKind, nonce: &str) -> zdeck_core::DeckConfig {
     let mut deck_config = file_cfg.to_deck_config(config::omarchy_available());
     deck_config.status_bar.shell = match kind {
@@ -253,7 +246,7 @@ fn run(options: &Options) -> io::Result<i32> {
     }
     let (journal, runs) = crate::history::Journal::start(&file_cfg, options.private);
     let mut deck_config = session_config(&file_cfg, shell.kind, &nonce);
-    let env = ThemeEnv::detect(file_cfg.nerd_font_icons());
+    let env = crate::terminal::theme_env(file_cfg.icons);
     let spec = file_cfg.theme_spec().to_owned();
     // Take the reload baseline before loading, so a switch in between is not missed.
     let reloaders =
@@ -280,9 +273,10 @@ fn run(options: &Options) -> io::Result<i32> {
     deck_config.plugins_enabled = plugin_provider.is_active();
     deck_config.task_picker_enabled = plugin_provider.tasks_enabled();
     deck_config.task_prefixes = plugin_provider.task_prefixes();
-    if let Some(editor) = preferred_editor() {
-        deck_config.output_editor = editor;
-    }
+    crate::editor::resolve_editor()
+        .command_name()
+        .unwrap_or_default()
+        .clone_into(&mut deck_config.output_editor);
 
     let (provider_tx, provider_rx) = mpsc::channel::<QueryReply>();
     let (pool, shared_path) =

@@ -13,7 +13,7 @@
 use std::fmt::Write as _;
 
 use crate::info::builtin;
-use crate::output::{action_command, scan_output};
+use crate::output::{action_command, canonical_editor_name, scan_output};
 use crate::overlay::HistoryQuery;
 use crate::proto::{HistoryExit, Key, KeyCode, Modifiers, OutputToken, OutputTokenKind};
 
@@ -25,8 +25,6 @@ pub const FAILED_FILTER: &str = "@failed";
 pub const INFO_DRAFT: &str = "tar ";
 /// Simulated working directory shown before the prompt glyph.
 pub const SAMPLE_CWD: &str = "~/shop";
-/// Editor used when the host passes none.
-const FALLBACK_EDITOR: &str = "vim";
 
 /// One of the four lessons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -372,15 +370,13 @@ pub struct Tour {
 impl Tour {
     /// Starts the tour on the welcome screen.
     ///
-    /// `editor` is the `VISUAL`/`EDITOR` value used to build the editor command
-    /// in the failure lesson; an empty or unsupported value falls back to `vim`.
+    /// `editor` is the resolved canonical editor name used to build the editor
+    /// command in the failure lesson. Passing an empty or unsupported value
+    /// disables file-open preparation and shows a hint instead of inventing a
+    /// missing editor.
     #[must_use]
     pub fn new(editor: &str) -> Self {
-        let editor = if editor.trim().is_empty() {
-            FALLBACK_EDITOR
-        } else {
-            editor
-        };
+        let editor = canonical_editor_name(editor).unwrap_or_default();
         let tokens = sample_tokens();
         let chosen_token = tokens
             .iter()
@@ -454,6 +450,12 @@ impl Tour {
     #[must_use]
     pub fn tokens(&self) -> &[OutputToken] {
         &self.tokens
+    }
+
+    /// Whether a supported editor was resolved for `Ctrl-E` file actions.
+    #[must_use]
+    pub const fn has_editor(&self) -> bool {
+        !self.editor.is_empty()
     }
 
     /// Editor command `Ctrl-E` prepares for `token`, if it supports one.
@@ -631,6 +633,16 @@ impl Tour {
                     self.mark(Lesson::Failure);
                     self.advance();
                     self.success("Ctrl-E prepared the command. Nothing has run yet.".to_owned());
+                } else if !self.has_editor()
+                    && matches!(
+                        token.kind,
+                        OutputTokenKind::Location | OutputTokenKind::Path
+                    )
+                {
+                    self.hint(
+                        "No supported editor found on PATH. Set $EDITOR or install nvim, vim, nano, or hx (or pick the commit ID, or press → to skip)."
+                            .to_owned(),
+                    );
                 } else {
                     self.hint(
                         "Ctrl-E works on paths, source locations and commit IDs. Pick one of those."
@@ -916,7 +928,7 @@ impl Tour {
         self.tokens
             .get(self.chosen_token)
             .and_then(|token| self.token_command(token))
-            .unwrap_or_else(|| "vim +42 -- src/cart.rs".to_owned())
+            .unwrap_or_default()
     }
 }
 
@@ -1097,11 +1109,47 @@ mod tests {
 
     #[test]
     fn alternate_keys_open_the_same_pickers() {
-        let mut tour = Tour::new("");
+        let mut tour = Tour::new("vim");
         press(&mut tour, &[ENTER, Key::plain(KeyCode::F(3)), ENTER, ENTER]);
         assert_eq!(tour.stage(), Stage::OpenOutput);
         press(&mut tour, &[Key::alt('o'), Key::ctrl('e')]);
         assert_eq!(tour.prompt(), "vim +42 -- src/cart.rs");
+    }
+
+    #[test]
+    fn missing_editor_explains_instead_of_inventing_vim() {
+        let mut tour = Tour::new("");
+        assert!(!tour.has_editor());
+        press(
+            &mut tour,
+            &[ENTER, Key::alt('t'), ENTER, ENTER, Key::ctrl('o')],
+        );
+        assert_eq!(tour.stage(), Stage::PrepareEdit);
+        press(&mut tour, &[Key::ctrl('e')]);
+        assert_eq!(tour.stage(), Stage::PrepareEdit);
+        let notice = tour.notice().expect("missing editor hint");
+        assert_eq!(notice.kind, NoticeKind::Hint);
+        assert!(
+            notice.text.contains("No supported editor"),
+            "{}",
+            notice.text
+        );
+        let commit_index = tour
+            .tokens()
+            .iter()
+            .position(|token| token.kind == OutputTokenKind::HexId)
+            .expect("sample commit");
+        while tour.selected() != commit_index {
+            let step = if tour.selected() < commit_index {
+                KeyCode::Down
+            } else {
+                KeyCode::Up
+            };
+            press(&mut tour, &[Key::plain(step)]);
+        }
+        press(&mut tour, &[Key::ctrl('e')]);
+        assert_eq!(tour.stage(), Stage::ReviewEdit);
+        assert!(tour.prompt().starts_with("git show "), "{}", tour.prompt());
     }
 
     #[test]

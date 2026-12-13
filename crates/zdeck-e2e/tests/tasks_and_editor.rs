@@ -10,6 +10,9 @@
     clippy::arithmetic_side_effects
 )]
 
+use std::ffi::OsString;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use zdeck_e2e::{Session, SessionBuilder};
@@ -243,13 +246,68 @@ fn exercise_project_tasks(builder: SessionBuilder) {
     assert!(has_line(&s, "alt_t_done_ok"), "{}", s.history_text());
 }
 
+/// Creates a temporary directory with executable stub scripts for `names`,
+/// returning `(tempdir, joined_PATH)` with the fixture dir prepended to host `PATH`.
+fn fixture_path_with_editors(names: &[&str]) -> (tempfile::TempDir, OsString) {
+    let dir = tempfile::tempdir().unwrap();
+    for name in names {
+        let stub = dir.path().join(name);
+        std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut dirs = vec![dir.path().to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&existing));
+    }
+    let joined = std::env::join_paths(dirs).unwrap();
+    (dir, joined)
+}
+
+/// Locates a real host utility on `PATH` or standard directories.
+fn find_host_tool(name: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    for fallback in ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"] {
+        dirs.push(PathBuf::from(fallback));
+    }
+    dirs.into_iter()
+        .map(|dir| dir.join(name))
+        .find(|p| p.is_file())
+}
+
+/// Builds an isolated `PATH` directory containing only `bash`, basic shell
+/// utilities, and the requested stub `editors` (no host editors leak in).
+fn isolated_bash_path(editors: &[&str]) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    for tool in [
+        "bash", "sh", "printf", "false", "true", "stty", "uname", "cat", "rm",
+    ] {
+        if let Some(target) = find_host_tool(tool) {
+            let link = dir.path().join(tool);
+            if !link.exists() {
+                symlink(&target, &link).unwrap();
+            }
+        }
+    }
+    for name in editors {
+        let stub = dir.path().join(name);
+        std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = dir.path().to_path_buf();
+    (dir, path)
+}
+
 /// Exercises `Alt-O` + `Ctrl-E` editor command preparation and plain `Enter`
-/// literal insertion over `src/lib.rs:42:7` with `EDITOR=vim` and `VISUAL=vim`.
+/// literal insertion over `src/lib.rs:42:7` with an installed fixture `vim`.
 fn exercise_output_editor_and_insert(builder: SessionBuilder) {
+    let (_bin_dir, path) = fixture_path_with_editors(&["vim"]);
     let s = boot(
         builder
             .file("proj/src/lib.rs", "pub fn answer() -> u32 { 42 }\n")
             .cwd("proj")
+            .env("PATH", path)
             .env("EDITOR", "vim")
             .env("VISUAL", "vim"),
     );
@@ -325,6 +383,63 @@ fn zsh_alt_o_ctrl_e_prepares_editor_and_enter_inserts_literally() {
 #[test]
 fn bash_alt_o_ctrl_e_prepares_editor_and_enter_inserts_literally() {
     exercise_output_editor_and_insert(bash());
+}
+
+#[test]
+fn omarchy_editor_without_vim_prepares_installed_nvim() {
+    let (_bin_dir, path) = isolated_bash_path(&["nvim"]);
+    assert!(!path.join("vim").exists());
+    let s = boot(
+        bash()
+            .file("proj/src/lib.rs", "pub fn answer() -> u32 { 42 }\n")
+            .cwd("proj")
+            .env("PATH", &path)
+            .env("EDITOR", "omarchy-launch-editor --inline"),
+    );
+    run(
+        &s,
+        "printf 'abcdef12\\nerror at src/lib.rs:42:7\\n' && false",
+    );
+    let mark = s.raw_len();
+    s.send_bytes(ALT_O).unwrap();
+    wait_output_token(&s, "src/lib.rs:42:7");
+    s.send_bytes(CTRL_E).unwrap();
+    s.wait_for_screen_lacks("Output", T).unwrap();
+    wait_buffer(&s, "\u{276f} nvim +42 -- src/lib.rs");
+    assert_not_executed(&s, mark, "preparing nvim via omarchy-launch-editor");
+}
+
+#[test]
+fn missing_editor_shows_hint_and_still_prepares_git_show_for_commits() {
+    let (_bin_dir, path) = isolated_bash_path(&[]);
+    let s = boot(
+        bash()
+            .file("proj/src/lib.rs", "pub fn answer() -> u32 { 42 }\n")
+            .cwd("proj")
+            .env("PATH", &path)
+            .env("EDITOR", "vim"),
+    );
+    run(
+        &s,
+        "printf 'abcdef12\\nerror at src/lib.rs:42:7\\n' && false",
+    );
+    s.send_bytes(ALT_O).unwrap();
+    wait_output_token(&s, "src/lib.rs:42:7");
+    s.wait_for_screen_contains("no editor", T).unwrap();
+    // Ctrl-E on a file location with no editor installed must not invent `vim`.
+    s.send_bytes(CTRL_E).unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        !s.screen_text().contains("vim +42"),
+        "must not invent missing vim:\n{}",
+        s.screen_text()
+    );
+    // Filtering to the commit ID still allows `Ctrl-E` -> `git show abcdef12`.
+    s.send_bytes(b"abcdef12").unwrap();
+    s.wait_for_screen_contains("Ctrl-E git show", T).unwrap();
+    s.send_bytes(CTRL_E).unwrap();
+    s.wait_for_screen_lacks("Output", T).unwrap();
+    wait_buffer(&s, "\u{276f} git show abcdef12");
 }
 
 /// A late line in the recipe changes the advisory badge even when the

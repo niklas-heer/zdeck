@@ -7,6 +7,12 @@
 #[allow(dead_code)]
 #[path = "../src/config.rs"]
 mod config;
+#[allow(dead_code)]
+#[path = "../src/editor.rs"]
+mod editor;
+#[allow(dead_code)]
+#[path = "../src/terminal.rs"]
+mod terminal;
 
 #[allow(dead_code)]
 #[path = "../src/history.rs"]

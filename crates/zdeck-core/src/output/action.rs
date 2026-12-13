@@ -4,34 +4,79 @@
 use super::{quote_literal_word, render};
 use crate::proto::{OutputToken, OutputTokenKind};
 
-/// Resolve the executable name only. Never copy editor flags or shell fragments
-/// from the environment into a command.
-fn editor_name(raw: &str) -> &str {
+/// Allowlisted canonical editor basenames supported by [`action_command`].
+pub const SUPPORTED_EDITORS: &[&str] = &[
+    "nvim",
+    "vim",
+    "vi",
+    "nano",
+    "hx",
+    "helix",
+    "micro",
+    "code",
+    "codium",
+    "cursor",
+    "zed",
+    "zeditor",
+    "subl",
+    "emacs",
+    "emacsclient",
+    "kak",
+];
+
+/// Resolves a single clean executable token to its allowlisted canonical
+/// basename, or `None` when empty, flagged, relative, unsafe, or unrecognized.
+///
+/// Never copies editor flags, relative paths, or shell fragments into a
+/// command; only static allowlisted names are ever returned.
+#[must_use]
+pub fn canonical_editor_name(raw: &str) -> Option<&'static str> {
     let candidate = raw.trim_matches(' ');
-    if candidate.starts_with(['-', '+'])
+    if candidate.is_empty()
+        || candidate.starts_with(['-', '+'])
         || candidate.starts_with("//")
+        || candidate.ends_with('/')
         || !candidate
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-'))
-        || candidate.split('/').any(|seg| seg == "..")
+        || candidate.split('/').any(|seg| seg == ".." || seg == ".")
     {
-        return "vim";
+        return None;
     }
-    match candidate.rsplit('/').next() {
-        Some(name @ ("vi" | "vim" | "nvim" | "nano" | "hx" | "code" | "codium" | "cursor")) => name,
-        _ => "vim",
+    if candidate.contains('/') && !candidate.starts_with('/') {
+        return None;
+    }
+    let basename = candidate.rsplit('/').next()?;
+    match basename {
+        "vi" => Some("vi"),
+        "vim" => Some("vim"),
+        "nvim" => Some("nvim"),
+        "nano" => Some("nano"),
+        "hx" => Some("hx"),
+        "helix" => Some("helix"),
+        "micro" => Some("micro"),
+        "code" => Some("code"),
+        "codium" => Some("codium"),
+        "cursor" => Some("cursor"),
+        "zed" => Some("zed"),
+        "zeditor" => Some("zeditor"),
+        "subl" => Some("subl"),
+        "emacs" => Some("emacs"),
+        "emacsclient" => Some("emacsclient"),
+        "kak" => Some("kak"),
+        _ => None,
     }
 }
 
-/// Builds an editable Zsh command for one selected output token, without
+/// Builds an editable shell command for one selected output token, without
 /// submitting it or performing any side effects.
 ///
 /// - [`OutputTokenKind::Location`] opens the file at the line (and column where
-///   the editor supports it) using an allowlisted editor basename, falling back
-///   to `vim` when `editor` is empty, flagged, or unrecognized.
+///   the editor supports it) using an allowlisted canonical editor basename,
+///   returning `None` when `editor` is empty, flagged, unsafe, or unrecognized.
 /// - [`OutputTokenKind::Path`] opens the path in the resolved editor.
 /// - [`OutputTokenKind::HexId`] produces `git show <id>` only when the token is
-///   7–40 ASCII hexadecimal characters.
+///   7–40 ASCII hexadecimal characters, regardless of `editor`.
 /// - [`OutputTokenKind::Url`], [`OutputTokenKind::Ip`],
 ///   [`OutputTokenKind::Uuid`], and any malformed or suspicious input return
 ///   `None`.
@@ -52,12 +97,13 @@ fn editor_name(raw: &str) -> &str {
 ///     action_command(&loc, "code").as_deref(),
 ///     Some("code --goto src/main.rs:42:7")
 /// );
+/// assert_eq!(action_command(&loc, ""), None);
 ///
 /// let sha = OutputToken {
 ///     kind: OutputTokenKind::HexId,
 ///     value: "3f2a9c1".into(),
 /// };
-/// assert_eq!(action_command(&sha, "nvim").as_deref(), Some("git show 3f2a9c1"));
+/// assert_eq!(action_command(&sha, "").as_deref(), Some("git show 3f2a9c1"));
 /// ```
 #[must_use]
 pub fn action_command(token: &OutputToken, editor: &str) -> Option<String> {
@@ -76,18 +122,48 @@ pub fn action_command(token: &OutputToken, editor: &str) -> Option<String> {
     if !is_safe_path(path) {
         return None;
     }
-    let cmd = editor_name(editor);
-    let code = matches!(cmd, "code" | "codium" | "cursor");
-    // Code and Helix take a single file:line:column word. Vim and Nano
-    // take the position as a separate argument before the file name.
-    let quoted = quote_literal_word(if code || cmd == "hx" { raw } else { path })?;
-    Some(match position {
-        Some(_) if code => format!("{cmd} --goto {quoted}"),
-        None if code => format!("{cmd} {quoted}"),
-        Some((line, Some(col))) if cmd == "nano" => format!("nano +{line},{col} -- {quoted}"),
-        Some((line, _)) if cmd != "hx" => format!("{cmd} +{line} -- {quoted}"),
-        _ => format!("{cmd} -- {quoted}"),
-    })
+    let cmd = canonical_editor_name(editor)?;
+    match cmd {
+        "code" | "codium" | "cursor" => {
+            let quoted = quote_literal_word(if position.is_some() { raw } else { path })?;
+            Some(if position.is_some() {
+                format!("{cmd} --goto {quoted}")
+            } else {
+                format!("{cmd} {quoted}")
+            })
+        }
+        "zed" | "zeditor" | "subl" => {
+            let quoted = quote_literal_word(if position.is_some() { raw } else { path })?;
+            Some(format!("{cmd} {quoted}"))
+        }
+        "hx" | "helix" => {
+            let quoted = quote_literal_word(if position.is_some() { raw } else { path })?;
+            Some(format!("{cmd} -- {quoted}"))
+        }
+        "nano" => {
+            let quoted = quote_literal_word(path)?;
+            Some(match position {
+                Some((line, Some(col))) => format!("nano +{line},{col} -- {quoted}"),
+                Some((line, None)) => format!("nano +{line} -- {quoted}"),
+                None => format!("nano -- {quoted}"),
+            })
+        }
+        "micro" | "emacs" | "emacsclient" | "kak" => {
+            let quoted = quote_literal_word(path)?;
+            Some(match position {
+                Some((line, Some(col))) => format!("{cmd} +{line}:{col} -- {quoted}"),
+                Some((line, None)) => format!("{cmd} +{line} -- {quoted}"),
+                None => format!("{cmd} -- {quoted}"),
+            })
+        }
+        _ => {
+            let quoted = quote_literal_word(path)?;
+            Some(match position {
+                Some((line, _)) => format!("{cmd} +{line} -- {quoted}"),
+                None => format!("{cmd} -- {quoted}"),
+            })
+        }
+    }
 }
 
 /// Parses a validated `path:LINE` or `path:LINE:COL` location token.
@@ -174,7 +250,7 @@ fn has_forbidden_char(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::action_command;
+    use super::{SUPPORTED_EDITORS, action_command, canonical_editor_name};
     use crate::output::scan_output;
     use crate::proto::{OutputToken, OutputTokenKind};
 
@@ -198,17 +274,30 @@ mod tests {
             ("nvim", "nvim +42 -- src/main.rs"),
             ("nano", "nano +42,7 -- src/main.rs"),
             ("hx", "hx -- src/main.rs:42:7"),
+            ("helix", "helix -- src/main.rs:42:7"),
+            ("micro", "micro +42:7 -- src/main.rs"),
             ("code", "code --goto src/main.rs:42:7"),
             ("codium", "codium --goto src/main.rs:42:7"),
             ("cursor", "cursor --goto src/main.rs:42:7"),
+            ("zed", "zed src/main.rs:42:7"),
+            ("zeditor", "zeditor src/main.rs:42:7"),
+            ("subl", "subl src/main.rs:42:7"),
+            ("emacs", "emacs +42:7 -- src/main.rs"),
+            ("emacsclient", "emacsclient +42:7 -- src/main.rs"),
+            ("kak", "kak +42:7 -- src/main.rs"),
             ("/usr/bin/vim", "vim +42 -- src/main.rs"),
             ("/bin/vi", "vi +42 -- src/main.rs"),
             ("/usr/local/bin/nvim", "nvim +42 -- src/main.rs"),
             ("/usr/bin/nano", "nano +42,7 -- src/main.rs"),
             ("/opt/homebrew/bin/hx", "hx -- src/main.rs:42:7"),
+            ("/usr/bin/helix", "helix -- src/main.rs:42:7"),
+            ("/usr/bin/micro", "micro +42:7 -- src/main.rs"),
             ("/usr/bin/code", "code --goto src/main.rs:42:7"),
             ("/usr/bin/codium", "codium --goto src/main.rs:42:7"),
             ("/usr/local/bin/cursor", "cursor --goto src/main.rs:42:7"),
+            ("/usr/bin/zeditor", "zeditor src/main.rs:42:7"),
+            ("/usr/bin/subl", "subl src/main.rs:42:7"),
+            ("/usr/bin/emacs", "emacs +42:7 -- src/main.rs"),
         ];
         for (editor, expected) in cases {
             assert_eq!(
@@ -216,6 +305,9 @@ mod tests {
                 Some(expected),
                 "editor={editor}"
             );
+        }
+        for editor in SUPPORTED_EDITORS {
+            assert_eq!(canonical_editor_name(editor), Some(*editor));
         }
     }
 
@@ -228,9 +320,17 @@ mod tests {
             ("nvim", "nvim +42 -- src/main.rs"),
             ("nano", "nano +42 -- src/main.rs"),
             ("hx", "hx -- src/main.rs:42"),
+            ("helix", "helix -- src/main.rs:42"),
+            ("micro", "micro +42 -- src/main.rs"),
             ("code", "code --goto src/main.rs:42"),
             ("codium", "codium --goto src/main.rs:42"),
             ("cursor", "cursor --goto src/main.rs:42"),
+            ("zed", "zed src/main.rs:42"),
+            ("zeditor", "zeditor src/main.rs:42"),
+            ("subl", "subl src/main.rs:42"),
+            ("emacs", "emacs +42 -- src/main.rs"),
+            ("emacsclient", "emacsclient +42 -- src/main.rs"),
+            ("kak", "kak +42 -- src/main.rs"),
         ];
         for (editor, expected) in cases {
             assert_eq!(
@@ -250,9 +350,17 @@ mod tests {
             ("nvim", "nvim -- src/main.rs"),
             ("nano", "nano -- src/main.rs"),
             ("hx", "hx -- src/main.rs"),
+            ("helix", "helix -- src/main.rs"),
+            ("micro", "micro -- src/main.rs"),
             ("code", "code src/main.rs"),
             ("codium", "codium src/main.rs"),
             ("cursor", "cursor src/main.rs"),
+            ("zed", "zed src/main.rs"),
+            ("zeditor", "zeditor src/main.rs"),
+            ("subl", "subl src/main.rs"),
+            ("emacs", "emacs -- src/main.rs"),
+            ("emacsclient", "emacsclient -- src/main.rs"),
+            ("kak", "kak -- src/main.rs"),
         ];
         for (editor, expected) in cases {
             assert_eq!(
@@ -264,16 +372,16 @@ mod tests {
     }
 
     #[test]
-    fn unknown_flagged_empty_and_hostile_editors_fallback_to_vim() {
+    fn unknown_flagged_empty_relative_and_hostile_editors_return_none() {
         let loc = tok(OutputTokenKind::Location, "src/main.rs:42:7");
         let path = tok(OutputTokenKind::Path, "src/main.rs");
-        let fallbacks = [
+        let rejected = [
             "",
             "   ",
-            "emacs",
-            "subl",
             "gedit",
             "sh",
+            "omarchy-launch-editor",
+            "omarchy-launch-editor --inline",
             "VIM",
             "NVIM",
             "vim -u NONE",
@@ -293,20 +401,24 @@ mod tests {
             "nvim\tid",
             "nvim\u{202E}",
             "nvim/",
+            "./nvim",
+            "bin/nvim",
             "../bin/nvim",
+            "/usr/./bin/nvim",
             "//server/bin/nvim",
             "file:///usr/bin/nvim",
         ];
-        for editor in fallbacks {
+        for editor in rejected {
+            assert_eq!(canonical_editor_name(editor), None, "editor={editor:?}");
             assert_eq!(
-                action_command(&loc, editor).as_deref(),
-                Some("vim +42 -- src/main.rs"),
-                "loc fallback for editor={editor:?}"
+                action_command(&loc, editor),
+                None,
+                "loc rejected for editor={editor:?}"
             );
             assert_eq!(
-                action_command(&path, editor).as_deref(),
-                Some("vim -- src/main.rs"),
-                "path fallback for editor={editor:?}"
+                action_command(&path, editor),
+                None,
+                "path rejected for editor={editor:?}"
             );
         }
     }

@@ -6,6 +6,7 @@ mod config_write;
 // and calls `run_doctor_with_args`, leaving that wrapper unused in this binary.
 #[allow(dead_code)]
 mod doctor;
+mod editor;
 mod history;
 mod history_store;
 mod plugins;
@@ -13,6 +14,7 @@ mod reactor;
 mod settings;
 mod shell;
 mod statusbar;
+mod terminal;
 mod theme_watch;
 mod tour;
 
