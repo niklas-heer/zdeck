@@ -233,7 +233,14 @@ impl SessionBuilder {
     /// # Errors
     /// Returns an error when the binary cannot be built or the PTY cannot be spawned.
     pub fn spawn(self) -> Result<Session, E2eError> {
-        let binary = zdeck_binary()?;
+        self.spawn_binary(&zdeck_binary()?)
+    }
+
+    /// Starts a specific build in the same isolated PTY used by the tests.
+    ///
+    /// # Errors
+    /// Returns an error when the terminal or process cannot be started.
+    pub fn spawn_binary(self, binary: &Path) -> Result<Session, E2eError> {
         let home = tempfile::Builder::new().prefix("zdeck-e2e-").tempdir()?;
         let config = home.path().join(".config");
         let runtime = home.path().join("run");
@@ -256,7 +263,7 @@ impl SessionBuilder {
                 pixel_height: 0,
             })
             .map_err(|error| pty_error("openpty", error))?;
-        let mut cmd = CommandBuilder::new(&binary);
+        let mut cmd = CommandBuilder::new(binary);
         cmd.args(&self.args);
         cmd.env_clear();
         cmd.env("HOME", home.path());

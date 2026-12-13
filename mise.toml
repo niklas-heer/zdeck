@@ -29,6 +29,15 @@ run = "cargo run --release -p zdeck-sim --bin zdeck-bench"
 description = "Run release performance benchmarks and enforce p95 latency budgets"
 run = "cargo run --release -p zdeck-sim --bin zdeck-bench -- --check-budgets"
 
+[tasks.bench-tasks]
+description = "Measure Alt-T task discovery on a generated large monorepo (opt-in, no budgets)"
+run = "cargo run --release -p zdeck-providers --example task_discovery_bench --"
+
+[tasks.bench-input]
+description = "Measure typing in the real task picker during a large scan"
+depends = ["build"]
+run = 'cargo run --release -p zdeck-e2e --example task_input -- "${CARGO_TARGET_DIR:-target}/release/zdeck"'
+
 [tasks.soak]
 description = "Run a 20,000-seed release DST soak campaign"
 run = "cargo run --release -p zdeck-sim --bin zdeck-soak -- --seeds 20000 --deep-every 25"
