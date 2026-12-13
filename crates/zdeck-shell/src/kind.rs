@@ -213,7 +213,8 @@ impl BashCapabilities {
 /// Requested shell, from a flag or the config file.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ShellSelector {
-    /// Follow `$SHELL` when it names Zsh or Bash, else Zsh.
+    /// Follow an absolute `$SHELL` that names Zsh or Bash. [`resolve_shell`]
+    /// falls back to Zsh; the CLI first looks for `zsh`, then `bash`, on `PATH`.
     Auto,
     /// `zsh` from `PATH`.
     Zsh,
@@ -248,6 +249,8 @@ pub enum ShellSource {
     Config,
     /// `$SHELL`, consulted by [`ShellSelector::Auto`].
     EnvShell,
+    /// Found on `PATH` because `$SHELL` named no usable Zsh or Bash.
+    Path,
     /// Nothing selected a shell, so `zdeck` uses Zsh.
     Default,
 }
@@ -297,7 +300,9 @@ pub fn infer_kind_from_path(path: &Path) -> Option<ShellKind> {
 /// Explicit selectors report [`ShellSource::Flag`]; a caller that read the
 /// selector from `config.toml` overwrites [`ResolvedShell::source`] with
 /// [`ShellSource::Config`]. `env_shell` is the value of `$SHELL`, consulted
-/// only by [`ShellSelector::Auto`]. Nothing is executed or probed.
+/// only by [`ShellSelector::Auto`], which ignores a relative `$SHELL` because
+/// it would resolve against an untrusted working directory. Nothing is
+/// executed or probed.
 ///
 /// # Errors
 /// Returns a message when a [`ShellSelector::Path`] names neither Zsh nor Bash.
@@ -326,9 +331,9 @@ pub fn resolve_shell(
                 )
             }),
         ShellSelector::Auto => Ok(env_shell
-            .filter(|shell| !shell.is_empty())
-            .and_then(|shell| {
-                let path = PathBuf::from(shell);
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .and_then(|path| {
                 infer_kind_from_path(&path).map(|kind| ResolvedShell {
                     kind,
                     path,
@@ -445,7 +450,13 @@ mod tests {
             resolve_shell(&ShellSelector::Auto, Some("/bin/zsh")).map(|r| (r.kind, r.path)),
             Ok((ShellKind::Zsh, PathBuf::from("/bin/zsh")))
         );
-        for env in [None, Some(""), Some("/usr/bin/fish")] {
+        for env in [
+            None,
+            Some(""),
+            Some("/usr/bin/fish"),
+            Some("bash"),
+            Some("./zsh"),
+        ] {
             assert_eq!(
                 resolve_shell(&ShellSelector::Auto, env),
                 Ok(ResolvedShell::default_zsh())

@@ -93,7 +93,7 @@ While a command runs, the bridge uses a private keymap in which every byte, incl
 
 ### Shell boundary
 
-`zdeck-shell` names the hosted shell with `ShellKind::Zsh` or `ShellKind::Bash`. `resolve_shell` maps a `--shell`, `--zsh`, or `--bash` flag, the `shell` key in `config.toml`, or `$SHELL` (for `auto`) to a `ShellKind` and an executable. It never runs the shell. Zsh is the default.
+`zdeck-cli` checks the shell flags, then the config file, then the installed shells. Automatic detection checks an absolute `$SHELL` and searches absolute `PATH` entries for Zsh and Bash in that order. `zdeck-shell` maps the choice to `ShellKind::Zsh` or `ShellKind::Bash` without doing file I/O.
 
 For Bash, `zdeck-shell` also parses the version into a `BashTier`. Each tier enables one more capability: typeahead recovery (4.3+), `$EPOCHREALTIME` durations (5.0+), and `PROMPT_COMMAND` arrays (5.1+).
 
@@ -101,7 +101,7 @@ For Bash, `zdeck-shell` also parses the version into a `BashTier`. Each tier ena
 
 `zdeck-core` has no `ShellKind`. Three `DeckConfig` flags describe the only behavior that differs between the shells:
 
-| Flag | Zsh (default) | Bash |
+| Flag | Zsh | Bash |
 | --- | --- | --- |
 | `strip_after_echo` | `true`: drop the newline ZLE prints after it echoes the line. | `false`: Bash sends `echoed` before the command runs, so the next byte is real output. |
 | `defer_sync_to_ready` | `false`: send `Sync`, `Names`, and the history seed on `end`. | `true`: wait for the first `ready`, because Bash runs `bind -x` handlers only while Readline reads a line. |

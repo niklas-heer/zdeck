@@ -193,6 +193,27 @@ fn session_config(file_cfg: &FileConfig, kind: ShellKind, nonce: &str) -> zdeck_
     deck_config
 }
 
+fn select_shell(
+    options: &Options,
+    file_cfg: &FileConfig,
+) -> io::Result<(ResolvedShell, Option<String>)> {
+    let env_shell = std::env::var("SHELL").ok();
+    let (shell, shell_warning) = resolve_session_shell(
+        options.shell.as_ref(),
+        file_cfg.shell.as_deref(),
+        env_shell.as_deref(),
+    )
+    .map_err(io::Error::other)?;
+    // A bare fallback would search the current directory on a relative PATH.
+    if shell.source == zdeck_shell::ShellSource::Default {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "No Bash or Zsh found. Set --shell to an absolute executable path.",
+        ));
+    }
+    Ok((shell, shell_warning))
+}
+
 fn run(options: &Options) -> io::Result<i32> {
     if !io::stdin().is_terminal() {
         return Err(io::Error::other(
@@ -203,13 +224,7 @@ fn run(options: &Options) -> io::Result<i32> {
         .config_path
         .as_deref()
         .map_or_else(FileConfig::load_default, FileConfig::load_from);
-    let env_shell = std::env::var("SHELL").ok();
-    let (shell, shell_warning) = resolve_session_shell(
-        options.shell.as_ref(),
-        file_cfg.shell.as_deref(),
-        env_shell.as_deref(),
-    )
-    .map_err(io::Error::other)?;
+    let (shell, shell_warning) = select_shell(options, &file_cfg)?;
     if options.native {
         return run_native(options, &shell);
     }

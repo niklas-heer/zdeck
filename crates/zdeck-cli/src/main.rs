@@ -25,10 +25,10 @@ use zdeck_tui::theme::ThemeError;
 
 /// Usage text printed by `zdeck --help`.
 const USAGE: &str = "\
-zdeck - a flight deck for Zsh
+zdeck - one install for Bash and Zsh
 
 Usage:
-  zdeck [options]             Start an interactive session wrapping a persistent Zsh
+  zdeck [options]             Start an interactive Bash or Zsh session
   zdeck doctor [--json] [--shell <auto|zsh|bash|path>]
                               Check the environment and optional integrations
   zdeck plugins <check|test|diff|list|trust|iface> [options]
@@ -46,11 +46,11 @@ Usage:
   zdeck help                  Print this help
 
 Options:
-  -l, --login                 Start Zsh as a login shell
+  -l, --login                 Start the selected shell as a login shell
       --native                Run the plain shell with no zdeck hooks (raw passthrough)
       --theme <name|path>     Use a built-in theme or a TOML theme file for this session
       --shell <auto|zsh|bash|path>
-                              Host this shell (default zsh; auto follows $SHELL)
+                              Host this shell (auto checks $SHELL, then PATH)
       --zsh <path>            Use this Zsh executable instead of `zsh` from PATH
       --bash <path>           Host Bash from this executable
       --config <path>         Read this config file instead of the default

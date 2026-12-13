@@ -2,33 +2,41 @@
 
 `zdeck` can host Bash instead of Zsh. It supports every Bash from 3.2 (the stock macOS `/bin/bash`) to 5.3. Every supported version gets the full inline editor. Newer versions unlock a few extra features, listed in [Version tiers](#version-tiers).
 
-Zsh stays the default. If you never set `shell` or pass a shell flag, `zdeck` starts Zsh exactly as before.
+Plain `zdeck` starts your login shell when it is Bash or Zsh. On a machine with only Bash, it starts Bash without any setup. See [How zdeck picks a shell](#how-zdeck-picks-a-shell).
 
 ## Quickstart
 
-Pick Bash for one session with a command-line flag:
+Pick Bash for one session with a command-line flag.
 
 ```sh
 zdeck --shell bash                      # first bash on $PATH
-zdeck --shell auto                      # follow $SHELL (bash or zsh)
+zdeck --shell auto                      # same choice as plain zdeck
 zdeck --bash /opt/homebrew/bin/bash     # this executable is Bash
 ```
 
-Or make it permanent in `config.toml`:
+Set a lasting preference in `config.toml`.
 
 ```toml
-shell = "bash"   # or "auto" to follow $SHELL
+shell = "bash"   # or "auto" for the same choice as plain zdeck
 ```
 
 You can also switch the `Shell` setting in the Behavior section of `zdeck settings`. See [Configuration](configuration.md#options) for all values.
 
-`zdeck` picks the shell in this order:
+## How zdeck picks a shell
 
-1. A command-line flag: `--shell`, `--zsh <path>`, or `--bash <path>`. Only one of them may be given.
+`zdeck` checks these sources in order.
+
+1. A command-line flag such as `--shell`, `--zsh <path>` or `--bash <path>`. Choose one.
 2. `shell` in `config.toml`.
-3. Zsh.
+3. `$SHELL`, your login shell, when it is a full path such as `/bin/bash` to an installed Bash or Zsh.
+4. The first `zsh` on your `PATH`.
+5. The first `bash` on your `PATH`.
 
-`auto` reads `$SHELL`. If `$SHELL` is unset or names neither Zsh nor Bash, `zdeck` uses Zsh.
+`zdeck` skips steps 3 to 5 when you pick a shell with a flag or in `config.toml`. `shell = "auto"` and `--shell auto` run steps 3 to 5, just like plain `zdeck`.
+
+`zdeck` ignores `$SHELL` when it is a relative name such as `bash` or `./zsh`, because it would depend on the current directory. It also skips empty and relative `PATH` entries. If your `config.toml` has a `shell` value that `zdeck` cannot use, it warns and continues with steps 3 to 5.
+
+`zdeck doctor` shows which step chose the shell, for example `[source: $SHELL]` or `[source: PATH]`.
 
 ## Version tiers
 
@@ -60,7 +68,7 @@ On Intel Macs, Homebrew installs to `/usr/local/bin/bash` instead.
 
 ## Check your setup
 
-Run `zdeck doctor --shell bash` to inspect the Bash that `zdeck` would host:
+Plain `zdeck doctor` checks the shell that plain `zdeck` would start. Run `zdeck doctor --shell bash` to inspect the Bash that `zdeck` would host:
 
 ```sh
 zdeck doctor --shell bash
@@ -91,4 +99,4 @@ The report shows the detected Bash version, the active tier, and which features 
 
 ### Zsh is unchanged
 
-Zsh remains the default (`shell = "zsh"`). Adding Bash support did not change how Zsh starts or behaves.
+Adding Bash support did not change how Zsh starts or behaves. To always use Zsh, set `shell = "zsh"`.

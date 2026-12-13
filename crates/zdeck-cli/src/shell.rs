@@ -1,9 +1,13 @@
-//! Choosing the hosted shell from flags, `config.toml`, and `$SHELL`.
+//! Choosing the hosted shell from flags, `config.toml`, `$SHELL`, and `PATH`.
 //!
 //! Precedence: `--shell`/`--zsh`/`--bash`, then `shell` in `config.toml`, then
-//! Zsh. `$SHELL` is consulted only for `auto`. Nothing here runs a shell.
+//! automatic detection. Detection (also used by `auto`) follows `$SHELL` when
+//! it is an absolute path to an executable Zsh or Bash, then looks for `zsh`
+//! and then `bash` in the absolute directories of `PATH`. When nothing is
+//! found, `zdeck` marks the fallback as missing for the reactor and doctor. Detection checks files only; nothing here runs a shell.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use zdeck_shell::{
     ResolvedShell, ShellKind, ShellSelector, ShellSource, infer_kind_from_path, resolve_shell,
@@ -31,6 +35,99 @@ impl ShellFlag {
     }
 }
 
+/// File checks that shell detection needs, so tests can supply a fake system.
+pub trait ShellHost {
+    /// Whether `path` is an executable regular file (symlinks followed).
+    fn is_executable(&self, path: &Path) -> bool;
+    /// Absolute directories of `PATH`, in order. Empty and relative entries
+    /// are left out, because they resolve against the working directory.
+    fn path_dirs(&self) -> Vec<PathBuf>;
+}
+
+/// The real file system and the `PATH` of this process.
+#[derive(Debug, Clone, Default)]
+pub struct SystemHost {
+    path: Option<OsString>,
+}
+
+impl SystemHost {
+    /// Reads `PATH` from the environment.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self {
+            path: std::env::var_os("PATH"),
+        }
+    }
+}
+
+impl ShellHost for SystemHost {
+    fn is_executable(&self, path: &Path) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            meta.is_file() && meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            meta.is_file()
+        }
+    }
+
+    fn path_dirs(&self) -> Vec<PathBuf> {
+        self.path
+            .as_deref()
+            .map(|path| {
+                std::env::split_paths(path)
+                    .filter(|dir| dir.is_absolute())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// Picks a shell without an explicit choice.
+///
+/// Uses `$SHELL` when it is an absolute path that names Zsh or Bash and is
+/// executable. A relative `$SHELL` is ignored, since it would resolve against
+/// an untrusted working directory. Otherwise looks for `zsh`, then `bash`, on
+/// `PATH`. Returns `None` when neither is found.
+#[must_use]
+pub fn detect_shell(env_shell: Option<&str>, host: &impl ShellHost) -> Option<ResolvedShell> {
+    let from_env = env_shell
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && host.is_executable(path))
+        .and_then(|path| {
+            infer_kind_from_path(&path).map(|kind| ResolvedShell {
+                kind,
+                path,
+                source: ShellSource::EnvShell,
+            })
+        });
+    from_env.or_else(|| {
+        let dirs = host.path_dirs();
+        [ShellKind::Zsh, ShellKind::Bash]
+            .into_iter()
+            .find_map(|kind| {
+                dirs.iter()
+                    .map(|dir| dir.join(kind.as_str()))
+                    .find(|candidate| host.is_executable(candidate))
+                    .map(|path| ResolvedShell {
+                        kind,
+                        path,
+                        source: ShellSource::Path,
+                    })
+            })
+    })
+}
+
+/// [`detect_shell`], or `zsh` from `PATH` when nothing was found.
+fn detect_or_zsh(env_shell: Option<&str>, host: &impl ShellHost) -> ResolvedShell {
+    detect_shell(env_shell, host).unwrap_or_else(ResolvedShell::default_zsh)
+}
+
 /// Parses a `--shell` value, rejecting paths that name neither Zsh nor Bash.
 ///
 /// # Errors
@@ -49,10 +146,10 @@ pub fn parse_shell_value(value: Option<&str>) -> Result<ShellSelector, String> {
     Ok(selector)
 }
 
-/// Resolves the session shell.
+/// Resolves the session shell against this process's `PATH` and file system.
 ///
 /// Returns the shell and, when the config file's `shell` value was unusable
-/// and Zsh was used instead, a warning to show.
+/// and detection was used instead, a warning to show.
 ///
 /// # Errors
 /// Returns a message when a command-line selector cannot be resolved.
@@ -60,6 +157,19 @@ pub fn resolve_session_shell(
     flag: Option<&ShellFlag>,
     config_shell: Option<&str>,
     env_shell: Option<&str>,
+) -> Result<(ResolvedShell, Option<String>), String> {
+    resolve_session_shell_in(flag, config_shell, env_shell, &SystemHost::from_env())
+}
+
+/// [`resolve_session_shell`] with an explicit [`ShellHost`].
+///
+/// # Errors
+/// Returns a message when a command-line selector cannot be resolved.
+pub fn resolve_session_shell_in(
+    flag: Option<&ShellFlag>,
+    config_shell: Option<&str>,
+    env_shell: Option<&str>,
+    host: &impl ShellHost,
 ) -> Result<(ResolvedShell, Option<String>), String> {
     let explicit = |kind: ShellKind, path: &PathBuf| ResolvedShell {
         kind,
@@ -69,88 +179,283 @@ pub fn resolve_session_shell(
     match flag {
         Some(ShellFlag::Zsh(path)) => return Ok((explicit(ShellKind::Zsh, path), None)),
         Some(ShellFlag::Bash(path)) => return Ok((explicit(ShellKind::Bash, path), None)),
+        Some(ShellFlag::Select(ShellSelector::Auto)) => {
+            return Ok((detect_or_zsh(env_shell, host), None));
+        }
         Some(ShellFlag::Select(selector)) => {
             return resolve_shell(selector, env_shell).map(|shell| (shell, None));
         }
         None => {}
     }
     let Some(value) = config_shell else {
-        return Ok((ResolvedShell::default_zsh(), None));
+        return Ok((detect_or_zsh(env_shell, host), None));
     };
-    match ShellSelector::parse(value).and_then(|selector| resolve_shell(&selector, env_shell)) {
-        Ok(mut shell) => {
-            if shell.source == ShellSource::Flag {
+    match ShellSelector::parse(value) {
+        Ok(ShellSelector::Auto) => Ok((detect_or_zsh(env_shell, host), None)),
+        Ok(selector) => match resolve_shell(&selector, env_shell) {
+            Ok(mut shell) => {
                 shell.source = ShellSource::Config;
+                Ok((shell, None))
             }
-            Ok((shell, None))
-        }
-        Err(err) => Ok((
-            ResolvedShell::default_zsh(),
-            Some(format!("shell = {value:?}: {err}; using zsh")),
-        )),
+            Err(err) => Ok(invalid_config(value, &err, env_shell, host)),
+        },
+        Err(err) => Ok(invalid_config(value, &err, env_shell, host)),
     }
+}
+
+/// Falls back to detection for an unusable `shell` setting, with a warning.
+fn invalid_config(
+    value: &str,
+    err: &str,
+    env_shell: Option<&str>,
+    host: &impl ShellHost,
+) -> (ResolvedShell, Option<String>) {
+    let shell = detect_or_zsh(env_shell, host);
+    let warning = format!("shell = {value:?}: {err}; using {}", shell.kind);
+    (shell, Some(warning))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
+    /// A fake system: a set of executable files and the `PATH` directories.
+    struct FakeHost {
+        executables: BTreeSet<PathBuf>,
+        path: Vec<PathBuf>,
+    }
+
+    impl FakeHost {
+        fn new(executables: &[&str], path: &[&str]) -> Self {
+            Self {
+                executables: executables.iter().map(PathBuf::from).collect(),
+                path: path.iter().map(PathBuf::from).collect(),
+            }
+        }
+    }
+
+    impl ShellHost for FakeHost {
+        fn is_executable(&self, path: &Path) -> bool {
+            self.executables.contains(path)
+        }
+
+        fn path_dirs(&self) -> Vec<PathBuf> {
+            self.path.clone()
+        }
+    }
+
+    fn found(kind: ShellKind, path: &str, source: ShellSource) -> ResolvedShell {
+        ResolvedShell {
+            kind,
+            path: PathBuf::from(path),
+            source,
+        }
+    }
+
+    const PATH: &[&str] = &["/usr/local/bin", "/usr/bin", "/bin"];
+
+    fn plain(env: Option<&str>, host: &FakeHost) -> ResolvedShell {
+        let (shell, warning) = resolve_session_shell_in(None, None, env, host).unwrap();
+        assert_eq!(warning, None);
+        shell
+    }
+
     #[test]
-    fn nothing_selected_means_plain_zsh() {
+    fn plain_zdeck_follows_an_executable_env_shell() {
+        let host = FakeHost::new(&["/bin/bash", "/usr/bin/zsh"], PATH);
         assert_eq!(
-            resolve_session_shell(None, None, Some("/bin/bash")),
-            Ok((ResolvedShell::default_zsh(), None))
+            plain(Some("/bin/bash"), &host),
+            found(ShellKind::Bash, "/bin/bash", ShellSource::EnvShell)
+        );
+        assert_eq!(
+            plain(Some("/usr/bin/zsh"), &host),
+            found(ShellKind::Zsh, "/usr/bin/zsh", ShellSource::EnvShell)
         );
     }
 
     #[test]
-    fn flags_beat_config() {
-        let (shell, warning) = resolve_session_shell(
+    fn plain_zdeck_finds_zsh_then_bash_on_path() {
+        let both = FakeHost::new(&["/usr/bin/bash", "/usr/bin/zsh"], PATH);
+        let bash_only = FakeHost::new(&["/bin/bash"], PATH);
+        let zsh_only = FakeHost::new(&["/usr/local/bin/zsh"], PATH);
+        for env in [None, Some("")] {
+            assert_eq!(
+                plain(env, &both),
+                found(ShellKind::Zsh, "/usr/bin/zsh", ShellSource::Path)
+            );
+            assert_eq!(
+                plain(env, &bash_only),
+                found(ShellKind::Bash, "/bin/bash", ShellSource::Path)
+            );
+            assert_eq!(
+                plain(env, &zsh_only),
+                found(ShellKind::Zsh, "/usr/local/bin/zsh", ShellSource::Path)
+            );
+        }
+    }
+
+    #[test]
+    fn unusable_env_shell_falls_back_to_path() {
+        let host = FakeHost::new(&["/bin/bash", "/usr/bin/fish", "/tmp/zsh"], PATH);
+        for env in [
+            "/usr/bin/fish",   // not Zsh or Bash
+            "/bin/zsh",        // not installed (inherited from another machine)
+            "zsh",             // relative: would resolve against the cwd
+            "./zsh",           // relative
+            "../tmp/zsh",      // relative, even though /tmp/zsh exists
+            "/usr/bin/zshrc/", // a directory-like path that is not executable
+        ] {
+            assert_eq!(
+                plain(Some(env), &host),
+                found(ShellKind::Bash, "/bin/bash", ShellSource::Path),
+                "SHELL={env}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_found_asks_for_zsh() {
+        let empty = FakeHost::new(&[], PATH);
+        assert_eq!(plain(None, &empty), ResolvedShell::default_zsh());
+        assert_eq!(
+            plain(Some("/bin/bash"), &empty),
+            ResolvedShell::default_zsh()
+        );
+    }
+
+    #[test]
+    fn auto_matches_plain_detection() {
+        let host = FakeHost::new(&["/bin/bash"], PATH);
+        let auto = ShellFlag::Select(ShellSelector::Auto);
+        for config in [None, Some("zsh"), Some("auto")] {
+            assert_eq!(
+                resolve_session_shell_in(Some(&auto), config, Some("/bin/zsh"), &host),
+                Ok((found(ShellKind::Bash, "/bin/bash", ShellSource::Path), None))
+            );
+        }
+        assert_eq!(
+            resolve_session_shell_in(None, Some("auto"), Some("/bin/bash"), &host),
+            Ok((
+                found(ShellKind::Bash, "/bin/bash", ShellSource::EnvShell),
+                None
+            ))
+        );
+    }
+
+    #[test]
+    fn flags_beat_config_and_env() {
+        let host = FakeHost::new(&["/bin/bash", "/bin/zsh"], PATH);
+        let (shell, warning) = resolve_session_shell_in(
             Some(&ShellFlag::Zsh(PathBuf::from("/opt/my-shell"))),
             Some("bash"),
-            None,
+            Some("/bin/bash"),
+            &host,
         )
         .unwrap();
         assert_eq!(
-            (shell.kind, shell.path, shell.source),
-            (
-                ShellKind::Zsh,
-                PathBuf::from("/opt/my-shell"),
-                ShellSource::Flag
-            )
+            shell,
+            found(ShellKind::Zsh, "/opt/my-shell", ShellSource::Flag)
         );
         assert_eq!(warning, None);
 
-        let (shell, _) = resolve_session_shell(
+        let (shell, _) = resolve_session_shell_in(
             Some(&ShellFlag::Bash(PathBuf::from("/usr/local/bin/b5"))),
             None,
-            None,
+            Some("/bin/zsh"),
+            &host,
         )
         .unwrap();
         assert_eq!(shell.kind, ShellKind::Bash);
 
-        let (shell, _) = resolve_session_shell(
-            Some(&ShellFlag::Select(ShellSelector::Auto)),
-            Some("zsh"),
+        let (shell, _) = resolve_session_shell_in(
+            Some(&ShellFlag::Select(ShellSelector::Zsh)),
+            Some("bash"),
             Some("/bin/bash"),
+            &host,
         )
         .unwrap();
+        assert_eq!(shell, found(ShellKind::Zsh, "zsh", ShellSource::Flag));
+    }
+
+    #[test]
+    fn config_beats_env_and_path() {
+        // Explicit names are not probed: a missing shell is reported at spawn.
+        let host = FakeHost::new(&["/bin/zsh"], PATH);
+        let (shell, warning) =
+            resolve_session_shell_in(None, Some("bash"), Some("/bin/zsh"), &host).unwrap();
         assert_eq!(
-            (shell.kind, shell.source),
-            (ShellKind::Bash, ShellSource::EnvShell)
+            (shell, warning),
+            (found(ShellKind::Bash, "bash", ShellSource::Config), None)
+        );
+        let (shell, _) =
+            resolve_session_shell_in(None, Some("/opt/bash"), Some("/bin/zsh"), &host).unwrap();
+        assert_eq!(
+            shell,
+            found(ShellKind::Bash, "/opt/bash", ShellSource::Config)
         );
     }
 
     #[test]
-    fn config_selects_shell_or_warns() {
-        let (shell, warning) = resolve_session_shell(None, Some("bash"), None).unwrap();
+    fn invalid_config_warns_and_detects() {
+        let host = FakeHost::new(&["/bin/bash"], PATH);
+        let (shell, warning) =
+            resolve_session_shell_in(None, Some("/usr/bin/fish"), None, &host).unwrap();
         assert_eq!(
-            (shell.kind, shell.source, warning),
-            (ShellKind::Bash, ShellSource::Config, None)
+            shell,
+            found(ShellKind::Bash, "/bin/bash", ShellSource::Path)
         );
-        let (shell, warning) = resolve_session_shell(None, Some("/usr/bin/fish"), None).unwrap();
+        let warning = warning.expect("warning");
+        assert!(
+            warning.contains("fish") && warning.ends_with("using bash"),
+            "{warning}"
+        );
+
+        let (shell, warning) =
+            resolve_session_shell_in(None, Some(""), None, &FakeHost::new(&[], PATH)).unwrap();
         assert_eq!(shell, ResolvedShell::default_zsh());
-        assert!(warning.is_some_and(|w| w.contains("fish")));
+        assert!(warning.is_some_and(|w| w.ends_with("using zsh")));
+    }
+
+    #[test]
+    fn system_host_skips_relative_path_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let joined = std::env::join_paths([
+            PathBuf::new(),
+            PathBuf::from("relative/bin"),
+            dir.path().to_path_buf(),
+        ])
+        .unwrap();
+        let host = SystemHost { path: Some(joined) };
+        assert_eq!(host.path_dirs(), vec![dir.path().to_path_buf()]);
+        assert_eq!(SystemHost::default().path_dirs(), Vec::<PathBuf>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_host_requires_an_executable_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("bash");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        let host = SystemHost {
+            path: Some(dir.path().as_os_str().to_owned()),
+        };
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!host.is_executable(&script));
+        assert_eq!(detect_shell(None, &host), None);
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(host.is_executable(&script));
+        assert!(!host.is_executable(dir.path()));
+        assert_eq!(
+            detect_shell(None, &host),
+            Some(ResolvedShell {
+                kind: ShellKind::Bash,
+                path: script,
+                source: ShellSource::Path,
+            })
+        );
     }
 
     #[test]

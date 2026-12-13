@@ -154,13 +154,15 @@ impl DoctorReport {
 
 /// Runs environment diagnostics and prints a concise report.
 ///
-/// Passing `--json` as any argument switches to JSON output. Checks the default
-/// shell (`zsh`). Exits successfully when it is usable, and with failure otherwise.
+/// Passing `--json` as any argument switches to JSON output. Checks the shell
+/// plain `zdeck` would pick without a config file (see [`crate::shell`]).
+/// Exits successfully when it is usable, and with failure otherwise.
 pub fn run_doctor() -> ExitCode {
-    run_doctor_with_args(
-        std::env::args_os().any(|arg| arg == "--json"),
-        &ResolvedShell::default_zsh(),
-    )
+    let env_shell = std::env::var("SHELL").ok();
+    let shell =
+        crate::shell::detect_shell(env_shell.as_deref(), &crate::shell::SystemHost::from_env())
+            .unwrap_or_else(ResolvedShell::default_zsh);
+    run_doctor_with_args(std::env::args_os().any(|arg| arg == "--json"), &shell)
 }
 
 /// Runs diagnostics and prints either the text table or JSON.
@@ -311,6 +313,7 @@ pub const fn source_label(source: ShellSource) -> &'static str {
         ShellSource::Flag => "flag",
         ShellSource::Config => "config",
         ShellSource::EnvShell => "$SHELL",
+        ShellSource::Path => "PATH",
         ShellSource::Default => "default",
     }
 }

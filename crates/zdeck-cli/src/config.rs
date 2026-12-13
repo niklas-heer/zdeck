@@ -143,7 +143,7 @@ pub struct FileConfig {
     pub statusbar: StatusBarConfig,
     /// `auto` (the default), `omarchy`, a preset name, or a path to a TOML theme file.
     pub theme: Option<String>,
-    /// Hosted shell: `zsh` (the default), `bash`, `auto` (follow `$SHELL`), or a path.
+    /// Hosted shell: automatic detection (default), `zsh`, `bash`, or a path.
     pub shell: Option<String>,
     /// Behavior of `Up` on a single-line prompt: `search` (default) or `cycle`.
     pub up_key_mode: Option<UpKeySetting>,

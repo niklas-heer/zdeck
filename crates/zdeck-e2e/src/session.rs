@@ -260,6 +260,9 @@ impl SessionBuilder {
         cmd.args(&self.args);
         cmd.env_clear();
         cmd.env("HOME", home.path());
+        // portable-pty may inherit the account shell independently of env_clear.
+        // Leave detection to the fixture PATH unless the test specifies SHELL.
+        cmd.env("SHELL", "");
         cmd.env("PATH", std::env::var_os("PATH").unwrap_or_default());
         cmd.env("TERM", "xterm-256color");
         cmd.env("LANG", "C.UTF-8");

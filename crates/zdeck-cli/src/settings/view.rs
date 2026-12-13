@@ -623,24 +623,33 @@ fn sample_bar(values: &Values, theme: &Theme) -> StatusBar {
     bar.segments = BUILTINS
         .iter()
         .filter(|builtin| segment_allowed(&values.statusbar, builtin.name))
-        .filter_map(|builtin| sample_segment(builtin.name, theme))
+        .filter_map(|builtin| sample_segment(builtin.name, theme, shell_name(&values.shell)))
         .collect();
     bar
 }
 
-/// The shell named in the preview: `auto` shows `zsh`, a path its file name.
+/// The shell named in the preview: `auto` shows the detected shell, a path its file name.
 fn shell_name(shell: &str) -> &str {
     match shell {
-        "auto" => "zsh",
+        "auto" => {
+            static DETECTED: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+            DETECTED.get_or_init(|| {
+                crate::shell::detect_shell(
+                    std::env::var("SHELL").ok().as_deref(),
+                    &crate::shell::SystemHost::from_env(),
+                )
+                .map_or("auto", |shell| shell.kind.as_str())
+            })
+        }
         path => path.rsplit('/').next().unwrap_or(path),
     }
 }
 
 /// Sample text, style, priority, and icon for a built-in segment.
-fn sample_segment(name: &str, theme: &Theme) -> Option<StatusSegment> {
+fn sample_segment(name: &str, theme: &Theme, shell: &str) -> Option<StatusSegment> {
     let glyph = |glyph: Glyph| theme.glyph(glyph).trim().to_owned();
     let (text, style_name, priority, icon) = match name {
-        "shell" => ("zsh", "muted", 30, glyph(Glyph::Command)),
+        "shell" => (shell, "muted", 30, glyph(Glyph::Command)),
         "directory" => ("~/projects/zdeck", "accent", 90, glyph(Glyph::Dir)),
         "git" => ("main +2 ~1 ↑1", "warn", 80, glyph(Glyph::GitBranch)),
         "venv" => (".venv", "muted", 50, String::new()),

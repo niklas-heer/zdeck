@@ -1,6 +1,6 @@
 //! Tests for the TOML config loader and `zdeck doctor` diagnostics.
 //!
-//! `zdeck-cli` is a binary crate, so the two modules under test are compiled
+//! `zdeck-cli` is a binary crate, so the modules under test are compiled
 //! into this test crate directly from their source files.
 
 #![allow(clippy::expect_used)]
@@ -13,6 +13,10 @@ mod config;
 #[allow(dead_code)]
 #[path = "../src/doctor.rs"]
 mod doctor;
+
+#[allow(dead_code)]
+#[path = "../src/shell.rs"]
+mod shell;
 
 use std::path::{Path, PathBuf};
 
@@ -541,6 +545,7 @@ fn source_labels_name_every_origin() {
     assert_eq!(source_label(ShellSource::Flag), "flag");
     assert_eq!(source_label(ShellSource::Config), "config");
     assert_eq!(source_label(ShellSource::EnvShell), "$SHELL");
+    assert_eq!(source_label(ShellSource::Path), "PATH");
     assert_eq!(source_label(ShellSource::Default), "default");
 }
 
@@ -817,6 +822,52 @@ fn doctor_binary_follows_the_config_shell() {
     assert!(json.contains(r#""name":"bash","status":"#), "{json}");
     assert!(json.contains("[source: config]"), "{json}");
     assert!(json.contains(r#""name":"shell","status":"ok""#), "{json}");
+}
+
+/// Finds `name` in the inherited `PATH`, as the real shell to link to.
+fn find_on_inherited_path(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_doctor_finds_bash_when_it_is_the_only_shell() {
+    let Some(real_bash) = find_on_inherited_path("bash") else {
+        eprintln!("skipping: no bash on PATH");
+        return;
+    };
+    let home = tempfile::tempdir().expect("tempdir");
+    let bin = home.path().join("bin");
+    std::fs::create_dir(&bin).expect("bin");
+    std::os::unix::fs::symlink(&real_bash, bin.join("bash")).expect("symlink");
+    let bash = bin.join("bash");
+    // No `$SHELL`, a relative `$SHELL`, and a `$SHELL` naming a missing Zsh
+    // all fall through to the only shell on `PATH`.
+    for env_shell in [None, Some("bash"), Some("/nonexistent/zsh")] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zdeck"));
+        cmd.args(["doctor", "--json"])
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env("PATH", &bin)
+            .env_remove("SHELL")
+            .stdin(std::process::Stdio::null());
+        if let Some(value) = env_shell {
+            cmd.env("SHELL", value);
+        }
+        let output = cmd.output().expect("run zdeck doctor");
+        let json = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(0), "SHELL={env_shell:?}: {json}");
+        assert!(
+            json.contains(r#""name":"bash","status":"ok","required":true"#),
+            "{json}"
+        );
+        assert!(
+            json.contains(&format!("at {} [source: PATH]", bash.display())),
+            "SHELL={env_shell:?}: {json}"
+        );
+    }
 }
 
 #[test]

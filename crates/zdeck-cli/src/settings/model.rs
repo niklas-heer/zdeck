@@ -25,7 +25,7 @@ pub const DURATION_CHOICES: [u64; 4] = [500, 1_000, 2_000, 5_000];
 /// `shell` choices offered by the selector, before any custom path.
 pub const SHELL_CHOICES: [&str; 3] = ["zsh", "bash", "auto"];
 /// Shell used when `config.toml` does not set `shell`.
-pub const DEFAULT_SHELL: &str = "zsh";
+pub const DEFAULT_SHELL: &str = "auto";
 
 /// A tab of the settings screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -614,7 +614,7 @@ impl Model {
             .to_owned(),
             Field::Duration => "Show how long commands took past this time".to_owned(),
             Field::Shell if SHELL_CHOICES.contains(&self.values.shell.as_str()) => {
-                "Shell wrapped by zdeck (zsh, bash 3.2+, or auto from $SHELL); applies on next launch"
+                "Shell wrapped by zdeck (zsh, bash 3.2+, or auto from $SHELL or PATH); applies on next launch"
                     .to_owned()
             }
             Field::Shell => "Custom shell executable; applies on next launch".to_owned(),
@@ -1178,7 +1178,7 @@ mod tests {
         assert!(values.show_info_panel);
         assert_eq!(values.max_menu_rows, 8);
         assert_eq!(values.duration_ms, 2_000);
-        assert_eq!(values.shell, "zsh");
+        assert_eq!(values.shell, "auto");
         assert!(!model.dirty());
     }
 
@@ -1294,7 +1294,7 @@ mod tests {
     fn shell_cycles_through_zsh_bash_and_auto() {
         let mut model = model("");
         select_shell(&mut model);
-        assert_eq!(model.value_label(Field::Shell), "zsh");
+        assert_eq!(model.value_label(Field::Shell), "auto");
         assert!(model.description(Field::Shell).contains("bash 3.2+"));
         assert!(
             model
@@ -1302,18 +1302,18 @@ mod tests {
                 .ends_with("applies on next launch")
         );
         press(&mut model, KeyCode::Right);
-        assert_eq!(model.values().shell, "bash");
+        assert_eq!(model.values().shell, "zsh");
         press(&mut model, KeyCode::Right);
-        assert_eq!(model.values().shell, "auto");
+        assert_eq!(model.values().shell, "bash");
         press(&mut model, KeyCode::Enter);
-        assert_eq!(model.values().shell, "zsh", "wraps around");
+        assert_eq!(model.values().shell, "auto", "wraps around");
         assert!(!model.dirty(), "back to the default");
         press(&mut model, KeyCode::Left);
-        assert_eq!(model.values().shell, "auto");
+        assert_eq!(model.values().shell, "bash");
         let Command::Save(patch) = press(&mut model, KeyCode::Char('s')) else {
             panic!("expected a save");
         };
-        assert_eq!(*patch, shell_patch("auto"));
+        assert_eq!(*patch, shell_patch("bash"));
     }
 
     #[test]
