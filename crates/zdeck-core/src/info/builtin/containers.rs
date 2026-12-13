@@ -17,9 +17,15 @@ pub static DOCKER: CommandSpec = CommandSpec::new("docker", "Build, run, and man
                 FlagSpec::both("-i", "--interactive", "Keep STDIN open"),
                 FlagSpec::both("-t", "--tty", "Allocate a pseudo-TTY"),
                 FlagSpec::long("--rm", "Remove the container when it exits"),
-                FlagSpec::both("-p", "--publish", "Publish a port").arg("<host:container>"),
-                FlagSpec::both("-v", "--volume", "Bind mount a volume").arg("<src:dst>"),
-                FlagSpec::both("-e", "--env", "Set an environment variable").arg("<KEY=VALUE>"),
+                FlagSpec::both("-p", "--publish", "Publish a port")
+                    .arg("<host:container>")
+                    .repeatable(),
+                FlagSpec::both("-v", "--volume", "Bind mount a volume")
+                    .arg("<src:dst>")
+                    .repeatable(),
+                FlagSpec::both("-e", "--env", "Set an environment variable")
+                    .arg("<KEY=VALUE>")
+                    .repeatable(),
                 FlagSpec::long("--name", "Name the container").arg("<name>"),
                 FlagSpec::both("-w", "--workdir", "Working directory inside the container")
                     .arg("<dir>"),
@@ -45,7 +51,9 @@ pub static DOCKER: CommandSpec = CommandSpec::new("docker", "Build, run, and man
                 FlagSpec::both("-i", "--interactive", "Keep STDIN open"),
                 FlagSpec::both("-t", "--tty", "Allocate a pseudo-TTY"),
                 FlagSpec::both("-u", "--user", "Run as <user>").arg("<user>"),
-                FlagSpec::both("-e", "--env", "Set an environment variable").arg("<KEY=VALUE>"),
+                FlagSpec::both("-e", "--env", "Set an environment variable")
+                    .arg("<KEY=VALUE>")
+                    .repeatable(),
                 FlagSpec::both("-w", "--workdir", "Working directory inside the container")
                     .arg("<dir>"),
             ])
@@ -68,9 +76,13 @@ pub static DOCKER: CommandSpec = CommandSpec::new("docker", "Build, run, and man
         CommandSpec::new("compose", "Define and run multi-container applications")
             .args("<up | down | logs | ps | build | exec>")
             .flags(&[
-                FlagSpec::both("-f", "--file", "Compose file to use").arg("<path>"),
+                FlagSpec::both("-f", "--file", "Compose file to use")
+                    .arg("<path>")
+                    .repeatable(),
                 FlagSpec::both("-p", "--project-name", "Project name").arg("<name>"),
-                FlagSpec::long("--profile", "Enable a service profile").arg("<profile>"),
+                FlagSpec::long("--profile", "Enable a service profile")
+                    .arg("<profile>")
+                    .repeatable(),
             ])
             .subcommands(&[
                 CommandSpec::new("up", "Create and start services")
@@ -160,6 +172,7 @@ const NAMESPACE_FLAGS: &[FlagSpec] = &[
 pub static KUBECTL: CommandSpec = CommandSpec::new("kubectl", "Control Kubernetes clusters")
     .args("<command> [<type>] [<name>]")
     .flags(NAMESPACE_FLAGS)
+    .inherit_flags()
     .subcommands(&[
         CommandSpec::new("get", "Display one or many resources")
             .args("<type> [<name>]")

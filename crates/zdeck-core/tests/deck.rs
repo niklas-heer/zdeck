@@ -520,9 +520,9 @@ fn tab_inserts_longest_common_prefix() {
 fn tab_with_single_item_accepts_immediately() {
     let mut h = H::new();
     h.boot();
-    open_menu(&mut h, b"git sta", &["status"]);
+    open_menu(&mut h, b"tool sta", &["status"]);
     let fx = h.stdin(b"\t");
-    assert_eq!(h.deck.editor_text(), "git status ");
+    assert_eq!(h.deck.editor_text(), "tool status ");
     assert!(!h.deck.is_menu_open());
     assert_eq!(submits(&fx), NO_SUBMITS);
 }
@@ -541,7 +541,7 @@ fn shift_tab_cycles_backwards() {
 fn stale_generation_replies_are_dropped() {
     let mut h = H::new();
     h.boot();
-    h.stdin(b"git ch\t");
+    h.stdin(b"tool ch\t");
     let stale = h.deck.generation();
     h.stdin(b"e");
     assert!(h.deck.generation() > stale);
@@ -559,7 +559,7 @@ fn stale_generation_replies_are_dropped() {
     h.reply_at(
         stale,
         SourceId::Atuin,
-        QueryData::Ghost(Some("git checkout main".into())),
+        QueryData::Ghost(Some("tool checkout main".into())),
     );
     assert_eq!(h.deck.ghost(), None);
 }
@@ -568,7 +568,7 @@ fn stale_generation_replies_are_dropped() {
 fn late_batches_preserve_selection_identity() {
     let mut h = H::new();
     h.boot();
-    open_menu(&mut h, b"git ", &["rebase", "status"]);
+    open_menu(&mut h, b"tool ", &["rebase", "status"]);
     h.stdin(b"\t");
     h.stdin(b"\t");
     let chosen = h
@@ -601,7 +601,7 @@ fn late_batches_preserve_selection_identity() {
 fn typing_refilters_open_menu_locally() {
     let mut h = H::new();
     h.boot();
-    open_menu(&mut h, b"git c", &["checkout", "commit", "clone"]);
+    open_menu(&mut h, b"tool c", &["checkout", "commit", "clone"]);
     let fx = h.stdin(b"h");
     assert!(fx.iter().any(|e| matches!(e, Effect::CancelQueries { .. })));
     assert!(fx.iter().any(|e| matches!(
@@ -1360,7 +1360,7 @@ fn moving_to_another_word_closes_the_menu() {
 fn tab_on_speculative_menu_still_asks_zsh_once() {
     let mut h = H::new();
     h.boot();
-    h.stdin(b"git ch");
+    h.stdin(b"tool ch");
     let fx = h.feed(Event::Timer(TimerId::COMPLETION_DEBOUNCE));
     assert!(
         !fx.iter()
@@ -1377,14 +1377,14 @@ fn tab_on_speculative_menu_still_asks_zsh_once() {
             .any(|e| matches!(e, Effect::SendShell(ShellRequest::Complete { .. })))
     );
     // The buffer is untouched so Zsh's answer can still merge in.
-    assert_eq!(h.deck.editor_text(), "git ch");
+    assert_eq!(h.deck.editor_text(), "tool ch");
     assert_eq!(h.deck.menu().selected(), Some(0));
     let fx = h.stdin(b"\t");
     assert!(
         !fx.iter()
             .any(|e| matches!(e, Effect::SendShell(ShellRequest::Complete { .. })))
     );
-    assert_eq!(h.deck.editor_text(), "git checkout ");
+    assert_eq!(h.deck.editor_text(), "tool checkout ");
 }
 
 #[test]
@@ -1642,23 +1642,23 @@ fn contextual_examples_use_the_typed_flag_across_both_providers() {
         Size::new(90, 24),
     );
     h.boot();
-    h.stdin(b"grep --invert-match");
+    h.stdin(b"zgrep --invert-match");
     let fx = h.feed(Event::Timer(TimerId::COMPLETION_DEBOUNCE));
     assert!(started_queries(&fx).iter().any(|(src, kind)| {
         *src == SourceId::CommandKnowledge
             && matches!(kind, QueryKind::CommandInfo { flag: Some(f), .. } if f == "--invert-match")
     }));
     for (provider, example) in [
-        (SourceId::Carapace, "grep pattern file"),
+        (SourceId::Carapace, "zgrep pattern file"),
         (
             SourceId::CommandKnowledge,
-            "grep --invert-match pattern file",
+            "zgrep --invert-match pattern file",
         ),
     ] {
         h.reply(
             provider,
             QueryData::CommandInfo(Some(zdeck_core::CommandInfoData {
-                synopsis: "grep".into(),
+                synopsis: "zgrep".into(),
                 summary: "Find lines".into(),
                 active_flag: None,
                 expected_arg: None,
@@ -1671,7 +1671,7 @@ fn contextual_examples_use_the_typed_flag_across_both_providers() {
     };
     assert_eq!(
         info.examples,
-        ["grep --invert-match pattern file", "grep pattern file"]
+        ["zgrep --invert-match pattern file", "zgrep pattern file"]
     );
 }
 

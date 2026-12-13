@@ -43,8 +43,8 @@ const fn preferred_sources(position: &CursorPositionKind) -> &'static [SourceId]
             SourceId::Plugin,
             SourceId::Carapace,
             SourceId::Zsh,
-            SourceId::Filesystem,
             SourceId::Builtin,
+            SourceId::Filesystem,
         ],
         CursorPositionKind::RedirectTarget => &[
             SourceId::Filesystem,

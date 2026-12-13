@@ -1,6 +1,9 @@
 //! Completion menu: triggering providers, merging candidates, Tab
 //! behavior, acceptance with quoting, and the info panel query.
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+
 use super::{Deck, InfoKey};
 use crate::complete;
 use crate::proto::{
@@ -22,30 +25,20 @@ impl Deck {
         let Some(ctx) = self.completion_ctx.as_ref() else {
             return;
         };
-        if ctx.position_kind == CursorPositionKind::CommandPosition {
-            for candidate in &mut items {
-                if candidate.description.is_none()
-                    && matches!(
-                        candidate.kind,
-                        CandidateKind::Command
-                            | CandidateKind::UserCommand
-                            | CandidateKind::Builtin
-                    )
-                    && let Some(summary) = info::builtin::lookup(&candidate.value)
-                        .map(|spec| spec.summary)
-                        .or_else(|| {
-                            (candidate.kind == CandidateKind::Builtin)
-                                .then(|| info::builtin::builtin_summary(&candidate.value))
-                                .flatten()
-                        })
-                {
-                    candidate.description = Some(summary.to_owned());
-                }
+        match ctx.position_kind {
+            CursorPositionKind::CommandPosition => enrich_command_candidates(&mut items),
+            CursorPositionKind::FlagName | CursorPositionKind::SubcommandOrArg => {
+                info::complete::enrich(ctx, &self.names, &mut items);
             }
+            _ => {}
         }
         self.raw_candidates.extend(items);
-        let ranked =
-            complete::merge_and_rank(&self.raw_candidates, &ctx.current_word, &ctx.position_kind);
+        let effective = if ctx.position_kind == CursorPositionKind::FlagName {
+            dedupe_flag_equals(&self.raw_candidates)
+        } else {
+            Cow::Borrowed(self.raw_candidates.as_slice())
+        };
+        let ranked = complete::merge_and_rank(&effective, &ctx.current_word, &ctx.position_kind);
         if self.menu.is_open() {
             self.menu.update_candidates(ranked, self.max_rows());
         } else {
@@ -133,13 +126,13 @@ impl Deck {
         if explicit {
             self.send_zsh_complete(effects);
         }
-        let names = if ctx.position_kind == CursorPositionKind::CommandPosition {
+        let builtins = if ctx.position_kind == CursorPositionKind::CommandPosition {
             self.name_candidates()
         } else {
-            Vec::new()
+            info::complete::builtin_candidates_with_names(&ctx, &self.names)
         };
         self.completion_ctx = Some(ctx);
-        self.merge_candidates(names, effects);
+        self.merge_candidates(builtins, effects);
     }
 
     /// Whether a Cobra `__complete` probe may run for `ctx`: the cursor is on
@@ -311,6 +304,51 @@ pub(super) fn info_key(ctx: &CursorContext) -> InfoKey {
         .cloned()
         .collect();
     (ctx.command.clone(), subcommands)
+}
+
+/// Fills missing command-position descriptions from built-in specs and summaries.
+fn enrich_command_candidates(items: &mut [Candidate]) {
+    for candidate in items {
+        if candidate.description.is_none()
+            && matches!(
+                candidate.kind,
+                CandidateKind::Command | CandidateKind::UserCommand | CandidateKind::Builtin
+            )
+            && let Some(summary) = info::builtin::lookup(&candidate.value)
+                .map(|spec| spec.summary)
+                .or_else(|| {
+                    (candidate.kind == CandidateKind::Builtin)
+                        .then(|| info::builtin::builtin_summary(&candidate.value))
+                        .flatten()
+                })
+        {
+            candidate.description = Some(summary.to_owned());
+        }
+    }
+}
+
+/// Drops a built-in `--flag` candidate when a real provider already supplied
+/// `--flag=` (trailing `=` baked into `value`), keeping deduplication
+/// order-independent across providers.
+fn dedupe_flag_equals(raw: &[Candidate]) -> Cow<'_, [Candidate]> {
+    let real_with_eq: BTreeSet<&str> = raw
+        .iter()
+        .filter(|cand| cand.source != SourceId::Builtin && cand.kind == CandidateKind::Flag)
+        .filter_map(|cand| cand.value.strip_suffix('='))
+        .collect();
+    if real_with_eq.is_empty() {
+        return Cow::Borrowed(raw);
+    }
+    let filtered = raw
+        .iter()
+        .filter(|cand| {
+            !(cand.source == SourceId::Builtin
+                && cand.kind == CandidateKind::Flag
+                && real_with_eq.contains(cand.value.as_str()))
+        })
+        .cloned()
+        .collect();
+    Cow::Owned(filtered)
 }
 
 /// Builds the text inserted for a completion `value` plus `suffix`.

@@ -15,6 +15,8 @@ pub struct FlagSpec {
     pub arg: Option<&'static str>,
     /// One-line description of what the flag does.
     pub description: &'static str,
+    /// Whether the flag may meaningfully be passed more than once.
+    pub repeatable: bool,
 }
 
 impl FlagSpec {
@@ -26,6 +28,7 @@ impl FlagSpec {
             long: None,
             arg: None,
             description,
+            repeatable: false,
         }
     }
 
@@ -37,6 +40,7 @@ impl FlagSpec {
             long: Some(long),
             arg: None,
             description,
+            repeatable: false,
         }
     }
 
@@ -48,6 +52,7 @@ impl FlagSpec {
             long: Some(long),
             arg: None,
             description,
+            repeatable: false,
         }
     }
 
@@ -55,6 +60,13 @@ impl FlagSpec {
     #[must_use]
     pub const fn arg(mut self, arg: &'static str) -> Self {
         self.arg = Some(arg);
+        self
+    }
+
+    /// Marks the flag as repeatable across the same command invocation.
+    #[must_use]
+    pub const fn repeatable(mut self) -> Self {
+        self.repeatable = true;
         self
     }
 
@@ -109,6 +121,8 @@ pub struct CommandSpec {
     pub args: Option<&'static str>,
     /// Flags accepted at this level.
     pub flags: &'static [FlagSpec],
+    /// Whether `flags` are also accepted after nested subcommands.
+    pub inherit_flags: bool,
     /// Nested subcommands.
     pub subcommands: &'static [Self],
     /// Concise real-world usage examples.
@@ -125,6 +139,7 @@ impl CommandSpec {
             summary,
             args: None,
             flags: &[],
+            inherit_flags: false,
             subcommands: &[],
             examples: &[],
         }
@@ -148,6 +163,13 @@ impl CommandSpec {
     #[must_use]
     pub const fn flags(mut self, flags: &'static [FlagSpec]) -> Self {
         self.flags = flags;
+        self
+    }
+
+    /// Marks this spec's flags as also accepted after its subcommands.
+    #[must_use]
+    pub const fn inherit_flags(mut self) -> Self {
+        self.inherit_flags = true;
         self
     }
 

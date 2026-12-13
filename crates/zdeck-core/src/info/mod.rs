@@ -9,9 +9,11 @@
 //! The engine is pure: it reads only its arguments and `&'static` tables.
 
 pub mod builtin;
+pub mod complete;
 mod examples;
 pub mod spec;
 
+pub use complete::{builtin_candidates, builtin_candidates_with_names};
 pub use spec::{CommandSpec, FlagSpec};
 
 use crate::proto::{
@@ -176,7 +178,7 @@ fn effective_words(ctx: &CursorContext, selected: Option<&Candidate>) -> Vec<Str
 
 /// Skips precommand wrappers (`sudo`, `env`, ...), their flags, and
 /// `NAME=value` assignments to find the real command word.
-fn command_slice(words: &[String], cursor: usize) -> Option<CommandWords<'_>> {
+pub(super) fn command_slice(words: &[String], cursor: usize) -> Option<CommandWords<'_>> {
     let mut after_wrapper = false;
     for (index, word) in words.iter().enumerate() {
         let skip = is_assignment(word)
@@ -429,16 +431,42 @@ mod tests {
     fn every_builtin_spec_has_summary_and_unique_names() {
         fn check(spec: &CommandSpec, path: &str) {
             assert!(!spec.summary.trim().is_empty(), "{path} has no summary");
+            let mut flag_spellings = Vec::new();
             for flag in spec.flags {
                 assert!(
                     flag.short.is_some() || flag.long.is_some(),
                     "{path}: nameless flag"
                 );
+                if let Some(short) = flag.short {
+                    let mut chars = short.chars();
+                    assert!(
+                        chars.next() == Some('-')
+                            && chars.next().is_some_and(|ch| ch != '-')
+                            && chars.next().is_none(),
+                        "{path}: invalid short flag spelling {short:?}"
+                    );
+                    flag_spellings.push(short);
+                }
+                if let Some(long) = flag.long {
+                    assert!(
+                        long.starts_with('-') && long.len() > 1,
+                        "{path}: invalid long flag spelling {long:?}"
+                    );
+                    flag_spellings.push(long);
+                }
                 assert!(
                     !flag.description.trim().is_empty(),
                     "{path}: empty flag description"
                 );
             }
+            let total_flags = flag_spellings.len();
+            flag_spellings.sort_unstable();
+            flag_spellings.dedup();
+            assert_eq!(
+                flag_spellings.len(),
+                total_flags,
+                "{path}: duplicate flag spellings"
+            );
             let mut names: Vec<&str> = spec
                 .subcommands
                 .iter()

@@ -25,14 +25,20 @@ pub static RG: CommandSpec = CommandSpec::new("rg", "Recursively search files fo
             "Only print paths with matches",
         ),
         FlagSpec::both("-c", "--count", "Print the match count per file"),
-        FlagSpec::both("-t", "--type", "Only search files of <type>").arg("<type>"),
-        FlagSpec::both("-T", "--type-not", "Skip files of <type>").arg("<type>"),
-        FlagSpec::both("-g", "--glob", "Include or exclude paths by glob").arg("<glob>"),
+        FlagSpec::both("-t", "--type", "Only search files of <type>")
+            .arg("<type>")
+            .repeatable(),
+        FlagSpec::both("-T", "--type-not", "Skip files of <type>")
+            .arg("<type>")
+            .repeatable(),
+        FlagSpec::both("-g", "--glob", "Include or exclude paths by glob")
+            .arg("<glob>")
+            .repeatable(),
         FlagSpec::both("-A", "--after-context", "Show <n> lines after each match").arg("<n>"),
         FlagSpec::both("-B", "--before-context", "Show <n> lines before each match").arg("<n>"),
         FlagSpec::both("-C", "--context", "Show <n> lines around each match").arg("<n>"),
         FlagSpec::long("--hidden", "Search hidden files and directories"),
-        FlagSpec::both("-u", "--unrestricted", "Reduce filtering (repeat for more)"),
+        FlagSpec::both("-u", "--unrestricted", "Reduce filtering (repeat for more)").repeatable(),
         FlagSpec::both("-v", "--invert-match", "Show lines that do not match"),
         FlagSpec::both("-o", "--only-matching", "Print only the matched parts"),
         FlagSpec::long("--files", "List files that would be searched"),
@@ -50,11 +56,17 @@ pub static RG: CommandSpec = CommandSpec::new("rg", "Recursively search files fo
 pub static FD: CommandSpec = CommandSpec::new("fd", "Find entries in the filesystem quickly")
     .args("[<pattern>] [<path>...]")
     .flags(&[
-        FlagSpec::both("-e", "--extension", "Filter by file extension").arg("<ext>"),
-        FlagSpec::both("-t", "--type", "Filter by type (f|d|l|x|e)").arg("<type>"),
+        FlagSpec::both("-e", "--extension", "Filter by file extension")
+            .arg("<ext>")
+            .repeatable(),
+        FlagSpec::both("-t", "--type", "Filter by type (f|d|l|x|e)")
+            .arg("<type>")
+            .repeatable(),
         FlagSpec::both("-H", "--hidden", "Include hidden files and directories"),
         FlagSpec::both("-I", "--no-ignore", "Do not respect .gitignore"),
-        FlagSpec::both("-E", "--exclude", "Exclude entries matching a glob").arg("<glob>"),
+        FlagSpec::both("-E", "--exclude", "Exclude entries matching a glob")
+            .arg("<glob>")
+            .repeatable(),
         FlagSpec::both("-d", "--max-depth", "Limit the search depth").arg("<depth>"),
         FlagSpec::both("-g", "--glob", "Treat the pattern as a glob"),
         FlagSpec::both("-x", "--exec", "Run a command for each result").arg("<cmd>"),
@@ -73,8 +85,12 @@ pub static CURL: CommandSpec = CommandSpec::new("curl", "Transfer data to or fro
     .args("<url>...")
     .flags(&[
         FlagSpec::both("-X", "--request", "HTTP method to use").arg("<method>"),
-        FlagSpec::both("-H", "--header", "Add a request header").arg("<header>"),
-        FlagSpec::both("-d", "--data", "Send data in the request body").arg("<data>"),
+        FlagSpec::both("-H", "--header", "Add a request header")
+            .arg("<header>")
+            .repeatable(),
+        FlagSpec::both("-d", "--data", "Send data in the request body")
+            .arg("<data>")
+            .repeatable(),
         FlagSpec::long("--json", "Send JSON and set JSON headers").arg("<data>"),
         FlagSpec::both("-o", "--output", "Write output to <file>").arg("<file>"),
         FlagSpec::both("-O", "--remote-name", "Save using the remote file name"),
@@ -102,15 +118,21 @@ pub static SSH: CommandSpec =
         .flags(&[
             FlagSpec::short("-p", "Port to connect to").arg("<port>"),
             FlagSpec::short("-i", "Identity (private key) file").arg("<file>"),
-            FlagSpec::short("-L", "Forward a local port").arg("<port:host:hostport>"),
-            FlagSpec::short("-R", "Forward a remote port").arg("<port:host:hostport>"),
+            FlagSpec::short("-L", "Forward a local port")
+                .arg("<port:host:hostport>")
+                .repeatable(),
+            FlagSpec::short("-R", "Forward a remote port")
+                .arg("<port:host:hostport>")
+                .repeatable(),
             FlagSpec::short("-D", "Dynamic SOCKS proxy on a local port").arg("<port>"),
             FlagSpec::short("-J", "Connect through a jump host").arg("<jump>"),
             FlagSpec::short("-N", "Do not run a remote command"),
             FlagSpec::short("-A", "Enable agent forwarding"),
-            FlagSpec::short("-t", "Force pseudo-terminal allocation"),
-            FlagSpec::short("-v", "Verbose mode (repeat for more)"),
-            FlagSpec::short("-o", "Set a config option").arg("<option>"),
+            FlagSpec::short("-t", "Force pseudo-terminal allocation").repeatable(),
+            FlagSpec::short("-v", "Verbose mode (repeat for more)").repeatable(),
+            FlagSpec::short("-o", "Set a config option")
+                .arg("<option>")
+                .repeatable(),
         ])
         .examples(&[
             "ssh -p 2222 deploy@example.com",
@@ -131,9 +153,28 @@ pub static TAR: CommandSpec = CommandSpec::new("tar", "Create or extract tape ar
         FlagSpec::both("-j", "--bzip2", "Filter through bzip2"),
         FlagSpec::both("-J", "--xz", "Filter through xz"),
         FlagSpec::long("--zstd", "Filter through zstd"),
-        FlagSpec::both("-v", "--verbose", "List processed files"),
+        FlagSpec::both("-v", "--verbose", "List processed files").repeatable(),
         FlagSpec::both("-C", "--directory", "Change to <dir> first").arg("<dir>"),
-        FlagSpec::long("--exclude", "Exclude files matching a pattern").arg("<pattern>"),
+        FlagSpec::both(
+            "-a",
+            "--auto-compress",
+            "Pick compression from archive suffix",
+        ),
+        FlagSpec::both(
+            "-p",
+            "--preserve-permissions",
+            "Preserve extracted file permissions",
+        ),
+        FlagSpec::both(
+            "-k",
+            "--keep-old-files",
+            "Do not overwrite existing files when extracting",
+        ),
+        FlagSpec::both("-O", "--to-stdout", "Extract files to standard output"),
+        FlagSpec::both("-h", "--dereference", "Follow symlinks when archiving"),
+        FlagSpec::long("--exclude", "Exclude files matching a pattern")
+            .arg("<pattern>")
+            .repeatable(),
         FlagSpec::long("--strip-components", "Strip leading path components").arg("<n>"),
     ])
     .examples(&[
@@ -153,7 +194,9 @@ pub static RSYNC: CommandSpec = CommandSpec::new("rsync", "Fast incremental file
         FlagSpec::both("-n", "--dry-run", "Show what would be transferred"),
         FlagSpec::both("-P", "--progress", "Show progress and keep partial files"),
         FlagSpec::long("--delete", "Delete extraneous files from the destination"),
-        FlagSpec::long("--exclude", "Exclude files matching a pattern").arg("<pattern>"),
+        FlagSpec::long("--exclude", "Exclude files matching a pattern")
+            .arg("<pattern>")
+            .repeatable(),
         FlagSpec::both("-e", "--rsh", "Remote shell to use").arg("<command>"),
         FlagSpec::both("-h", "--human-readable", "Human-readable numbers"),
     ])
@@ -202,6 +245,7 @@ pub static SYSTEMCTL: CommandSpec = CommandSpec::new(
     FlagSpec::long("--no-pager", "Do not pipe output into a pager"),
     FlagSpec::both("-a", "--all", "Show all units or properties"),
 ])
+.inherit_flags()
 .subcommands(&[
     CommandSpec::new("start", "Start units")
         .args("<unit>...")
@@ -294,6 +338,7 @@ pub static TMUX: CommandSpec = CommandSpec::new("tmux", "Terminal multiplexer")
 pub static GH: CommandSpec = CommandSpec::new("gh", "Work with GitHub from the command line")
     .args("<command> <subcommand> [<flags>]")
     .flags(&[FlagSpec::both("-R", "--repo", "Select another repository").arg("<owner/repo>")])
+    .inherit_flags()
     .subcommands(&[
         CommandSpec::new("pr", "Manage pull requests")
             .args("<create | checkout | list | view | merge | diff>")
@@ -403,8 +448,9 @@ pub static MISE: CommandSpec =
         .flags(&[
             FlagSpec::both("-C", "--cd", "Change directory before running").arg("<dir>"),
             FlagSpec::both("-y", "--yes", "Answer yes to all prompts"),
-            FlagSpec::both("-v", "--verbose", "Show extra output"),
+            FlagSpec::both("-v", "--verbose", "Show extra output").repeatable(),
         ])
+        .inherit_flags()
         .subcommands(&[
             CommandSpec::new("install", "Install tool versions")
                 .aliases(&["i"])
@@ -453,8 +499,12 @@ pub static JQ: CommandSpec = CommandSpec::new("jq", "Command-line JSON processor
             "Set exit status from the last output",
         ),
         FlagSpec::both("-n", "--null-input", "Run the filter without reading input"),
-        FlagSpec::long("--arg", "Bind $name to a string value").arg("<name> <value>"),
-        FlagSpec::long("--argjson", "Bind $name to a JSON value").arg("<name> <json>"),
+        FlagSpec::long("--arg", "Bind $name to a string value")
+            .arg("<name> <value>")
+            .repeatable(),
+        FlagSpec::long("--argjson", "Bind $name to a JSON value")
+            .arg("<name> <json>")
+            .repeatable(),
         FlagSpec::both("-S", "--sort-keys", "Sort object keys in output"),
     ])
     .examples(&[

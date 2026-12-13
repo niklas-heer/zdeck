@@ -11,6 +11,7 @@ mod containers;
 mod git;
 mod shell;
 mod tools;
+mod unix;
 
 use super::spec::CommandSpec;
 
@@ -36,6 +37,32 @@ pub static BUILTIN_SPECS: &[&CommandSpec] = &[
     &shell::EXPORT,
     &shell::CHMOD,
     &shell::LN,
+    &unix::LS,
+    &unix::GREP,
+    &unix::CP,
+    &unix::MV,
+    &unix::RM,
+    &unix::MKDIR,
+    &unix::CHOWN,
+    &unix::DU,
+    &unix::DF,
+    &unix::PS,
+    &unix::KILL,
+    &unix::SED,
+    &unix::AWK,
+    &unix::SORT,
+    &unix::HEAD,
+    &unix::TAIL,
+    &unix::WC,
+    &unix::XARGS,
+    &unix::DIFF,
+    &unix::SCP,
+    &unix::JOURNALCTL,
+    &unix::SS,
+    &unix::IP,
+    &unix::MAKE,
+    &unix::JUST,
+    &unix::PYTHON,
 ];
 
 pub use shell::builtin_summary;

@@ -4,7 +4,9 @@ use crate::info::spec::{CommandSpec, FlagSpec};
 
 /// Flags shared by most build-like cargo subcommands.
 const BUILD_FLAGS: &[FlagSpec] = &[
-    FlagSpec::both("-p", "--package", "Operate on the given workspace package").arg("<spec>"),
+    FlagSpec::both("-p", "--package", "Operate on the given workspace package")
+        .arg("<spec>")
+        .repeatable(),
     FlagSpec::long("--workspace", "Operate on all workspace members"),
     FlagSpec::both("-r", "--release", "Build with the release profile"),
     FlagSpec::long(
@@ -12,7 +14,9 @@ const BUILD_FLAGS: &[FlagSpec] = &[
         "Include lib, bins, tests, benches, and examples",
     ),
     FlagSpec::long("--all-features", "Activate all available features"),
-    FlagSpec::both("-F", "--features", "Activate the listed features").arg("<features>"),
+    FlagSpec::both("-F", "--features", "Activate the listed features")
+        .arg("<features>")
+        .repeatable(),
     FlagSpec::long(
         "--no-default-features",
         "Do not activate the default feature",
@@ -25,7 +29,7 @@ const BUILD_FLAGS: &[FlagSpec] = &[
     FlagSpec::long("--locked", "Require Cargo.lock to be up to date"),
     FlagSpec::long("--offline", "Run without accessing the network"),
     FlagSpec::both("-q", "--quiet", "Do not print cargo log messages"),
-    FlagSpec::both("-v", "--verbose", "Use verbose output"),
+    FlagSpec::both("-v", "--verbose", "Use verbose output").repeatable(),
 ];
 
 /// `cargo` and its everyday subcommands.
@@ -171,7 +175,9 @@ const TEST_FLAGS: &[FlagSpec] = &[
         "Test lib, bins, tests, benches, and examples",
     ),
     FlagSpec::long("--all-features", "Activate all available features"),
-    FlagSpec::both("-F", "--features", "Activate the listed features").arg("<features>"),
+    FlagSpec::both("-F", "--features", "Activate the listed features")
+        .arg("<features>")
+        .repeatable(),
     FlagSpec::long("--doc", "Test only the library's documentation"),
     FlagSpec::long("--lib", "Test only the library"),
     FlagSpec::long("--test", "Test only the named integration test").arg("<name>"),

@@ -6,8 +6,12 @@ use crate::info::spec::{CommandSpec, FlagSpec};
 pub static GIT: CommandSpec = CommandSpec::new("git", "Distributed version control system")
     .args("<command> [<args>]")
     .flags(&[
-        FlagSpec::short("-C", "Run as if git was started in <path>").arg("<path>"),
-        FlagSpec::short("-c", "Set a config value for this invocation").arg("<name>=<value>"),
+        FlagSpec::short("-C", "Run as if git was started in <path>")
+            .arg("<path>")
+            .repeatable(),
+        FlagSpec::short("-c", "Set a config value for this invocation")
+            .arg("<name>=<value>")
+            .repeatable(),
         FlagSpec::long("--no-pager", "Do not pipe output into a pager"),
         FlagSpec::long("--version", "Print the git version"),
     ])
@@ -61,6 +65,9 @@ const CHECKOUT: CommandSpec =
             FlagSpec::long("--detach", "Check out a commit with a detached HEAD"),
             FlagSpec::both("-f", "--force", "Throw away local modifications"),
             FlagSpec::short("-p", "Interactively select hunks to discard"),
+            FlagSpec::both("-q", "--quiet", "Suppress feedback messages"),
+            FlagSpec::long("--ours", "Check out stage #2 (ours) for unmerged paths"),
+            FlagSpec::long("--theirs", "Check out stage #3 (theirs) for unmerged paths"),
             FlagSpec::long("--orphan", "Create a new branch with no history").arg("<new-branch>"),
         ])
         .examples(&[
@@ -90,7 +97,9 @@ const COMMIT: CommandSpec = CommandSpec::new("commit", "Record changes to the re
     .aliases(&["ci"])
     .args("[<pathspec>...]")
     .flags(&[
-        FlagSpec::both("-m", "--message", "Use the given commit message").arg("<msg>"),
+        FlagSpec::both("-m", "--message", "Use the given commit message")
+            .arg("<msg>")
+            .repeatable(),
         FlagSpec::both("-a", "--all", "Stage all modified and deleted files first"),
         FlagSpec::long("--amend", "Replace the tip of the current branch"),
         FlagSpec::long("--no-edit", "Reuse the existing commit message"),
@@ -210,17 +219,20 @@ const DIFF: CommandSpec = CommandSpec::new("diff", "Show changes between commits
         "git diff --name-only HEAD~1",
     ]);
 
+const STASH_PUSH_FLAGS: &[FlagSpec] = &[
+    FlagSpec::both("-u", "--include-untracked", "Also stash untracked files"),
+    FlagSpec::both("-m", "--message", "Describe the stash entry").arg("<msg>"),
+    FlagSpec::both("-p", "--patch", "Interactively choose hunks to stash"),
+    FlagSpec::both("-k", "--keep-index", "Keep staged changes in the index"),
+];
+
 const STASH: CommandSpec = CommandSpec::new("stash", "Stash away local changes")
     .args("[push | pop | apply | list | show | drop]")
-    .flags(&[
-        FlagSpec::both("-u", "--include-untracked", "Also stash untracked files"),
-        FlagSpec::both("-m", "--message", "Describe the stash entry").arg("<msg>"),
-        FlagSpec::both("-p", "--patch", "Interactively choose hunks to stash"),
-        FlagSpec::both("-k", "--keep-index", "Keep staged changes in the index"),
-    ])
+    .flags(STASH_PUSH_FLAGS)
     .subcommands(&[
         CommandSpec::new("push", "Save local changes to a new stash entry")
             .args("[<pathspec>...]")
+            .flags(STASH_PUSH_FLAGS)
             .examples(&[
                 "git stash push -u -m \"wip: info panel\"",
                 "git stash push -p -- src/",
@@ -234,6 +246,10 @@ const STASH: CommandSpec = CommandSpec::new("stash", "Stash away local changes")
         CommandSpec::new("list", "List stash entries").examples(&["git stash list"]),
         CommandSpec::new("show", "Show the changes in a stash entry")
             .args("[<stash>]")
+            .flags(&[
+                FlagSpec::both("-p", "--patch", "Show the stash entry in patch form"),
+                FlagSpec::long("--stat", "Show a diffstat summary"),
+            ])
             .examples(&["git stash show -p", "git stash show stash@{0}"]),
         CommandSpec::new("drop", "Remove a stash entry")
             .args("[<stash>]")
