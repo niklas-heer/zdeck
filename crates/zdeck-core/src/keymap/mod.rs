@@ -226,6 +226,7 @@ const fn resolve_alt_char(ch: char) -> Action {
     match ch {
         'c' => Action::OpenDirectoryOverlay,
         'o' => Action::OpenOutputOverlay,
+        'k' => Action::OpenActionsOverlay,
         't' => Action::OpenTasksOverlay,
         'p' => Action::OpenTrustOverlay,
         '.' => Action::InsertLastArg,
@@ -249,6 +250,7 @@ const fn resolve_plain_special(code: KeyCode) -> Action {
         KeyCode::F(1) => Action::ToggleInfoPanel,
         KeyCode::F(2) => Action::OpenThemeOverlay,
         KeyCode::F(3) => Action::OpenTasksOverlay,
+        KeyCode::F(4) => Action::OpenActionsOverlay,
         _ => Action::Noop,
     }
 }

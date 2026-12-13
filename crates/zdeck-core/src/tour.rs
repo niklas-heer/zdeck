@@ -944,7 +944,8 @@ pub fn plain_guide() -> String {
     let mut out = String::from(
         "zdeck tour - learn the keys that save the most time\n\n\
          Run `zdeck tour` in an interactive terminal to practice each key on sample data.\n\
-         The tour never runs commands or changes files.\n",
+         The tour never runs commands or changes files.\n\
+         At the real prompt, press F4 or Alt-K to search actions by name.\n",
     );
     for lesson in Lesson::ALL {
         // Writing into a `String` cannot fail.

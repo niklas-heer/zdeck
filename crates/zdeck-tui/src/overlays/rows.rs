@@ -63,6 +63,7 @@ fn render_row(
             };
             (lead, row.primary.clone(), base)
         }
+        OverlayKind::Actions => (Vec::new(), row.primary.clone(), base),
         OverlayKind::Themes => (
             vec![
                 StyledSpan::new(theme.glyph(Glyph::Theme), Role::SelectionAccent),

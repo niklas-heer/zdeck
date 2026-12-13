@@ -78,6 +78,7 @@ const fn kind_label(kind: OverlayKind) -> (&'static str, Glyph) {
         OverlayKind::History => ("History", Glyph::History),
         OverlayKind::Directory => ("Directories", Glyph::Dir),
         OverlayKind::Files => ("Files", Glyph::File),
+        OverlayKind::Actions => ("Actions", Glyph::Command),
         OverlayKind::Themes => ("Themes", Glyph::Theme),
         OverlayKind::Output => ("Output", Glyph::Command),
         OverlayKind::Tasks => ("Project tasks", Glyph::Command),
@@ -154,6 +155,7 @@ const fn default_hint(kind: OverlayKind) -> &'static str {
         OverlayKind::History | OverlayKind::Tasks => "Enter edit · Up/Down navigate · Esc cancel",
         OverlayKind::Directory => "Enter cd · Up/Down navigate · Esc cancel",
         OverlayKind::Files | OverlayKind::Output => "Enter insert · Tab mark · Esc cancel",
+        OverlayKind::Actions => "Enter choose · Up/Down navigate · Esc cancel",
         OverlayKind::Themes => "Enter apply · Up/Down preview · Esc revert",
         OverlayKind::Trust => "Enter decide · Up/Down select · Esc dismiss",
     }
@@ -200,6 +202,7 @@ fn render_search(frame: &mut Frame<'_>, area: Rect, overlay: &OverlayView, theme
         OverlayKind::History => HISTORY_PROMPT,
         OverlayKind::Directory
         | OverlayKind::Files
+        | OverlayKind::Actions
         | OverlayKind::Themes
         | OverlayKind::Output
         | OverlayKind::Tasks

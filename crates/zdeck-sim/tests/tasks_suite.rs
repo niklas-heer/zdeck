@@ -876,3 +876,29 @@ fn member_search_stages_the_complete_command_and_undo_restores_the_draft() {
         assert_eq!(sim.submits(), Vec::<String>::new());
     }
 }
+
+#[test]
+fn action_menu_routes_to_pickers_without_submitting_or_losing_the_draft() {
+    for (query, target) in [
+        ("F3", OverlayKind::Tasks),
+        ("settings", OverlayKind::Themes),
+        ("retry", OverlayKind::History),
+        ("folders", OverlayKind::Directory),
+        ("Ctrl-T", OverlayKind::Files),
+        ("output", OverlayKind::Output),
+    ] {
+        let mut sim = Sim::new(77);
+        sim.run("compile-fail");
+        sim.type_text("echo draft");
+        sim.world.stdin_chunked(b"\x1bOS");
+        sim.ok();
+        assert_eq!(sim.overlay_kind(), Some(OverlayKind::Actions));
+        sim.type_text(query);
+        sim.enter();
+        assert_eq!(sim.overlay_kind(), Some(target), "{query}");
+        sim.quiet();
+        sim.esc();
+        assert_eq!(sim.editor(), "echo draft");
+        assert_eq!(sim.submits().len(), 1);
+    }
+}

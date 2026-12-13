@@ -36,9 +36,70 @@ pub use history_query::{
 };
 pub use shell::{FileSeed, file_seed, quote_for_insert, quote_word};
 
+/// Only navigation and display actions belong here. Selecting a shortcut
+/// must never submit a line or replace a draft.
+const ACTIONS: &[(&str, &str, &str, crate::Action)] = &[
+    (
+        "Find project tasks",
+        "F3 / Alt-T",
+        "run build scripts make mise just",
+        crate::Action::OpenTasksOverlay,
+    ),
+    (
+        "Search command history",
+        "Ctrl-R",
+        "recall previous",
+        crate::Action::OpenHistoryOverlay,
+    ),
+    (
+        "Find failed commands",
+        "Ctrl-R @failed",
+        "retry errors history",
+        crate::Action::OpenFailedHistory,
+    ),
+    (
+        "Jump to a directory",
+        "Alt-C",
+        "cd recent folders paths",
+        crate::Action::OpenDirectoryOverlay,
+    ),
+    (
+        "Search files",
+        "Ctrl-T",
+        "find insert paths",
+        crate::Action::OpenFilesOverlay,
+    ),
+    (
+        "Reuse output or edit a location",
+        "Ctrl-O / Alt-O",
+        "error editor line git",
+        crate::Action::OpenOutputOverlay,
+    ),
+    (
+        "Change theme or status bar",
+        "F2",
+        "settings appearance colors prompt",
+        crate::Action::OpenThemeOverlay,
+    ),
+    (
+        "Toggle command help and examples",
+        "F1",
+        "info panel flags",
+        crate::Action::ToggleInfoPanel,
+    ),
+    (
+        "Review repository plugins",
+        "Alt-P",
+        "trust morrow",
+        crate::Action::OpenTrustOverlay,
+    ),
+];
+
 /// Result of accepting the highlighted overlay row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayAccept {
+    /// Follow a built-in shortcut, optionally starting a filtered search.
+    Navigate(crate::Action),
     /// Replace the editor buffer with this text without submitting it.
     ReplaceBuffer(String),
     /// Submit this command line to the persistent Zsh session.
@@ -404,6 +465,12 @@ impl OverlayState {
             overlay.replace_span = Some(seed.span);
             overlay.insert_str(&seed.query);
         }
+        overlay
+    }
+
+    pub(crate) fn actions() -> Self {
+        let mut overlay = Self::new(OverlayKind::Actions);
+        overlay.refresh();
         overlay
     }
 
@@ -917,6 +984,7 @@ impl OverlayState {
             OverlayKind::History
             | OverlayKind::Directory
             | OverlayKind::Themes
+            | OverlayKind::Actions
             | OverlayKind::Tasks
             | OverlayKind::Trust => {}
         }
@@ -934,6 +1002,9 @@ impl OverlayState {
                 let entry = self.directories.get(raw)?;
                 shell::cd_command(&entry.path).map(OverlayAccept::SubmitCommand)
             }
+            OverlayKind::Actions => ACTIONS
+                .get(raw)
+                .map(|(_, _, _, action)| OverlayAccept::Navigate(action.clone())),
             OverlayKind::Themes => self
                 .themes
                 .get(raw)
@@ -987,6 +1058,7 @@ impl OverlayState {
             OverlayKind::History => self.history.get(raw).map(|entry| entry.command.as_str()),
             OverlayKind::Directory => self.directories.get(raw).map(|entry| entry.path.as_str()),
             OverlayKind::Files => self.files.get(raw).map(|entry| entry.path.as_str()),
+            OverlayKind::Actions => ACTIONS.get(raw).map(|(name, ..)| *name),
             OverlayKind::Themes => self.themes.get(raw).map(|(name, _)| name.as_str()),
             OverlayKind::Output => self.output.get(raw).map(|token| token.value.as_str()),
             OverlayKind::Tasks => self.tasks.get(raw).map(|row| row.task.command.as_str()),
@@ -999,9 +1071,11 @@ impl OverlayState {
         match self.kind {
             OverlayKind::Directory | OverlayKind::Files => OverlayMatcher::for_paths(&self.query),
             OverlayKind::History => OverlayMatcher::new(&self.history_query.text),
-            OverlayKind::Themes | OverlayKind::Tasks | OverlayKind::Output | OverlayKind::Trust => {
-                OverlayMatcher::new(&self.query)
-            }
+            OverlayKind::Actions
+            | OverlayKind::Themes
+            | OverlayKind::Tasks
+            | OverlayKind::Output
+            | OverlayKind::Trust => OverlayMatcher::new(&self.query),
         }
     }
 
@@ -1053,6 +1127,15 @@ impl OverlayState {
                     len(a).cmp(&len(b)).then_with(|| path(a).cmp(&path(b)))
                 },
             ),
+            OverlayKind::Actions => {
+                let labels: Vec<_> = ACTIONS
+                    .iter()
+                    .map(|(name, keys, words, _)| format!("{name} {keys} {words}"))
+                    .collect();
+                filter::rank(&mut matcher, labels.iter().map(String::as_str), |_, _| {
+                    Ordering::Equal
+                })
+            }
             OverlayKind::Themes => filter::rank(
                 &mut matcher,
                 self.themes.iter().map(|(name, _)| name.as_str()),

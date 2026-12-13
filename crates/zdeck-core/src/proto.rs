@@ -444,6 +444,10 @@ pub enum Action {
     OpenOutputOverlay,
     /// Search project tasks (Alt+T or F3).
     OpenTasksOverlay,
+    /// Browse available prompt actions.
+    OpenActionsOverlay,
+    /// Browse failures with a fresh history filter.
+    OpenFailedHistory,
     /// Prepare a command for a single output token (Ctrl+E in the picker).
     PrepareOutputCommand,
     /// Open the repository plugin trust review overlay (Alt+P).
@@ -1793,6 +1797,8 @@ pub enum OverlayKind {
     Files,
     /// `F2` live-preview theme picker.
     Themes,
+    /// Searchable prompt shortcuts.
+    Actions,
     /// `Alt-O` / `Ctrl-O` last-command output token picker.
     Output,
     /// `Alt-T` / `F3` project task picker.

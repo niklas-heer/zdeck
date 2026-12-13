@@ -71,7 +71,7 @@ Examples:
 
 Config lives in $XDG_CONFIG_HOME/zdeck/config.toml (default ~/.config/zdeck/config.toml).
 The default theme, auto, follows Omarchy's colors.toml when present, else your terminal.
-Press F2 to preview themes and Tab to move the status bar. Set NO_COLOR to turn colors off.
+Press F4 to find actions. Press F2 to preview themes and Tab to move the status bar. Set NO_COLOR to turn colors off.
 ";
 
 /// Exit status for command-line usage errors.

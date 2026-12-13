@@ -1807,7 +1807,7 @@ fn check_overlay_enter(
     // An early Enter in the task picker (no row yet) keeps it and the draft.
     let early_task_enter = kind == OverlayKind::Tasks && world.deck.editor_text() == before.buffer;
     ensure(
-        world.deck.overlay().is_none() || early_task_enter,
+        world.deck.overlay().is_none() || early_task_enter || kind == OverlayKind::Actions,
         "I1",
         || format!("Enter left the {kind:?} overlay open"),
     )?;
@@ -1831,6 +1831,13 @@ fn check_overlay_enter(
                     .any(|e| matches!(e, Effect::CancelSource(SourceId::Files))),
                 "I7",
                 || String::from("Files Enter did not cancel the walk"),
+            )?;
+        }
+        OverlayKind::Actions => {
+            ensure(
+                submits.is_empty() && world.deck.editor_text() == before.buffer,
+                "I1",
+                || "Actions Enter submitted or changed the draft".into(),
             )?;
         }
         OverlayKind::Themes => {

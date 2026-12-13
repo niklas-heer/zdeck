@@ -135,13 +135,17 @@ impl Deck {
         {
             return None;
         }
-        if self.output_hint {
+        if self.hints.output_hint {
             return Some("Alt-O output");
         }
         (self.config.task_picker_enabled
-            && !self.tasks_discovered
+            && !self.hints.tasks_discovered
             && self.task_manifest_cwd.as_deref() == Some(self.last_meta.cwd.as_str()))
         .then_some("Alt-T tasks")
+        .or_else(|| {
+            (!self.hints.actions_discovered && self.last_duration_ms.is_none())
+                .then_some("F4 actions")
+        })
     }
 
     pub(super) fn drawer_view(&self) -> DrawerView {

@@ -1081,30 +1081,20 @@ fn check_overlay_enter(
     let may_stay_open =
         before.overlay_kind == Some(OverlayKind::Tasks) && before.overlay_replacement.is_none();
     ensure(
-        world.deck.overlay().is_none() || may_stay_open,
+        world.deck.overlay().is_none()
+            || may_stay_open
+            || before.overlay_kind == Some(OverlayKind::Actions),
         "I1",
         || format!("Enter left the {:?} overlay open", before.overlay_kind),
     )?;
     match before.overlay_kind {
-        Some(OverlayKind::Files) => {
-            ensure(submits.is_empty(), "I1", || {
-                format!("Files overlay Enter submitted {submits:?}")
-            })?;
-            let inserted = world.deck.editor_text() != before.buffer;
-            ensure(inserted == before.overlay_accepts, "I1", || {
-                format!(
-                    "Files overlay Enter (row selected: {}) left editor {:?} -> {:?}",
-                    before.overlay_accepts,
-                    before.buffer,
-                    world.deck.editor_text()
-                )
-            })?;
-            let cancelled = effects
-                .iter()
-                .any(|e| matches!(e, Effect::CancelSource(SourceId::Files)));
-            ensure(cancelled, "I7", || {
-                String::from("Files overlay Enter did not cancel the walk")
-            })?;
+        Some(OverlayKind::Files) => check_files_enter(world, before, effects, submits)?,
+        Some(OverlayKind::Actions) => {
+            ensure(
+                submits.is_empty() && world.deck.editor_text() == before.buffer,
+                "I1",
+                || "Actions Enter submitted or changed the draft".into(),
+            )?;
         }
         Some(OverlayKind::Themes) => {
             let commits: Vec<&str> = effects
@@ -1177,6 +1167,33 @@ fn check_overlay_enter(
             })?;
         }
     }
+    Ok(())
+}
+
+fn check_files_enter(
+    world: &SimWorld,
+    before: &PromptSnapshot,
+    effects: &[&Effect],
+    submits: &[&str],
+) -> Check {
+    ensure(submits.is_empty(), "I1", || {
+        format!("Files overlay Enter submitted {submits:?}")
+    })?;
+    let inserted = world.deck.editor_text() != before.buffer;
+    ensure(inserted == before.overlay_accepts, "I1", || {
+        format!(
+            "Files overlay Enter (row selected: {}) left editor {:?} -> {:?}",
+            before.overlay_accepts,
+            before.buffer,
+            world.deck.editor_text()
+        )
+    })?;
+    let cancelled = effects
+        .iter()
+        .any(|e| matches!(e, Effect::CancelSource(SourceId::Files)));
+    ensure(cancelled, "I7", || {
+        String::from("Files overlay Enter did not cancel the walk")
+    })?;
     Ok(())
 }
 

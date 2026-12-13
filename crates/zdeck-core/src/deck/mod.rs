@@ -12,6 +12,13 @@
 //!    └─boot timeout─▶ Degraded (transparent passthrough forever)
 //! ```
 
+#[derive(Debug, Clone, Default)]
+struct ShortcutHints {
+    actions_discovered: bool,
+    tasks_discovered: bool,
+    output_hint: bool,
+}
+
 mod completion;
 pub use completion::quote_for_insert as completion_insert;
 mod lifecycle;
@@ -115,12 +122,9 @@ pub struct Deck {
     overlay_empty_hint: Option<String>,
     /// Raw output of the last foreground command, for the `Alt-O` picker.
     output: OutputCapture,
-    /// Show the failure shortcut until this output is inspected.
-    output_hint: bool,
+    hints: ShortcutHints,
     /// A background probe may finish after another directory change.
     task_manifest_cwd: Option<String>,
-    /// Retire the introductory task shortcut once the user opens the picker.
-    tasks_discovered: bool,
     /// Repository plugins awaiting review via `Alt-P` (never auto-opened).
     pending_trust: Vec<PendingTrustPlugin>,
     /// Sanitized plugin reload or discovery notices from the host.
@@ -183,9 +187,8 @@ impl Deck {
             last_zsh_complete_gen: None,
             overlay_empty_hint: None,
             output,
-            output_hint: false,
+            hints: ShortcutHints::default(),
             task_manifest_cwd: None,
-            tasks_discovered: false,
             pending_trust: Vec::new(),
             plugin_notices: Vec::new(),
             plugins_synced_cwd: None,

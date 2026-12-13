@@ -899,7 +899,10 @@ fn task_hint_tracks_the_shell_directory_and_retires_after_first_open() {
         })
     };
     h.feed(status("/elsewhere"));
-    assert!(h.deck.view().status.shortcut_hint.is_none());
+    assert_eq!(
+        h.deck.view().status.shortcut_hint.as_deref(),
+        Some("F4 actions")
+    );
     h.feed(status("/home/me"));
     assert_eq!(
         h.deck.view().status.shortcut_hint.as_deref(),
@@ -909,7 +912,10 @@ fn task_hint_tracks_the_shell_directory_and_retires_after_first_open() {
     h.meta("/elsewhere");
     assert!(h.deck.overlay().is_none());
     h.feed(status("/elsewhere"));
-    assert!(h.deck.view().status.shortcut_hint.is_none());
+    assert_eq!(
+        h.deck.view().status.shortcut_hint.as_deref(),
+        Some("F4 actions")
+    );
 }
 
 fn deploy_task() -> zdeck_core::ProjectTask {
@@ -1179,4 +1185,76 @@ fn f2_cycles_status_placement_and_esc_reverts_without_changing_the_prompt() {
         assert_eq!(h.deck.view().desired_height, 1 + expected.rows());
     }
     assert_eq!(submits(&h.stdin(ENTER)), vec!["echo working"]);
+}
+
+#[test]
+fn palette_opens_the_selected_tool_without_submitting_or_disturbing_a_draft() {
+    for (query, target) in [
+        ("tasks", OverlayKind::Tasks),
+        ("files", OverlayKind::Files),
+        ("history", OverlayKind::History),
+        ("directory", OverlayKind::Directory),
+        ("status bar", OverlayKind::Themes),
+        ("failed", OverlayKind::History),
+    ] {
+        let mut h = H::boot(base_config());
+        h.typed("echo my draft");
+        h.stdin(b"\x1bOS");
+        assert_eq!(h.overlay_kind(), Some(OverlayKind::Actions));
+        h.typed(query);
+        let fx = h.stdin(ENTER);
+        assert_eq!(submits(&fx), Vec::<String>::new());
+        assert_eq!(h.deck.editor_text(), "echo my draft");
+        assert_eq!(h.overlay_kind(), Some(target), "{query}");
+        if query == "failed" {
+            assert_eq!(h.deck.overlay().unwrap().query(), "@failed ");
+        }
+        h.stdin(CTRL_C);
+        assert_eq!(h.deck.editor_text(), "echo my draft");
+    }
+}
+#[test]
+fn actions_ignore_empty_matches_and_recognize_alternate_keys() {
+    for key in [b"\x1b[14~".as_slice(), b"\x1bk"] {
+        let mut h = H::boot(base_config());
+        h.stdin(key);
+        h.typed("zzz-nothing");
+        assert_eq!(submits(&h.stdin(ENTER)), Vec::<String>::new());
+        assert_eq!(h.overlay_kind(), Some(OverlayKind::Actions));
+        h.stdin(CTRL_C);
+        assert!(h.deck.view().status.shortcut_hint.is_none());
+    }
+}
+
+#[test]
+fn a_successful_retry_keeps_the_failure_and_restored_runs_do_not_feed_suggestions() {
+    let mut h = H::with_history(base_config(), &["old seed"]);
+    assert!(h.deck.take_completed_history().is_none());
+    let mut runs = Vec::new();
+    for status in [1, 0] {
+        h.typed("make test");
+        h.stdin(ENTER);
+        assert!(h.deck.take_completed_history().is_none());
+        h.finish(status, "2000.000000", "2000.300000", "/home/me");
+        let entry = h.deck.take_completed_history().unwrap();
+        assert_eq!(entry.exit_code, Some(status));
+        assert_eq!(entry.duration_ms, Some(300));
+        assert!(h.deck.take_completed_history().is_none());
+        runs.push(entry);
+    }
+    let mut fresh = H::boot(base_config());
+    fresh.deck.restore_history(runs);
+    assert_eq!(fresh.deck.history(), Vec::<String>::new());
+    assert!(fresh.deck.take_completed_history().is_none());
+    for screen in [&mut h, &mut fresh] {
+        for (filter, exit) in [("@here @failed", 1), ("@ok", 0)] {
+            screen.stdin(CTRL_R);
+            screen.typed(filter);
+            let rows = screen.deck.overlay().unwrap().to_view(8).rows;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].primary, "make test");
+            assert_eq!(rows[0].meta.exit_code, Some(exit));
+            screen.stdin(CTRL_C);
+        }
+    }
 }

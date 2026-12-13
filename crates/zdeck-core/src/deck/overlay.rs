@@ -105,7 +105,7 @@ impl Deck {
         let kind = overlay.kind();
         let accepted = overlay.accept();
         // An early Enter cannot select an unseen task or dismiss a pending search.
-        if kind == OverlayKind::Tasks && accepted.is_none() {
+        if matches!(kind, OverlayKind::Tasks | OverlayKind::Actions) && accepted.is_none() {
             return;
         }
         if kind == OverlayKind::Tasks {
@@ -114,6 +114,10 @@ impl Deck {
         // Accepting nothing from the theme picker must not leave a preview applied.
         self.close_overlay(effects, accepted.is_none());
         match accepted {
+            Some(OverlayAccept::Navigate(action)) => {
+                self.on_prompt_action(action, effects);
+                return;
+            }
             Some(OverlayAccept::ReplaceBuffer(text)) => {
                 self.editor.set_text(text);
                 self.on_buffer_changed(effects);
@@ -203,6 +207,7 @@ impl Deck {
             OverlayKind::Themes if revert_theme => effects.push(Effect::RevertTheme),
             OverlayKind::History
             | OverlayKind::Directory
+            | OverlayKind::Actions
             | OverlayKind::Themes
             | OverlayKind::Output
             | OverlayKind::Tasks
@@ -223,6 +228,7 @@ impl Deck {
         if matches!(
             kind,
             OverlayKind::Files
+                | OverlayKind::Actions
                 | OverlayKind::Themes
                 | OverlayKind::Output
                 | OverlayKind::Tasks
@@ -297,24 +303,42 @@ impl Deck {
                     limit: FILE_WALK_LIMIT,
                 },
             ),
-            OverlayKind::Themes | OverlayKind::Output | OverlayKind::Trust => return None,
+            OverlayKind::Actions
+            | OverlayKind::Themes
+            | OverlayKind::Output
+            | OverlayKind::Trust => return None,
         };
         Some(request)
     }
 
     pub(super) fn open_overlay(&mut self, kind: OverlayKind, effects: &mut Vec<Effect>) {
+        self.open_search(kind, false, effects);
+    }
+
+    pub(super) fn open_search(
+        &mut self,
+        kind: OverlayKind,
+        failed: bool,
+        effects: &mut Vec<Effect>,
+    ) {
         match kind {
             OverlayKind::Files => return self.open_files_overlay(effects),
             OverlayKind::Themes => return self.open_theme_overlay(effects),
             OverlayKind::Output => return self.open_output_overlay(effects),
-            OverlayKind::History | OverlayKind::Directory | OverlayKind::Tasks => {}
+            OverlayKind::Actions
+            | OverlayKind::History
+            | OverlayKind::Directory
+            | OverlayKind::Tasks => {}
             OverlayKind::Trust => return,
         }
         if !self.prepare_overlay(effects) {
             return;
         }
-        let mut overlay = if kind == OverlayKind::Tasks {
-            self.tasks_discovered = true;
+        let mut overlay = if kind == OverlayKind::Actions {
+            self.hints.actions_discovered = true;
+            OverlayState::actions()
+        } else if kind == OverlayKind::Tasks {
+            self.hints.tasks_discovered = true;
             OverlayState::tasks(self.config.task_picker_enabled)
         } else {
             OverlayState::new(kind)
@@ -328,7 +352,12 @@ impl Deck {
         }
         if kind == OverlayKind::History {
             overlay.set_history_cwd(&self.last_meta.cwd);
-            overlay.seed_history(self.editor.text(), self.local_history_entries());
+            if failed {
+                overlay.seed_history("", self.local_history_entries());
+                overlay.insert_str("@failed ");
+            } else {
+                overlay.seed_history(self.editor.text(), self.local_history_entries());
+            }
             overlay.note_history_request();
         }
         self.overlay = Some(overlay);
@@ -420,7 +449,7 @@ impl Deck {
             if self.last_exit != 0 {
                 picker.focus_location();
             }
-            self.output_hint = false;
+            self.hints.output_hint = false;
             picker
         };
         self.overlay = Some(overlay);

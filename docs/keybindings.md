@@ -67,6 +67,7 @@ Bracketed paste always inserts text literally and never submits, even when it co
 | --- | --- |
 | `Up`, `Ctrl-P` | Open History Recall mode (`up_key_mode = "search"`), step older, or move up in multiline / selected completion menu. |
 | `Down`, `Ctrl-N` | Step newer in History Recall, enter completion menu, or move down in multiline buffer. |
+| `F4`, `Alt-K` | Search actions by name. Try `failed`, `tasks` or `status bar`. Choosing an action keeps the draft intact. |
 | `Ctrl-R` | Open multi-token fuzzy history search overlay. |
 | `Ctrl-T` | Open streaming fuzzy file picker overlay. |
 | `Alt-T`, `F3` | Search project tasks by command, description, package or path. |
@@ -109,7 +110,7 @@ The overlay footer shows the available filter words, suggests completions while 
 
 A filter needs a recorded directory or exit status. Atuin records both. zdeck records both in this session and can [keep completed runs across restarts](configuration.md#local-history). Lines loaded from your shell's history file have neither, so filters hide them. The footer then says how many commands it hid this way, for example `3 hidden, no exit status`.
 
-## Overlays (`Ctrl-R`, `Ctrl-T`, `Alt-T` / `F3`, `Alt-O` / `Ctrl-O`, `Alt-C`, `Alt-P`, `F2`)
+## Overlays (`F4`, `Ctrl-R`, `Ctrl-T`, `Alt-T` / `F3`, `Alt-O` / `Ctrl-O`, `Alt-C`, `Alt-P`, `F2`)
 
 The search overlays share one multi-token fuzzy matcher (`nucleo-matcher` with smart case, whitespace AND, `'exact`, `^prefix`, `suffix$`, `!not`).
 

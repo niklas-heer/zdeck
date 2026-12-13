@@ -200,7 +200,7 @@ impl Deck {
             ) =>
             {
                 // Parsing stays lazy. The hint promises a picker, not a match.
-                self.output_hint =
+                self.hints.output_hint =
                     exit_code != 0 && self.output.is_active() && !self.output.is_empty();
                 self.output.finish_command();
                 self.on_command_end(seq, exit_code, at_micros, effects);

@@ -100,6 +100,7 @@ impl OverlayState {
                 "{} marked · Enter insert · Tab mark · Esc cancel",
                 self.marked.len()
             ),
+            OverlayKind::Actions => String::from("Enter choose · Up/Down navigate · Esc cancel"),
             OverlayKind::Themes => String::from("Enter apply · Up/Down preview · Esc revert"),
             OverlayKind::Trust => String::from("Enter decide · Up/Down select · Esc dismiss"),
         }
@@ -187,6 +188,9 @@ impl OverlayState {
                 .files
                 .get(raw)
                 .map(|entry| file_row(entry, selected, self.marked.contains(entry.path.as_str()))),
+            OverlayKind::Actions => super::ACTIONS
+                .get(raw)
+                .map(|(name, key, ..)| theme_row(name, key, selected)),
             OverlayKind::Themes => self
                 .themes
                 .get(raw)

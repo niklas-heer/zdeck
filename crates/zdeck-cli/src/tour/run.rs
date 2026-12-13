@@ -94,8 +94,7 @@ pub fn run() -> ExitCode {
 fn farewell(ending: &Ending) -> String {
     if ending.finished {
         format!(
-            "zdeck tour: done. You practiced {} of {} lessons. Start `zdeck` and press Alt-T \
-             in a project to try it for real.",
+            "zdeck tour: done. You practiced {} of {} lessons. Start `zdeck` and press F4 to find actions.",
             ending.practiced,
             Lesson::ALL.len()
         )

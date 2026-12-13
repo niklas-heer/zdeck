@@ -23,9 +23,17 @@
   <img src="docs/assets/demo.gif" alt="In Zsh, Alt-T reveals a cleanup warning and a build task. After make check fails, Alt-O and Ctrl-E prepare nvim at the Rust error. Ctrl-R finds the failed command again." width="90%">
 </p>
 
-**[Install zdeck](#install-and-quickstart)** and run `zdeck --shell auto` to follow your Bash or Zsh login shell. You can also choose `zdeck --shell bash` or `zdeck --shell zsh` explicitly. Plain `zdeck` defaults to Zsh.
+**[Install zdeck](#install-and-quickstart)** and run `zdeck`. The current source follows your Bash or Zsh login shell. It also works when only one of them is installed. On older releases, use `zdeck --shell auto`.
 
-Try `Ctrl-T` to find a file or `Ctrl-R` to search history. The [source build](#from-source-cargo) includes the tour, task previews and programmable status bar. Run `zdeck tour` to practice on sample data without running any commands.
+**Press `F4` or `Alt-K` to find an action.** Try `tasks`, `failed` or `status bar`. Run `zdeck tour` to practice on sample data. [Build from source](#from-source-cargo) for the latest features.
+
+## Try it in a minute
+
+1. Type `tar -` and press `Tab`. Browse flags and examples. Press `Ctrl-C` to clear the line.
+2. Run `false`. Press `F4`, type `failed` and press `Enter`. Pick the command with `Enter` to edit it. Press `Ctrl-C` to cancel.
+3. Change directories. Start typing a command, press `Alt-C` and jump back. Your draft comes with you.
+
+To search runs after a restart, turn on **Save history** under **Behavior** in `zdeck settings`. [Local history](docs/configuration.md#local-history) starts off. Shell history and Atuin have their own settings.
 
 ## Why zdeck
 
@@ -211,7 +219,7 @@ Run `zdeck settings` and press `4` to choose a layout. You can [write a Morrow w
 
 ### First-class Zsh and tiered Bash support (Bash 3.2 through 5.3+)
 
-`zdeck` defaults to Zsh with zero changes to its startup or behavior. Pass `--shell bash`, `--shell auto` (follows `$SHELL`), `--bash /path/to/bash`, or set `shell = "bash"` in `config.toml` (or `zdeck settings`) to wrap Bash instead.
+Choose a shell for one session with `zdeck --shell bash` or `zdeck --shell zsh`. Set `shell` in `config.toml` or `zdeck settings` to keep that choice. With automatic selection, zdeck checks `$SHELL`, then looks on `PATH` for Zsh followed by Bash.
 
 Bash support works on every version from stock macOS `/bin/bash` 3.2 up through Bash 5.3+ and progressively unlocks more capabilities on newer versions:
 
@@ -228,7 +236,7 @@ Run `zdeck doctor --shell bash` to inspect your installed Bash version, active t
 
 Start with Bash or Zsh. zdeck includes its own prompt, editor, fuzzy file search and Morrow runtime. You’ll still need the tools that run your project’s commands. For example, zdeck can show a Makefile target before you install Make.
 
-These integrations add to the built-in features. Today, the `Alt-C` directory picker requires Zoxide. Starship runs only if you [enable it](docs/status-bar.md#use-starship-with-morrow).
+These integrations add to the built-in features. The `Alt-C` picker ranks directories you visit by frequency and recency. Zoxide can add more destinations. Starship runs only if you [enable it](docs/status-bar.md#use-starship-with-morrow).
 
 | Tool | Required | What it adds |
 | --- | --- | --- |
@@ -285,7 +293,7 @@ cargo install --path crates/zdeck-cli
 zdeck tour
 
 # Follow your Bash or Zsh login shell
-zdeck --shell auto
+zdeck
 
 # Open the interactive settings UI with live theme preview
 zdeck settings
@@ -303,11 +311,13 @@ Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](h
 
 | Command or flag | Effect |
 | --- | --- |
-| `zdeck` | Start the interactive flight deck wrapping your Zsh (or configured) session |
+| `zdeck` | Start an interactive session in Bash or Zsh |
 | `-l`, `--login` | Start the wrapped shell as a login shell |
 | `--shell <auto\|zsh\|bash\|path>` | Select Zsh, Bash, `auto` (from `$SHELL`), or a specific shell path |
 | `--zsh <path>` / `--bash <path>` | Explicitly select a `zsh` or `bash` executable path |
 | `--theme <name\|path>` | Pick `auto`, `omarchy`, any built-in preset, or a TOML theme file |
+| `--private` | Skip reading and writing zdeck’s [local history](docs/configuration.md#local-history) for one session |
+| `zdeck history` | Check local history settings. Use `clear` to delete saved runs or `forget 'make test'` to remove one command |
 | `--native` | Run the resolved shell with no `zdeck` hooks (raw passthrough) |
 | `--config <path>` | Load a specific config file instead of the default path |
 | `zdeck tour` | Practice four shortcuts on sample data or pipe the guide as plain text |
@@ -333,12 +343,13 @@ Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](h
 | `Tab` / `Shift-Tab` | Trigger completions (including Cobra `__complete`), insert LCP, or move selection |
 | `Right` / `End` / `Ctrl-E` | Accept inline ghost text at the end of the line (`Alt-F` accepts one word) |
 | `Up` / `Down` | Open and browse History Recall mode (or cycle history / move completion selection) |
+| `F4`, `Alt-K` | Search actions by name and see their shortcuts |
 | `Ctrl-R` | Search history with optional `@here`, `@below`, `@failed` and `@ok` filters |
 | `Ctrl-T` | Open streaming fuzzy file picker (`Tab` marks multiple paths, `Enter` inserts quoted) |
 | `Alt-T`, `F3` | Search project tasks and press `Enter` to edit the selected command |
 | `Alt-O`, `Ctrl-O` | Pick from the last output. `Enter` inserts quoted tokens. `Ctrl-E` prepares an editor or Git command |
 | `Alt-P` | Open non-modal repository plugin trust review (or view plugin notices) |
-| `Alt-C` | Jump to a directory with Zoxide and keep your draft |
+| `Alt-C` | Jump to a recent directory and keep your draft |
 | `Alt-.` | Insert the last argument from recent history (press repeatedly to cycle older commands) |
 | `F1` | Show or hide the contextual info panel |
 | `F2` | Open live theme switcher (`Up`/`Down` preview, `Enter` saves, `Esc` reverts) |
@@ -356,7 +367,7 @@ See [docs/keybindings.md](docs/keybindings.md) for the complete keybinding refer
 Edit settings interactively with `zdeck settings`, switch themes live with `F2`, or edit `$XDG_CONFIG_HOME/zdeck/config.toml` directly:
 
 ```toml
-shell = "zsh"             # "zsh" (default), "bash", "auto" (follows $SHELL), or a shell path
+shell = "auto"            # Follow $SHELL, or choose "zsh", "bash" or a shell path
 theme = "auto"            # "auto", "omarchy", any built-in preset, or a TOML file path
 up_key_mode = "search"    # "search" (History Recall drawer) or "cycle" (inline only)
 icons = true              # true = Nerd Font glyphs, false = portable Unicode

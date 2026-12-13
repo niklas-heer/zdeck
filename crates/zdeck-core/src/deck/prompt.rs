@@ -107,6 +107,8 @@ impl Deck {
                 self.redraw(effects);
             }
             Action::OpenOutputOverlay => self.open_output_overlay(effects),
+            Action::OpenFailedHistory => self.open_search(OverlayKind::History, true, effects),
+            Action::OpenActionsOverlay => self.open_overlay(OverlayKind::Actions, effects),
             Action::OpenTasksOverlay => self.open_overlay(OverlayKind::Tasks, effects),
             Action::OpenTrustOverlay => self.open_trust_overlay(effects),
             Action::Noop => {}
