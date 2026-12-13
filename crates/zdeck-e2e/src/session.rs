@@ -270,6 +270,8 @@ impl SessionBuilder {
         // portable-pty may inherit the account shell independently of env_clear.
         // Leave detection to the fixture PATH unless the test specifies SHELL.
         cmd.env("SHELL", "");
+        // Most tests exercise an established session. First-run tests override this.
+        cmd.env("ZDECK_NO_SETUP", "1");
         cmd.env("PATH", std::env::var_os("PATH").unwrap_or_default());
         cmd.env("TERM", "xterm-256color");
         cmd.env("LANG", "C.UTF-8");

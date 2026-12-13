@@ -4,6 +4,26 @@
 
 To host Bash instead of Zsh, see [Bash](bash.md).
 
+## Guided setup
+
+Run `zdeck` in a terminal with no zdeck config to start guided setup. Choose a shell, preview themes and status bar layouts, then decide how command help, the Up key and [local history](#local-history) should work. **Save history** starts off. The preview uses sample data.
+
+| Key | Action |
+| --- | --- |
+| Left or Right | Change the selected value |
+| Up or Down | Select another setting on the same page |
+| Enter | Continue to the next page |
+| Backspace | Go back and revise a choice |
+| S | Save on the review page |
+| Esc | Discard changes and start the shell on first launch |
+| Ctrl-C | Quit without saving or dismissing setup |
+
+The first launch uses your choices immediately. Pressing Esc creates an empty dismissal file at `$XDG_STATE_HOME/zdeck/setup-dismissed`, usually `~/.local/state/zdeck/setup-dismissed`. It leaves your config untouched.
+
+Run `zdeck setup` anytime to review your settings. This command exits after saving or cancelling. Changes apply when you next start zdeck. Use `zdeck setup --config <path>` to edit another TOML file. The wizard preserves comments and unrelated settings. Edit Morrow configuration directly.
+
+Automatic setup only runs on a plain `zdeck` launch. It skips existing TOML and Morrow configs, terminals smaller than 48 columns by 17 rows, pipes, `TERM=dumb` and environments with `CI` set. Set `ZDECK_NO_SETUP=1` to always go straight to the shell.
+
 ## File location
 
 ```text
@@ -205,6 +225,7 @@ Each table supports `fg`, `bg`, `bold`, `dim`, `italic`, `underlined`, and `reve
 | `XDG_CACHE_HOME` | Cache directory for Cobra verdicts (`zdeck/cobra-verdicts.json`, mode `0600`), compiled plugin bytecode (`zdeck/plugins/`), and the local `whatis` command-summary index (`zdeck/whatis-v1.tsv`, mode `0600`). |
 | `XDG_RUNTIME_DIR` | Private directory for the shell control FIFOs (falls back to `/tmp`). |
 | `SHELL` | First choice for automatic detection. Use an absolute path to an executable Bash or Zsh. |
+| `ZDECK_NO_SETUP` | Set to `1` to skip automatic setup. You can still run `zdeck setup`. |
 | `NO_COLOR` | Disables all colors when non-empty. |
 | `TERM`, `COLORTERM` | Used for truecolor detection (256-color downgrade when absent) and `zdeck doctor`. |
 

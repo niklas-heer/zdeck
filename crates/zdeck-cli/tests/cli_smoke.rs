@@ -316,3 +316,16 @@ fn widget_cli_exposes_the_contract_and_previews_guide_examples_offline() {
     assert!(!stderr(&invalid).contains('\x1b'));
     assert_eq!(zdeck(&["widgets", "check"]).status.code(), Some(2));
 }
+
+#[test]
+fn setup_reports_noninteractive_use_and_argument_errors() {
+    let output = zdeck(&["setup"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("interactive terminal"));
+    assert_eq!(stdout(&output), "");
+    for flag in ["--unknown", "--config", "--config="] {
+        let output = zdeck(&["setup", flag]);
+        assert_eq!(output.status.code(), Some(2));
+    }
+    assert!(stdout(&zdeck(&["--help"])).contains("zdeck setup"));
+}

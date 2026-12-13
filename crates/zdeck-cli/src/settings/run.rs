@@ -5,13 +5,14 @@
 //! screen on every exit path, including errors and panics that unwind.
 
 use std::collections::HashMap;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
-use ratatui::Terminal;
+use ratatui::{Frame, Terminal};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use zdeck_core::input::InputDecoder;
 use zdeck_core::{CursorPos, InputEvent, SignalKind, Size};
 use zdeck_pty::guard::TerminalGuard;
@@ -30,7 +31,7 @@ const ENTER_SCREEN: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[2J";
 const LEAVE_SCREEN: &[u8] = b"\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l";
 /// How long a lone `Esc` waits for the rest of an escape sequence.
 const ESC_TIMEOUT: Duration = Duration::from_millis(25);
-/// Read size for the stdin thread.
+/// Maximum bytes decoded per read.
 const READ_CHUNK: usize = 4096;
 
 /// Input to the settings loop.
@@ -117,56 +118,110 @@ fn run_inner(config_path: Option<PathBuf>) -> io::Result<Option<String>> {
             "Morrow configuration is read-only here. Edit the .mr file to save changes.".into(),
         );
     }
-    let shown_path = display_path(&path);
-    let env = ThemeEnv::detect(false);
-
-    let (tx, rx) = mpsc::channel::<Msg>();
-    let guard = TerminalGuard::enter_raw_mode()?;
-    let (signal_tx, signal_rx) = mpsc::channel::<SignalKind>();
-    let _signals = SignalBridge::start(signal_tx)?;
-    forward_signals(signal_rx, tx.clone())?;
-    spawn_stdin(tx)?;
-    let screen = AltScreen::enter()?;
-    let result = event_loop(&rx, &mut model, &path, &shown_path, env);
-    drop(screen);
-    drop(guard);
-    result?;
-    Ok(model.exit_message())
+    let mut editor = Editor {
+        model,
+        shown_path: display_path(&path),
+        path,
+    };
+    interact(&mut editor)?;
+    Ok(editor.model.exit_message())
 }
 
-/// Reads input, updates the model, and redraws until the model asks to quit.
-fn event_loop(
-    rx: &Receiver<Msg>,
-    model: &mut Model,
-    path: &Path,
-    shown_path: &str,
-    env: ThemeEnv,
-) -> io::Result<()> {
-    let mut themes = ThemeCache::new(env);
+pub(super) trait Screen {
+    fn model(&self) -> &Model;
+    fn draw(&self, frame: &mut Frame<'_>, theme: &Theme);
+    /// Return true to close the screen.
+    fn event(&mut self, event: InputEvent, size: Size) -> bool;
+}
+
+struct Editor {
+    model: Model,
+    shown_path: String,
+    path: PathBuf,
+}
+
+impl Screen for Editor {
+    fn model(&self) -> &Model {
+        &self.model
+    }
+    fn draw(&self, frame: &mut Frame<'_>, theme: &Theme) {
+        view::render(
+            frame,
+            &self.model,
+            ViewContext {
+                theme,
+                config_path: &self.shown_path,
+            },
+        );
+    }
+    fn event(&mut self, event: InputEvent, _size: Size) -> bool {
+        match event {
+            InputEvent::Key(key) => match self.model.handle_key(key) {
+                Command::None => {}
+                Command::Quit => return true,
+                Command::Save(updates) => {
+                    let result = save_config_updates(&self.path, &updates)
+                        .map(|_| self.shown_path.clone())
+                        .map_err(|err| err.to_string());
+                    self.model.on_saved(result);
+                }
+            },
+            InputEvent::Paste(text) => self.model.paste(&text),
+            _ => {}
+        }
+        false
+    }
+}
+
+/// Read on this thread. When setup hands the terminal to the reactor, no
+/// background reader can steal its first keystroke or hold the stdin lock.
+fn next_message(rx: &Receiver<SignalKind>, esc: bool) -> io::Result<Option<Msg>> {
+    let stdin = io::stdin();
+    let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+    let interval = if esc {
+        ESC_TIMEOUT
+    } else {
+        Duration::from_millis(80)
+    };
+    let timeout = Timespec::try_from(interval).map_err(io::Error::other)?;
+    loop {
+        if let Ok(signal) = rx.try_recv() {
+            return Ok(Some(Msg::Signal(signal)));
+        }
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) if esc => return Ok(None),
+            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        let mut buf = vec![0; READ_CHUNK];
+        match rustix::io::read(&stdin, &mut buf[..]) {
+            Ok(0) => return Ok(Some(Msg::Closed)),
+            Ok(read) => {
+                buf.truncate(read);
+                return Ok(Some(Msg::Stdin(buf)));
+            }
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+pub(super) fn interact(screen: &mut impl Screen) -> io::Result<()> {
+    let (tx, rx) = mpsc::channel();
+    let _signals = SignalBridge::start(tx)?;
+    let _guard = TerminalGuard::enter_raw_mode()?;
+    let _screen = AltScreen::enter()?;
+    let mut themes = ThemeCache::new(ThemeEnv::detect(false));
     let mut decoder = InputDecoder::new();
     let mut terminal = new_terminal()?;
     let mut esc_armed = false;
     loop {
-        let theme = themes.get(&model.values().theme, model.values().icons);
-        terminal.draw(|frame| {
-            view::render(
-                frame,
-                model,
-                ViewContext {
-                    theme: &theme,
-                    config_path: shown_path,
-                },
-            );
-        })?;
-        let msg = if esc_armed {
-            match rx.recv_timeout(ESC_TIMEOUT) {
-                Ok(msg) => Some(msg),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => Some(Msg::Closed),
-            }
-        } else {
-            Some(rx.recv().unwrap_or(Msg::Closed))
-        };
+        let values = screen.model().values();
+        let theme = themes.get(&values.theme, values.icons);
+        let frame = terminal.draw(|frame| screen.draw(frame, &theme))?;
+        let size = Size::new(frame.area.width, frame.area.height);
+        let msg = next_message(&rx, esc_armed)?;
         let timed_out = msg.is_none();
         let output = match msg {
             None => decoder.on_esc_timeout(),
@@ -183,23 +238,8 @@ fn event_loop(
             esc_armed = false;
         }
         for event in output.events {
-            let command = match event {
-                InputEvent::Key(key) => model.handle_key(key),
-                InputEvent::Paste(text) => {
-                    model.paste(&text);
-                    Command::None
-                }
-                _ => Command::None,
-            };
-            match command {
-                Command::None => {}
-                Command::Quit => return Ok(()),
-                Command::Save(updates) => {
-                    let result = save_config_updates(path, &updates)
-                        .map(|_| display_path(path))
-                        .map_err(|err| err.to_string());
-                    model.on_saved(result);
-                }
+            if screen.event(event, size) {
+                return Ok(());
             }
         }
     }
@@ -218,47 +258,8 @@ fn new_terminal() -> io::Result<Terminal<DeckBackend<io::Stdout>>> {
     Ok(terminal)
 }
 
-/// Forwards signals into the settings loop.
-fn forward_signals(rx: Receiver<SignalKind>, tx: Sender<Msg>) -> io::Result<()> {
-    std::thread::Builder::new()
-        .name("zdeck-settings-signals".to_owned())
-        .spawn(move || {
-            for kind in rx {
-                if tx.send(Msg::Signal(kind)).is_err() {
-                    break;
-                }
-            }
-        })
-        .map(drop)
-}
-
-/// Reads stdin on a thread so the loop can wait with a timeout.
-fn spawn_stdin(tx: Sender<Msg>) -> io::Result<()> {
-    std::thread::Builder::new()
-        .name("zdeck-settings-stdin".to_owned())
-        .spawn(move || {
-            let mut stdin = io::stdin();
-            let mut buf = vec![0_u8; READ_CHUNK];
-            loop {
-                match stdin.read(&mut buf) {
-                    Ok(0) | Err(_) => {
-                        let _ = tx.send(Msg::Closed);
-                        return;
-                    }
-                    Ok(read) => {
-                        let chunk = buf.get(..read).unwrap_or_default().to_vec();
-                        if tx.send(Msg::Stdin(chunk)).is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
-        })
-        .map(drop)
-}
-
 /// Shortens `path` with `~` when it lives under `$HOME`.
-fn display_path(path: &Path) -> String {
+pub(super) fn display_path(path: &Path) -> String {
     std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf))

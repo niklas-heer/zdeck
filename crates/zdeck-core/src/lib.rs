@@ -18,6 +18,7 @@ pub mod overlay;
 pub mod proto;
 pub mod recall;
 pub mod session;
+pub mod setup;
 pub mod syntax;
 pub mod term;
 pub mod tour;

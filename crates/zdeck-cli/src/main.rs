@@ -43,6 +43,8 @@ Usage:
                               Preview a plugin's menu for a typed line with a mock host
   zdeck widgets check <file>  Preview a status widget with sample data
   zdeck widgets iface         Print the Morrow status widget interface
+  zdeck setup [--config <path>]
+                              Walk through shell, appearance and history choices
   zdeck settings              Edit themes, keys, abbreviations and the status bar
   zdeck themes                List color themes with swatches (plain names when piped)
   zdeck tour                  Practice the time-saving keys on sample data (nothing runs)
@@ -93,6 +95,8 @@ enum Command {
     },
     /// List the built-in themes.
     Themes,
+    /// Guided setup for a new or existing configuration.
+    Setup(Option<PathBuf>),
     /// Interactive settings screen.
     Settings {
         /// Config file to edit instead of the default.
@@ -114,7 +118,14 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args) {
         Ok(Command::Run(options)) => match check_theme(options.theme.as_deref()) {
-            Ok(()) => reactor::run_interactive(&options),
+            Ok(()) => {
+                if args.is_empty()
+                    && let Some(exit) = settings::first_run()
+                {
+                    return exit;
+                }
+                reactor::run_interactive(&options)
+            }
             Err(message) => {
                 eprintln!("zdeck: {message}");
                 ExitCode::from(USAGE_ERROR)
@@ -137,6 +148,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Command::Settings { config_path }) => settings::run(config_path),
+        Ok(Command::Setup(path)) => settings::setup(path),
         Ok(Command::Plugins(cmd)) => plugins::run(&cmd),
         Ok(Command::Widgets(None)) => {
             print!("{}", zdeck_providers::widgets::WIDGET_INTERFACE);
@@ -261,7 +273,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 return no_more(iter, Command::Widgets(path));
             }
             "themes" if at_start => return no_more(iter, Command::Themes),
-            "settings" if at_start => return parse_settings(iter),
+            "settings" | "setup" if at_start => return parse_settings(arg, iter),
             "tour" if at_start => return no_more(iter, Command::Tour),
             "version" if at_start => return no_more(iter, Command::Version),
             "help" if at_start => return no_more(iter, Command::Help),
@@ -305,8 +317,11 @@ fn parse_doctor<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, 
     Ok(Command::Doctor { json, shell })
 }
 
-/// Parses the arguments after `settings`.
-fn parse_settings<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
+/// Parses the arguments after `settings` or `setup`.
+fn parse_settings<'a>(
+    command: &str,
+    mut rest: impl Iterator<Item = &'a str>,
+) -> Result<Command, String> {
     let mut config_path = None;
     while let Some(arg) = rest.next() {
         if arg == "--config" {
@@ -314,10 +329,14 @@ fn parse_settings<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command
         } else if let Some(value) = arg.strip_prefix("--config=") {
             config_path = Some(path_value("--config", Some(value))?);
         } else {
-            return Err(format!("unknown settings argument '{arg}'"));
+            return Err(format!("unknown {command} argument '{arg}'"));
         }
     }
-    Ok(Command::Settings { config_path })
+    Ok(if command == "setup" {
+        Command::Setup(config_path)
+    } else {
+        Command::Settings { config_path }
+    })
 }
 
 /// Parses the arguments after `plugins`.

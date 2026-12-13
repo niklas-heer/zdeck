@@ -7,7 +7,9 @@
 
 mod model;
 mod run;
+mod setup;
 mod statusbar;
 mod view;
 
 pub use run::run;
+pub use setup::{first_run, run as setup};

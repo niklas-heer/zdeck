@@ -25,6 +25,8 @@
 
 **[Install zdeck](#install-and-quickstart)** and run `zdeck`. The current source follows your Bash or Zsh login shell. It also works when only one of them is installed. On older releases, use `zdeck --shell auto`.
 
+On your first launch, [guided setup](docs/configuration.md#guided-setup) previews your prompt as you choose a shell, theme, status bar and history preferences. Press **Esc** to start with defaults. Run **`zdeck setup`** to revisit the choices.
+
 **Press `F4` or `Alt-K` to find an action.** Try `tasks`, `failed` or `status bar`. Run `zdeck tour` to practice on sample data. [Build from source](#from-source-cargo) for the latest features.
 
 ## Try it in a minute
@@ -292,7 +294,7 @@ cargo install --path crates/zdeck-cli
 # Practice the shortcuts on sample data
 zdeck tour
 
-# Follow your Bash or Zsh login shell
+# Open guided setup on first launch, then start Bash or Zsh
 zdeck
 
 # Open the interactive settings UI with live theme preview
@@ -321,6 +323,7 @@ Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](h
 | `--native` | Run the resolved shell with no `zdeck` hooks (raw passthrough) |
 | `--config <path>` | Load a specific config file instead of the default path |
 | `zdeck tour` | Practice four shortcuts on sample data or pipe the guide as plain text |
+| `zdeck setup` | Reopen guided setup and review changes before saving |
 | `zdeck settings` | Open the interactive terminal settings UI with live preview |
 | `zdeck themes` | List built-in color themes (with swatches on color TTYs, plain names when piped) |
 | `zdeck doctor [--shell ...] [--json]` | Check active shell, Bash version/tier, optional tools, Omarchy theme, and config health |

@@ -235,8 +235,12 @@ fn boot_fresh(
         // it is absent from the builder's env map, so clear it explicitly.
         builder = builder.env("SHELL", "");
     }
-    builder = configure(builder);
+    builder = configure(builder).env("ZDECK_NO_SETUP", "0");
     let session = builder.spawn().unwrap();
+    session
+        .wait_for_screen_contains("Welcome to zdeck", T)
+        .unwrap();
+    session.send_bytes(b"\x1b").unwrap();
     session.wait_for_prompt(T).unwrap();
     FreshSession {
         session,

@@ -617,7 +617,7 @@ fn catalog_lines(values: &Values, theme: &Theme) -> Vec<Line<'static>> {
 /// Builds the status bar for `values` the way a session does (empty lanes get
 /// the placement's defaults) with sample text for every built-in segment the
 /// config allows.
-fn sample_bar(values: &Values, theme: &Theme) -> StatusBar {
+pub(super) fn sample_bar(values: &Values, theme: &Theme) -> StatusBar {
     let mut bar = values.statusbar.to_bar(shell_name(&values.shell));
     bar.fill_empty_lanes();
     bar.segments = BUILTINS
@@ -629,7 +629,7 @@ fn sample_bar(values: &Values, theme: &Theme) -> StatusBar {
 }
 
 /// The shell named in the preview: `auto` shows the detected shell, a path its file name.
-fn shell_name(shell: &str) -> &str {
+pub(super) fn shell_name(shell: &str) -> &str {
     match shell {
         "auto" => {
             static DETECTED: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
@@ -822,7 +822,7 @@ fn selection_bar(selected: bool, theme: &Theme) -> Span<'static> {
 
 /// The theme's style for `role` with any background removed, so the terminal's
 /// own (possibly translucent) background always shows through.
-fn style(theme: &Theme, role: Role) -> Style {
+pub(super) fn style(theme: &Theme, role: Role) -> Style {
     Style {
         bg: None,
         ..theme.style(role)

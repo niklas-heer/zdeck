@@ -189,7 +189,7 @@ fn path_from_env(
     Some(base.join("zdeck").join(DATA_FILE))
 }
 
-fn state_dir() -> Option<PathBuf> {
+pub fn state_dir() -> Option<PathBuf> {
     path().and_then(|file| file.parent().map(Path::to_path_buf))
 }
 

@@ -850,6 +850,17 @@ impl Model {
         let Some(field) = self.selected_field() else {
             return Command::None;
         };
+        self.step_field(field, forward);
+        Command::None
+    }
+
+    /// Setup only offers available shells, preserving an existing custom choice.
+    pub(super) fn available_shells(&mut self, available: impl Fn(&str) -> bool) {
+        self.shells
+            .retain(|name| name == "auto" || name == &self.saved.shell || available(name));
+    }
+
+    pub(super) fn step_field(&mut self, field: Field, forward: bool) {
         let values = &mut self.values;
         match field {
             Field::Theme => {
@@ -886,7 +897,6 @@ impl Model {
             Field::BarIcons => values.statusbar.icons = !values.statusbar.icons,
         }
         self.notice = None;
-        Command::None
     }
 
     /// Steps the lanes through the presets, then the last custom lanes.
