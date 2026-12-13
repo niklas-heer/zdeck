@@ -29,6 +29,8 @@ const MAX_ATTEMPTS: u32 = 3;
 const MAX_LINK_HOPS: u32 = 32;
 /// Name of the abbreviations table.
 const ABBR_TABLE: &str = "abbr";
+/// Name of the status bar table.
+const STATUSBAR_TABLE: &str = "statusbar";
 
 /// Counter that keeps temporary file names unique within this process.
 static TEMP_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -55,6 +57,36 @@ pub struct ConfigPatch {
     /// Complete new `[abbr]` table. Unchanged entries keep their comments; entries
     /// missing from the map are removed.
     pub abbrs: Option<BTreeMap<String, String>>,
+    /// Keys to change in `[statusbar]`.
+    pub statusbar: Option<StatusBarPatch>,
+}
+
+/// Keys to change in the `[statusbar]` table. `None` leaves a key untouched.
+///
+/// The `allow_*` permission flags are deliberately absent: they are only ever
+/// set by editing `config.toml` by hand.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatusBarPatch {
+    /// New `position`: `top`, `bottom`, `both`, or `hidden`.
+    pub position: Option<String>,
+    /// New `left` lane.
+    pub left: Option<Vec<String>>,
+    /// New `center` lane.
+    pub center: Option<Vec<String>>,
+    /// New `right` lane.
+    pub right: Option<Vec<String>>,
+    /// New `separator`.
+    pub separator: Option<String>,
+    /// New `icons`.
+    pub icons: Option<bool>,
+}
+
+impl StatusBarPatch {
+    /// Returns `true` when the patch changes nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl ConfigPatch {
@@ -166,6 +198,9 @@ pub fn apply_patch(source: &str, patch: &ConfigPatch) -> Result<String, String> 
     if let Some(abbrs) = &patch.abbrs {
         set_abbrs(root, abbrs);
     }
+    if let Some(statusbar) = patch.statusbar.as_ref().filter(|bar| !bar.is_empty()) {
+        set_statusbar(root, statusbar);
+    }
     Ok(doc.to_string())
 }
 
@@ -188,12 +223,56 @@ fn set_value(table: &mut dyn TableLike, key: &str, mut value: Value) {
     }
 }
 
-/// Returns `true` when two scalar values are equal regardless of their spelling.
+/// Returns `true` when two values are equal regardless of their spelling.
+/// Arrays compare element by element.
 fn same_value(a: &Value, b: &Value) -> bool {
+    if let (Some(a), Some(b)) = (a.as_array(), b.as_array()) {
+        return a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| same_value(a, b));
+    }
     a.type_name() == b.type_name()
         && a.as_str() == b.as_str()
         && a.as_bool() == b.as_bool()
         && a.as_integer() == b.as_integer()
+}
+
+/// Builds a TOML array of strings.
+fn string_array(items: &[String]) -> Value {
+    Value::Array(items.iter().map(String::as_str).collect())
+}
+
+/// Sets the keys of `patch` in `[statusbar]`, creating the table when needed.
+/// Keys the patch does not name, the `allow_*` flags included, stay as written.
+fn set_statusbar(root: &mut Table, patch: &StatusBarPatch) {
+    let has_table = root
+        .get(STATUSBAR_TABLE)
+        .is_some_and(|item| item.as_table_like().is_some());
+    if !has_table {
+        root.insert(STATUSBAR_TABLE, Item::Table(Table::new()));
+    }
+    let Some(table) = root
+        .get_mut(STATUSBAR_TABLE)
+        .and_then(Item::as_table_like_mut)
+    else {
+        return;
+    };
+    if let Some(position) = &patch.position {
+        set_value(table, "position", Value::from(position.as_str()));
+    }
+    for (key, lane) in [
+        ("left", &patch.left),
+        ("center", &patch.center),
+        ("right", &patch.right),
+    ] {
+        if let Some(lane) = lane {
+            set_value(table, key, string_array(lane));
+        }
+    }
+    if let Some(separator) = &patch.separator {
+        set_value(table, "separator", Value::from(separator.as_str()));
+    }
+    if let Some(icons) = patch.icons {
+        set_value(table, "icons", Value::from(icons));
+    }
 }
 
 /// Rewrites the `[abbr]` table to hold exactly `abbrs`.
@@ -487,6 +566,14 @@ mod tests {
             max_menu_rows: Some(12),
             duration_threshold_ms: Some(5_000),
             abbrs: Some(BTreeMap::from([("gs".into(), "git status -sb".into())])),
+            statusbar: Some(StatusBarPatch {
+                position: Some("both".into()),
+                left: Some(vec!["directory".into(), "git".into()]),
+                center: Some(Vec::new()),
+                right: Some(vec!["exit".into()]),
+                separator: Some(" | ".into()),
+                icons: Some(false),
+            }),
         };
         let out = apply_patch("", &patch).expect("patch");
         let config = FileConfig::from_toml(&out).expect("valid config");
@@ -502,5 +589,102 @@ mod tests {
             config.abbr.get("gs").map(String::as_str),
             Some("git status -sb")
         );
+        let bar = &config.statusbar;
+        assert_eq!(bar.position, "both");
+        assert_eq!(bar.left, ["directory", "git"]);
+        assert_eq!(bar.center, Vec::<String>::new());
+        assert_eq!(bar.right, ["exit"]);
+        assert_eq!(bar.separator, " | ");
+        assert!(!bar.icons);
+    }
+
+    fn lanes_patch(left: &[&str]) -> ConfigPatch {
+        ConfigPatch {
+            statusbar: Some(StatusBarPatch {
+                left: Some(left.iter().map(|&name| name.to_owned()).collect()),
+                ..StatusBarPatch::default()
+            }),
+            ..ConfigPatch::default()
+        }
+    }
+
+    #[test]
+    fn statusbar_patch_keeps_permissions_comments_and_other_keys() {
+        let source = "\
+theme = \"nord\"
+
+[statusbar]
+# chosen by hand
+position = \"bottom\" # below the prompt
+left = [\"directory\"]
+allow_kubernetes = true
+
+[abbr]
+gs = \"git status\"
+";
+        let patch = ConfigPatch {
+            statusbar: Some(StatusBarPatch {
+                position: Some("top".into()),
+                right: Some(vec!["exit".into(), "kubernetes".into()]),
+                ..StatusBarPatch::default()
+            }),
+            ..ConfigPatch::default()
+        };
+        let out = apply_patch(source, &patch).expect("patch");
+        assert!(
+            out.contains("# chosen by hand\nposition = \"top\" # below the prompt"),
+            "{out}"
+        );
+        assert!(out.contains("left = [\"directory\"]"), "{out}");
+        assert!(out.contains("allow_kubernetes = true"), "{out}");
+        assert!(out.contains("right = [\"exit\", \"kubernetes\"]"), "{out}");
+        assert!(out.contains("[abbr]\ngs = \"git status\""), "{out}");
+        assert!(out.starts_with("theme = \"nord\"\n"), "{out}");
+        let config = FileConfig::from_toml(&out).expect("valid config");
+        assert!(config.statusbar.allow_kubernetes);
+        assert!(!config.statusbar.allow_resources && !config.statusbar.allow_starship);
+    }
+
+    #[test]
+    fn statusbar_patch_creates_the_table_and_never_grants_permissions() {
+        let out = apply_patch("theme = \"nord\"\n", &lanes_patch(&["git", "cpu"])).expect("patch");
+        assert_eq!(
+            out,
+            "theme = \"nord\"\n\n[statusbar]\nleft = [\"git\", \"cpu\"]\n"
+        );
+        assert!(!out.contains("allow_"), "{out}");
+        let config = FileConfig::from_toml(&out).expect("valid config");
+        assert!(!config.statusbar.allow_resources);
+    }
+
+    #[test]
+    fn unchanged_lanes_and_empty_statusbar_patches_leave_the_text_alone() {
+        let source = "[statusbar]\nleft = [ 'directory',  'git' ] # spaced\n";
+        assert_eq!(
+            apply_patch(source, &lanes_patch(&["directory", "git"])).expect("patch"),
+            source
+        );
+        let changed = apply_patch(source, &lanes_patch(&["git"])).expect("patch");
+        assert!(changed.contains("left = [\"git\"] # spaced"), "{changed}");
+        let empty = ConfigPatch {
+            statusbar: Some(StatusBarPatch::default()),
+            ..ConfigPatch::default()
+        };
+        assert_eq!(apply_patch("", &empty).expect("patch"), "");
+    }
+
+    #[test]
+    fn statusbar_patch_updates_inline_and_dotted_tables_in_place() {
+        let inline = "statusbar = { position = \"top\" }\n";
+        let out = apply_patch(inline, &lanes_patch(&["git"])).expect("patch");
+        let config = FileConfig::from_toml(&out).expect("valid config");
+        assert_eq!(config.statusbar.position, "top");
+        assert_eq!(config.statusbar.left, ["git"]);
+        let dotted = "statusbar.position = \"bottom\"\n";
+        let out = apply_patch(dotted, &lanes_patch(&["exit"])).expect("patch");
+        let config = FileConfig::from_toml(&out).expect("valid config");
+        assert_eq!(config.statusbar.position, "bottom");
+        assert_eq!(config.statusbar.right, Vec::<String>::new());
+        assert_eq!(config.statusbar.left, ["exit"]);
     }
 }

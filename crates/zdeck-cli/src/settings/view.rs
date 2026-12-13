@@ -11,12 +11,14 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use ratatui::widgets::Wrap;
 use ratatui::widgets::{Block, BorderType, Paragraph};
-use zdeck_core::{DrawerView, Role, Size};
+use zdeck_core::{DrawerView, Role, Size, StatusBar, StatusPosition, StatusSegment};
 use zdeck_tui::Theme;
 use zdeck_tui::icons::Glyph;
 
-use super::model::{AbbrEditor, EditorFocus, Field, Model, Notice, Section};
+use super::model::{AbbrEditor, EditorFocus, Field, LaneEditor, Model, Notice, Section, Values};
+use super::statusbar::{BUILTINS, permission_granted, segment_allowed};
 
 /// Narrowest terminal that gets the side-by-side layout.
 const WIDE_COLS: u16 = 80;
@@ -115,6 +117,14 @@ fn list_height(model: &Model) -> u16 {
             .len()
             .saturating_add(1)
             .saturating_add(4),
+        Section::StatusBar => {
+            let editor = if model.lane_editor().is_some() { 4 } else { 0 };
+            Section::StatusBar
+                .fields()
+                .len()
+                .saturating_mul(2)
+                .saturating_add(editor)
+        }
         section => section.fields().len().saturating_mul(3),
     };
     u16::try_from(rows.saturating_add(2)).unwrap_or(u16::MAX)
@@ -187,16 +197,27 @@ fn render_list(frame: &mut Frame<'_>, area: Rect, model: &Model, theme: &Theme) 
     frame.render_widget(block, area);
     let lines = match model.section() {
         Section::Abbreviations => abbr_lines(model, theme, inner.width),
+        Section::StatusBar => {
+            let mut lines = field_lines(model, Section::StatusBar, theme, inner.width);
+            if let Some(editor) = model.lane_editor() {
+                lines.push(Line::default());
+                lines.extend(lane_editor_lines(editor, theme, inner.width));
+            }
+            lines
+        }
         section => field_lines(model, section, theme, inner.width),
     };
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// Two lines per field (label and value, then a description) plus a spacer.
+/// The status bar tab has more fields, so it drops the spacer.
 fn field_lines(model: &Model, section: Section, theme: &Theme, width: u16) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
+    let spacer = section != Section::StatusBar;
+    let editing = model.lane_editor().is_some();
     for (index, field) in section.fields().iter().copied().enumerate() {
-        let selected = index == model.row();
+        let selected = index == model.row() && !editing;
         let bar = if selected {
             Span::styled(
                 theme.glyph(Glyph::SelectionBar),
@@ -233,7 +254,9 @@ fn field_lines(model: &Model, section: Section, theme: &Theme, width: u16) -> Ve
                 style(theme, Role::MenuDescription),
             ),
         ]));
-        lines.push(Line::default());
+        if spacer {
+            lines.push(Line::default());
+        }
     }
     lines
 }
@@ -250,9 +273,11 @@ fn value_spans(model: &Model, field: Field, selected: bool, theme: &Theme) -> Ve
     };
     let mut spans = vec![arrow("‹ ")];
     if field.is_toggle() {
+        let values = model.values();
         let on = match field {
-            Field::Icons => model.values().icons,
-            _ => model.values().show_info_panel,
+            Field::Icons => values.icons,
+            Field::BarIcons => values.statusbar.icons,
+            _ => values.show_info_panel,
         };
         let (glyph, role) = if on {
             (Glyph::Marked, Role::StatusExitOk)
@@ -377,6 +402,39 @@ fn editor_lines(editor: &AbbrEditor, theme: &Theme, width: u16) -> Vec<Line<'sta
     ]
 }
 
+/// The input of the lane editor.
+fn lane_editor_lines(editor: &LaneEditor, theme: &Theme, width: u16) -> Vec<Line<'static>> {
+    let max = usize::from(width).saturating_sub(6);
+    let shown: String = editor
+        .text
+        .chars()
+        .rev()
+        .take(max)
+        .collect::<Vec<char>>()
+        .into_iter()
+        .rev()
+        .collect();
+    vec![
+        Line::from(Span::styled(
+            format!("  Edit {} lane", editor.lane.key()),
+            style(theme, Role::InfoTitle).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(vec![
+            selection_bar(true, theme),
+            Span::raw(" "),
+            Span::styled(
+                shown,
+                style(theme, Role::Default).add_modifier(Modifier::UNDERLINED),
+            ),
+            Span::styled("▏", style(theme, Role::SelectionAccent)),
+        ]),
+        Line::from(Span::styled(
+            "  Segment names, separated by commas",
+            style(theme, Role::MenuDescription),
+        )),
+    ]
+}
+
 /// Narrowest drawer that shows the info panel beside the menu (matches zdeck-tui).
 const SIDE_BY_SIDE_MIN_WIDTH: u16 = 60;
 /// Rows the stacked info panel needs to be worth drawing.
@@ -387,6 +445,10 @@ const STACKED_INFO_ROWS: u16 = 5;
 /// When the pane is too narrow for the info panel beside the menu, the panel is
 /// drawn below it instead, so toggling it always shows.
 fn render_preview(frame: &mut Frame<'_>, area: Rect, model: &Model, theme: &Theme) {
+    if model.section() == Section::StatusBar {
+        render_status_preview(frame, area, model, theme);
+        return;
+    }
     let block = pane(theme, &format!("Live preview · {}", model.values().theme));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -402,6 +464,7 @@ fn render_preview(frame: &mut Frame<'_>, area: Rect, model: &Model, theme: &Them
     };
     let values = model.values();
     let mut view = zdeck_tui::preview::sample_view(Size::new(room.width, room.height));
+    view.status.bar = sample_bar(values, theme);
     let mut stacked_info = None;
     if let DrawerView::Completion { menu, info } = &mut view.drawer {
         menu.rows.truncate(usize::from(values.max_menu_rows));
@@ -435,6 +498,172 @@ fn render_preview(frame: &mut Frame<'_>, area: Rect, model: &Model, theme: &Them
         };
         frame.render_widget(Paragraph::new(swatch_line(theme)), swatches);
     }
+}
+
+/// Scrollback lines drawn above the prompt in the status bar preview.
+const SCROLLBACK: [&str; 2] = ["$ cargo test", "test result: ok. 42 passed; 0 failed"];
+
+/// Draws the status bar preview: a small terminal with scrollback above the
+/// deck, drawn by zdeck's own deck renderer so placement, lanes, separator, and
+/// icons match a session. Sample segments fill the bar; the segment catalog
+/// follows below.
+fn render_status_preview(frame: &mut Frame<'_>, area: Rect, model: &Model, theme: &Theme) {
+    let values = model.values();
+    let title = format!("Live preview · {} layout", model.layout_name());
+    let block = pane(theme, &title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 10 || inner.height < 3 {
+        return;
+    }
+    let room = Rect {
+        x: inner.x.saturating_add(1),
+        width: inner.width.saturating_sub(2),
+        ..inner
+    };
+    let bottom_edge = room.y.saturating_add(room.height);
+    let mut y = room.y;
+    for line in SCROLLBACK {
+        if y < bottom_edge {
+            frame.render_widget(
+                Paragraph::new(Span::styled(line, style(theme, Role::Dimmed))),
+                row_at(room, y),
+            );
+        }
+        y = y.saturating_add(1);
+    }
+    let mut view = zdeck_tui::preview::sample_view(Size::new(room.width, room.height));
+    view.drawer = DrawerView::None;
+    view.status.bar = sample_bar(values, theme);
+    let deck_rows = view.status.bar.position.rows().saturating_add(1);
+    let deck_y = y.min(bottom_edge);
+    let deck = Rect {
+        y: deck_y,
+        height: deck_rows.min(bottom_edge.saturating_sub(deck_y)),
+        ..room
+    };
+    zdeck_tui::widgets::render_deck(frame, deck, &view, theme);
+    y = deck_y.saturating_add(deck.height);
+    if view.status.bar.position == StatusPosition::Hidden && y < bottom_edge {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "Status bar hidden",
+                style(theme, Role::MenuDescription),
+            )),
+            row_at(room, y),
+        );
+        y = y.saturating_add(1);
+    }
+    let catalog_y = y.saturating_add(1).min(bottom_edge);
+    let catalog = Rect {
+        y: catalog_y,
+        height: bottom_edge.saturating_sub(catalog_y),
+        ..room
+    };
+    if catalog.height > 0 {
+        frame.render_widget(
+            Paragraph::new(catalog_lines(values, theme)).wrap(Wrap { trim: false }),
+            catalog,
+        );
+    }
+}
+
+/// The built-in segments: used ones bold, unused ones plain, and gated ones
+/// dimmed with the `[statusbar]` flag that unlocks them.
+fn catalog_lines(values: &Values, theme: &Theme) -> Vec<Line<'static>> {
+    let bar = &values.statusbar;
+    let used = |name: &str| {
+        [&bar.left, &bar.center, &bar.right]
+            .iter()
+            .any(|lane| lane.iter().any(|entry| entry == name))
+    };
+    let mut names = vec![Span::styled(
+        "Segments  ",
+        style(theme, Role::InfoTitle).add_modifier(Modifier::BOLD),
+    )];
+    let mut locked: Vec<&'static str> = Vec::new();
+    for builtin in BUILTINS {
+        let allowed = segment_allowed(bar, builtin.name);
+        let role_style = if !allowed {
+            style(theme, Role::Dimmed)
+        } else if used(builtin.name) {
+            style(theme, Role::SelectionAccent).add_modifier(Modifier::BOLD)
+        } else {
+            style(theme, Role::MenuItem)
+        };
+        let marker = if allowed { "" } else { "*" };
+        names.push(Span::styled(
+            format!("{}{marker}", builtin.name),
+            role_style,
+        ));
+        names.push(Span::raw(" "));
+        if let Some(flag) = builtin.permission
+            && !permission_granted(bar, flag)
+            && !locked.contains(&flag)
+        {
+            locked.push(flag);
+        }
+    }
+    let mut lines = vec![Line::from(names)];
+    if !locked.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("* needs {} = true in config.toml", locked.join(", ")),
+            style(theme, Role::MenuDescription),
+        )));
+    }
+    lines
+}
+
+/// Builds the status bar for `values` the way a session does (empty lanes get
+/// the placement's defaults) with sample text for every built-in segment the
+/// config allows.
+fn sample_bar(values: &Values, theme: &Theme) -> StatusBar {
+    let mut bar = values.statusbar.to_bar(shell_name(&values.shell));
+    bar.fill_empty_lanes();
+    bar.segments = BUILTINS
+        .iter()
+        .filter(|builtin| segment_allowed(&values.statusbar, builtin.name))
+        .filter_map(|builtin| sample_segment(builtin.name, theme))
+        .collect();
+    bar
+}
+
+/// The shell named in the preview: `auto` shows `zsh`, a path its file name.
+fn shell_name(shell: &str) -> &str {
+    match shell {
+        "auto" => "zsh",
+        path => path.rsplit('/').next().unwrap_or(path),
+    }
+}
+
+/// Sample text, style, priority, and icon for a built-in segment.
+fn sample_segment(name: &str, theme: &Theme) -> Option<StatusSegment> {
+    let glyph = |glyph: Glyph| theme.glyph(glyph).trim().to_owned();
+    let (text, style_name, priority, icon) = match name {
+        "shell" => ("zsh", "muted", 30, glyph(Glyph::Command)),
+        "directory" => ("~/projects/zdeck", "accent", 90, glyph(Glyph::Dir)),
+        "git" => ("main +2 ~1 ↑1", "warn", 80, glyph(Glyph::GitBranch)),
+        "venv" => (".venv", "muted", 50, String::new()),
+        "ssh" => ("ssh", "warn", 75, String::new()),
+        "exit" => ("0", "ok", 100, glyph(Glyph::Check)),
+        "duration" => ("1.4s", "muted", 60, glyph(Glyph::History)),
+        "jobs" => ("1 job", "warn", 70, String::new()),
+        "clock" => ("14:32", "muted", 20, String::new()),
+        "project" => ("cargo mise", "accent", 55, String::new()),
+        "languages" => ("rust 1.90", "muted", 40, String::new()),
+        "kubernetes" => ("kind-dev", "accent", 45, String::new()),
+        "cpu" => ("cpu 12%", "muted", 25, String::new()),
+        "memory" => ("mem 4.1G", "muted", 25, String::new()),
+        "starship" => ("❯ starship", "accent", 35, String::new()),
+        _ => return None,
+    };
+    Some(StatusSegment {
+        name: name.to_owned(),
+        text: text.to_owned(),
+        style: style_name.to_owned(),
+        priority,
+        icon,
+    })
 }
 
 /// One `██` block per palette hue, then the light/dark tag.
@@ -502,7 +731,13 @@ fn render_notice(frame: &mut Frame<'_>, area: Rect, model: &Model, theme: &Theme
 }
 
 fn render_keybar(frame: &mut Frame<'_>, area: Rect, model: &Model, theme: &Theme) {
-    let keys: &[(&str, &str)] = if model.editor().is_some() {
+    let keys: &[(&str, &str)] = if model.lane_editor().is_some() {
+        &[
+            ("Enter", "Apply"),
+            ("Esc", "Cancel"),
+            (",", "Separate segments"),
+        ]
+    } else if model.editor().is_some() {
         &[
             ("Tab", "Switch field"),
             ("Enter", "Confirm"),
@@ -514,6 +749,15 @@ fn render_keybar(frame: &mut Frame<'_>, area: Rect, model: &Model, theme: &Theme
             ("a", "Add"),
             ("Enter", "Edit"),
             ("d", "Delete"),
+            ("Tab", "Section"),
+            ("s", "Save"),
+            ("Esc", "Quit"),
+        ]
+    } else if model.section() == Section::StatusBar {
+        &[
+            ("↑↓", "Navigate"),
+            ("←→", "Change"),
+            ("Enter", "Edit lane"),
             ("Tab", "Section"),
             ("s", "Save"),
             ("Esc", "Quit"),
@@ -708,5 +952,88 @@ mod tests {
     fn tiny_windows_get_a_message_instead_of_a_panic() {
         let text = screen(&model(), 18, 4);
         assert!(text.contains("Window"), "{text}");
+    }
+
+    fn bar_model(source: &str) -> Model {
+        let config = FileConfig::from_toml(source).expect("config");
+        let mut model = Model::new(&config, ThemeChoice::catalog(false));
+        model.handle_key(Key::char('4'));
+        model
+    }
+
+    /// Row index of the first screen line containing `needle`.
+    fn line_of(text: &str, needle: &str) -> usize {
+        text.lines()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle}:\n{text}"))
+    }
+
+    #[test]
+    fn status_bar_tab_lists_fields_and_previews_the_bar() {
+        let text = screen(&bar_model(""), 120, 30);
+        for needle in [
+            "4 Status bar",
+            "Placement",
+            "Layout",
+            "Left lane",
+            "Separator",
+            "Segment icons",
+            "Live preview · classic layout",
+            "~/projects/zdeck",
+            "git commit",
+            "Segments",
+            "kubernetes*",
+            "allow_kubernetes",
+            "Edit lane",
+        ] {
+            assert!(text.contains(needle), "missing {needle}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn preview_places_the_bar_above_or_below_the_prompt() {
+        let source = "[statusbar]\nleft = [\"project\"]\nright = [\"clock\"]\nposition = ";
+        let top = screen(&bar_model(&format!("{source}\"top\"\n")), 120, 30);
+        assert!(
+            line_of(&top, "14:32") < line_of(&top, "git commit"),
+            "{top}"
+        );
+        let bottom = screen(&bar_model(&format!("{source}\"bottom\"\n")), 120, 30);
+        assert!(
+            line_of(&bottom, "14:32") > line_of(&bottom, "git commit"),
+            "{bottom}"
+        );
+        let hidden = screen(&bar_model(&format!("{source}\"hidden\"\n")), 120, 30);
+        assert!(!hidden.contains("14:32"), "{hidden}");
+        assert!(hidden.contains("Status bar hidden"), "{hidden}");
+    }
+
+    #[test]
+    fn gated_segments_show_only_with_their_permission() {
+        let source = "[statusbar]\nleft = [\"cpu\"]\n";
+        let locked = screen(&bar_model(source), 120, 30);
+        assert!(!locked.contains("cpu 12%"), "{locked}");
+        let allowed = screen(
+            &bar_model(&format!("{source}allow_resources = true\n")),
+            120,
+            30,
+        );
+        assert!(allowed.contains("cpu 12%"), "{allowed}");
+    }
+
+    #[test]
+    fn lane_editor_renders_below_the_fields() {
+        let mut model = bar_model("");
+        for _ in 0..2 {
+            model.handle_key(Key::plain(KeyCode::Down));
+        }
+        model.handle_key(Key::plain(KeyCode::Enter));
+        model.paste("directory, git");
+        let text = screen(&model, 120, 34);
+        assert!(text.contains("Edit left lane"), "{text}");
+        assert!(text.contains("directory, git"), "{text}");
+        assert!(text.contains("Separate segments"), "{text}");
+        let narrow = screen(&model, 60, 40);
+        assert!(narrow.contains("Edit left lane"), "{narrow}");
     }
 }

@@ -818,3 +818,39 @@ fn doctor_binary_follows_the_config_shell() {
     assert!(json.contains("[source: config]"), "{json}");
     assert!(json.contains(r#""name":"shell","status":"ok""#), "{json}");
 }
+
+#[test]
+fn broken_bar_preserves_other_config_and_grants_no_permissions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    for typo in ["postion = 'top'", "position = 'botom'", "left = 3"] {
+        let input = format!(
+            "shell = 'bash'\n[plugins]\nenabled = false\n[statusbar]\nallow_starship = true\n{typo}"
+        );
+        std::fs::write(&path, input).expect("config");
+        let (config, warning) = FileConfig::load_from(&path);
+        assert!(warning.is_some());
+        assert_eq!(config.shell.as_deref(), Some("bash"));
+        assert_eq!(config.plugins.enabled, Some(false));
+        assert_eq!(config.statusbar, config::StatusBarConfig::default());
+    }
+}
+
+#[test]
+fn morrow_config_can_choose_bar_and_widget_names() {
+    let config = FileConfig::from_morrow(
+        r#"
+pub record Bar {
+    position: String = "bottom",
+    left: List<String> = ["shell", "workspace"],
+}
+pub record Config { statusbar: Bar = Bar() }
+pub fn config() -> Config { Config() }
+"#,
+        None,
+    )
+    .expect("Morrow status bar");
+    let bar = config.to_deck_config(false).status_bar;
+    assert_eq!(bar.position, zdeck_core::StatusPosition::Bottom);
+    assert_eq!(bar.left, ["shell", "workspace"]);
+}

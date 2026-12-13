@@ -10,6 +10,7 @@ mod plugins;
 mod reactor;
 mod settings;
 mod shell;
+mod statusbar;
 mod theme_watch;
 mod tour;
 
@@ -36,7 +37,9 @@ Usage:
                               Write a starter completer plugin that passes check and test
   zdeck plugins try <file> --line <text> [--cursor <n>] [--json]
                               Preview a plugin's menu for a typed line with a mock host
-  zdeck settings              Change theme, icons, keys, and abbreviations interactively
+  zdeck widgets check <file>  Preview a status widget with sample data
+  zdeck widgets iface         Print the Morrow status widget interface
+  zdeck settings              Edit themes, keys, abbreviations and the status bar
   zdeck themes                List color themes with swatches (plain names when piped)
   zdeck tour                  Practice the time-saving keys on sample data (nothing runs)
   zdeck version               Print the version
@@ -63,7 +66,7 @@ Examples:
 
 Config lives in $XDG_CONFIG_HOME/zdeck/config.toml (default ~/.config/zdeck/config.toml).
 The default theme, auto, follows Omarchy's colors.toml when present, else your terminal.
-Press F2 in a session to switch themes live. Set NO_COLOR to turn colors off.
+Press F2 to preview themes and Tab to move the status bar. Set NO_COLOR to turn colors off.
 ";
 
 /// Exit status for command-line usage errors.
@@ -90,6 +93,8 @@ enum Command {
     },
     /// Sandboxed Morrow plugin management (`check`, `test`, `list`, `iface`).
     Plugins(plugins::PluginsCommand),
+    /// Preview a status widget, or print the interface.
+    Widgets(Option<PathBuf>),
     /// Interactive keyboard tutorial on sample data.
     Tour,
     /// Print the version.
@@ -126,6 +131,32 @@ fn main() -> ExitCode {
         }
         Ok(Command::Settings { config_path }) => settings::run(config_path),
         Ok(Command::Plugins(cmd)) => plugins::run(&cmd),
+        Ok(Command::Widgets(None)) => {
+            print!("{}", zdeck_providers::widgets::WIDGET_INTERFACE);
+            ExitCode::SUCCESS
+        }
+        Ok(Command::Widgets(Some(path))) => match statusbar::check_widget(&path) {
+            Ok(segment) => {
+                let sample = format!("{} {}", segment.icon, segment.text);
+                println!(
+                    "Sample: {} (style {}, priority {})",
+                    sample.trim(),
+                    segment.style,
+                    segment.priority
+                );
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                let message: String = error
+                    .chars()
+                    .filter(|ch| {
+                        *ch == '\n' || (!ch.is_control() && !zdeck_core::output::is_invisible(*ch))
+                    })
+                    .collect();
+                eprintln!("zdeck: {message}");
+                ExitCode::FAILURE
+            }
+        },
         Ok(Command::Tour) => tour::run(),
         Ok(Command::Version) => {
             println!("zdeck {}", env!("CARGO_PKG_VERSION"));
@@ -199,6 +230,14 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         match arg {
             "doctor" if at_start => return parse_doctor(iter),
             "plugins" if at_start => return parse_plugins(iter),
+            "widgets" if at_start => {
+                let path = match iter.next() {
+                    Some("iface") => None,
+                    Some("check") => Some(path_value("widgets check", iter.next())?),
+                    _ => return Err("use widgets check <file> or widgets iface".into()),
+                };
+                return no_more(iter, Command::Widgets(path));
+            }
             "themes" if at_start => return no_more(iter, Command::Themes),
             "settings" if at_start => return parse_settings(iter),
             "tour" if at_start => return no_more(iter, Command::Tour),

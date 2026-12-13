@@ -12,6 +12,7 @@ The first minute in an unfamiliar project should answer three questions. What ca
 | 4 | Learn a command while typing | Compare `tar -t` and `tar -c` in the info panel. Press `F1` to toggle it. |
 | 5 | Practice without running commands | Run `zdeck tour` or [watch the recorded session](assets/demo.gif). |
 | 6 | Develop a completer locally | [Preview a Morrow 1.0 plugin](plugins.md#preview-completions-with-plugins-try) with a mock host and inspect the line it would insert. [Add your runner](task-providers.md) to the task picker. |
+| 7 | See which shell and project you’re in | Press `F2`, then `Tab` to preview a bottom bar. [Add a Morrow widget or Starship](status-bar.md). |
 
 ## Recommended next steps
 

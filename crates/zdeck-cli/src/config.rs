@@ -47,6 +47,91 @@ const PLUGIN_SLICE_BOUNDS: (u64, u64) = (50, 50_000);
 /// Inclusive bounds for `output_capture_bytes` (4 KiB ..= 4 MiB).
 const OUTPUT_CAPTURE_BYTES_BOUNDS: (usize, usize) = (4 * 1024, 4 * 1024 * 1024);
 
+/// Status line settings. Empty lanes retain the original layout.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)] // Independent, opt-in permissions in the TOML schema.
+pub struct StatusBarConfig {
+    #[serde(deserialize_with = "parse_position")]
+    pub position: String,
+    pub left: Vec<String>,
+    pub center: Vec<String>,
+    pub right: Vec<String>,
+    pub separator: String,
+    pub icons: bool,
+    pub allow_kubernetes: bool,
+    pub allow_resources: bool,
+    pub allow_starship: bool,
+}
+
+fn parse_position<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let value = String::deserialize(input)?;
+    match value.as_str() {
+        "top" | "bottom" | "both" | "hidden" => Ok(value),
+        _ => Err(serde::de::Error::custom(
+            "statusbar.position must be top, bottom, both or hidden",
+        )),
+    }
+}
+
+impl Default for StatusBarConfig {
+    fn default() -> Self {
+        Self {
+            position: "top".into(),
+            left: Vec::new(),
+            center: Vec::new(),
+            right: Vec::new(),
+            separator: " · ".into(),
+            icons: true,
+            allow_kubernetes: false,
+            allow_resources: false,
+            allow_starship: false,
+        }
+    }
+}
+
+impl StatusBarConfig {
+    pub fn to_bar(&self, shell: &str) -> zdeck_core::StatusBar {
+        use zdeck_core::{StatusBar, StatusPosition};
+        let position = match self.position.as_str() {
+            "bottom" => StatusPosition::Bottom,
+            "both" => StatusPosition::Both,
+            "hidden" => StatusPosition::Hidden,
+            _ => StatusPosition::Top,
+        };
+        let mut seen = BTreeSet::new();
+        let mut lane = |keys: &[String]| {
+            keys.iter()
+                .filter(|key| {
+                    key.len() <= 64
+                        && !key.is_empty()
+                        && key
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                        && seen.insert((*key).clone())
+                })
+                .take(16)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        StatusBar {
+            position,
+            left: lane(&self.left),
+            center: lane(&self.center),
+            right: lane(&self.right),
+            separator: self
+                .separator
+                .chars()
+                .filter(|ch| !ch.is_control() && !zdeck_core::output::is_invisible(*ch))
+                .take(8)
+                .collect(),
+            icons: self.icons,
+            shell: shell.to_owned(),
+            segments: Vec::new(),
+        }
+    }
+}
+
 /// Top-level TOML configuration loaded from `$XDG_CONFIG_HOME/zdeck/config.toml`.
 ///
 /// Every field is optional. A field left out keeps the built-in default.
@@ -54,6 +139,8 @@ const OUTPUT_CAPTURE_BYTES_BOUNDS: (usize, usize) = (4 * 1024, 4 * 1024 * 1024);
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct FileConfig {
+    /// Status bar layout and explicit data permissions.
+    pub statusbar: StatusBarConfig,
     /// `auto` (the default), `omarchy`, a preset name, or a path to a TOML theme file.
     pub theme: Option<String>,
     /// Hosted shell: `zsh` (the default), `bash`, `auto` (follow `$SHELL`), or a path.
@@ -275,7 +362,24 @@ impl FileConfig {
                 };
                 match parsed {
                     Ok(config) => (config, None),
-                    Err(err) => (Self::default(), Some(format!("{}: {err}", path.display()))),
+                    Err(err) => {
+                        // A typo in the bar must not reset the hosted shell,
+                        // abbreviations or plugin permissions.
+                        let restored = (!is_morrow)
+                            .then(|| {
+                                let mut table = toml::from_str::<toml::Table>(&source).ok()?;
+                                table.remove("statusbar")?;
+                                toml::Value::Table(table)
+                                    .try_into::<Self>()
+                                    .ok()
+                                    .map(Self::clamped)
+                            })
+                            .flatten();
+                        (
+                            restored.unwrap_or_default(),
+                            Some(format!("{}: {err}", path.display())),
+                        )
+                    }
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => (Self::default(), None),
@@ -436,6 +540,9 @@ impl FileConfig {
     /// Fields left out keep their current value. Numeric fields are clamped again,
     /// so a `FileConfig` built in code gets the same bounds as one parsed from TOML.
     pub fn apply_to(&self, target: &mut DeckConfig) {
+        if self.statusbar != StatusBarConfig::default() {
+            target.status_bar = self.statusbar.to_bar(&target.status_bar.shell);
+        }
         if let Some(show) = self.show_info_panel {
             target.show_info_panel = show;
         }

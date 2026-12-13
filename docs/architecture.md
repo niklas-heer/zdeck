@@ -204,6 +204,12 @@ The `decisions/` directory holds the accepted architecture and tooling decisions
 - Gating `.zdeck/plugins/*.mr` repository plugins behind hash-pinned, non-modal trust review.
 - Enriching command completions and the info panel from non-executing local sources (`apropos`/`whatis`, local `tldr`, live `$PATH` provenance, and shell builtin summaries).
 
+## Status bar
+
+The CLI sends the latest prompt snapshot to a background worker. It samples local data, reloads user widgets and optionally runs Starship. The worker shares a single Starship result across resizes and Git updates. The reactor discards replies from superseded requests. The core checks the prompt sequence and directory before drawing changed segments.
+
+The [widget interface](../crates/zdeck-providers/status.mr) has no host functions. Only the CLI can collect external data. The [status bar decision](../decisions/2026-12-13_180847931_keep-status-widgets-outside-rendering.md) explains the permission boundary.
+
 ## Status
 
 All eight crates in the workspace are implemented and verified in CI on Linux (`x86_64`) and macOS (`arm64`) across unit, simulation, and real-shell end-to-end suites.

@@ -21,6 +21,10 @@ mod shell;
 mod theme_watch;
 
 #[allow(dead_code)]
+#[path = "../src/statusbar/mod.rs"]
+mod statusbar;
+
+#[allow(dead_code)]
 #[path = "../src/reactor.rs"]
 mod reactor;
 
@@ -271,4 +275,37 @@ fn nonces_are_unique() {
         .map(|_| reactor::generate_nonce().expect("read /dev/urandom"))
         .collect();
     assert_eq!(nonces.len(), 64);
+}
+
+#[test]
+fn widget_cli_exposes_the_contract_and_previews_guide_examples_offline() {
+    let iface = zdeck(&["widgets", "iface"]);
+    assert!(iface.status.success());
+    assert_eq!(
+        stdout(&iface),
+        include_str!("../../zdeck-providers/status.mr")
+    );
+    let dir = tempfile::tempdir().expect("widget dir");
+    let file = dir.path().join("session.mr");
+    let args = ["widgets", "check", file.to_str().expect("path")];
+    let guide = include_str!("../../../docs/status-bar.md");
+    let mut examples = guide.split("```morrow\n").skip(1);
+    for expected in ["zsh", "project on main"] {
+        let source = examples
+            .next()
+            .expect("widget example")
+            .split_once("```")
+            .expect("closing fence")
+            .0;
+        std::fs::write(&file, source).expect("write guide example");
+        let preview = zdeck(&args);
+        assert!(preview.status.success(), "{}", stderr(&preview));
+        assert!(stdout(&preview).contains(expected));
+        assert!(stdout(&preview).contains("priority"));
+    }
+    std::fs::write(&file, "bad widget\x1b[2J").expect("broken edit");
+    let invalid = zdeck(&args);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(!stderr(&invalid).contains('\x1b'));
+    assert_eq!(zdeck(&["widgets", "check"]).status.code(), Some(2));
 }

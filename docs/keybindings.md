@@ -74,7 +74,7 @@ Bracketed paste always inserts text literally and never submits, even when it co
 | `Alt-P` | Open repository plugin trust review overlay (or inspect plugin notices). |
 | `Alt-C` | Open Zoxide directory jump overlay. |
 | `F1` | Toggle contextual command info panel. |
-| `F2` | Open live theme switcher overlay. |
+| `F2` | Preview themes and [status bar placement](status-bar.md). |
 | `Ctrl-Z` | Run `fg` on an empty prompt when jobs exist; no-op otherwise. |
 
 ## History Recall mode (`Up`)
@@ -119,10 +119,10 @@ The search overlays share one multi-token fuzzy matcher (`nucleo-matcher` with s
 | `Backspace` / `Ctrl-U` | Edit or clear the filter query. |
 | `Up`, `Ctrl-P` / `Down`, `Ctrl-N` | Move selection (`F2` previews the highlighted theme live). |
 | `PageUp` / `PageDown` | Page through results. |
-| `Tab` | In `Ctrl-T` (`Files`) and `Alt-O` / `Ctrl-O` (`Output`): toggle multi-select mark on the highlighted row and advance. |
+| `Tab` | In `F2`, cycle through top, bottom, both and hidden. In Files and Output, toggle the highlighted row’s mark and advance. |
 | `Ctrl-E` | In Output, clear any marks first. Prepare an editor command for a path or location, or `git show` for a 7 to 40 character hex ID. This replaces the draft. Press `Enter` at the prompt to run it. |
-| `Enter` | `Ctrl-R`, `Alt-T` and `F3` load the selection into the editor. `Ctrl-T` inserts quoted paths. `Alt-O` and `Ctrl-O` insert quoted tokens in source order. `Alt-C` changes directory. `Alt-P` applies the selected trust decision (default `Deny`). `F2` applies the theme and saves it to `config.toml`. |
-| `Esc`, `Ctrl-C` | Close overlay without editing the buffer (`F2` reverts the previewed theme; `Ctrl-T` cancels any running walk; `Alt-P` dismisses without deciding). |
+| `Enter` | `Ctrl-R`, `Alt-T` and `F3` load the selection into the editor. `Ctrl-T` inserts quoted paths. `Alt-O` and `Ctrl-O` insert quoted tokens in source order. `Alt-C` changes directory. `Alt-P` applies the selected trust decision (default `Deny`). `F2` applies the theme and bar placement. It saves changes to TOML when you use a TOML config. |
+| `Esc`, `Ctrl-C` | Keep the draft and close the overlay. In `F2`, revert both previews. In `Ctrl-T`, cancel the file search. In `Alt-P`, dismiss without deciding. |
 
 ## While a command runs
 

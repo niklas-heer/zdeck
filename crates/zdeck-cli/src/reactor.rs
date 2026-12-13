@@ -52,8 +52,9 @@ use zdeck_shell::{ResolvedShell, ShellKind};
 use zdeck_tui::{Presenter, Theme};
 
 use crate::config::{self, FileConfig, ThemeEnv};
-use crate::config_write::{ConfigPatch, save_config_updates};
+use crate::config_write::{ConfigPatch, StatusBarPatch, save_config_updates};
 use crate::shell::{ShellFlag, resolve_session_shell};
+use crate::statusbar;
 use crate::theme_watch::{self, LiveTheme, ReloadSource, ThemeReloader};
 
 /// Number of provider worker threads.
@@ -113,6 +114,7 @@ enum ReactorMsg {
     ThemeReload(ReloadSource, Theme),
     /// The plugin watcher reloaded user plugins (keeping built-ins and repo layer intact).
     PluginReload(Arc<PluginProvider>, PluginStatus),
+    Widgets(statusbar::Update),
 }
 
 /// Generates a fresh 128-bit session nonce as 32 lowercase hex characters.
@@ -175,6 +177,22 @@ fn preferred_editor() -> Option<String> {
         .find(|value| !value.trim().is_empty())
 }
 
+fn session_config(file_cfg: &FileConfig, kind: ShellKind, nonce: &str) -> zdeck_core::DeckConfig {
+    let mut deck_config = file_cfg.to_deck_config(config::omarchy_available());
+    deck_config.status_bar.shell = match kind {
+        ShellKind::Zsh => "zsh",
+        ShellKind::Bash => "bash",
+    }
+    .into();
+    if kind == ShellKind::Bash {
+        deck_config.set_bash_traits();
+    }
+    nonce.clone_into(&mut deck_config.session_nonce);
+    deck_config.is_ssh = is_ssh_session();
+    deck_config.home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
+    deck_config
+}
+
 fn run(options: &Options) -> io::Result<i32> {
     if !io::stdin().is_terminal() {
         return Err(io::Error::other(
@@ -203,13 +221,7 @@ fn run(options: &Options) -> io::Result<i32> {
     for warning in [warning, shell_warning].into_iter().flatten() {
         eprintln!("zdeck: config: {warning}");
     }
-    let mut deck_config = file_cfg.to_deck_config(config::omarchy_available());
-    if shell.kind == ShellKind::Bash {
-        deck_config.set_bash_traits();
-    }
-    deck_config.session_nonce.clone_from(&nonce);
-    deck_config.is_ssh = is_ssh_session();
-    deck_config.home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
+    let mut deck_config = session_config(&file_cfg, shell.kind, &nonce);
     let env = ThemeEnv::detect(file_cfg.nerd_font_icons());
     let spec = file_cfg.theme_spec().to_owned();
     // Take the reload baseline before loading, so a switch in between is not missed.
@@ -248,10 +260,14 @@ fn run(options: &Options) -> io::Result<i32> {
         ReactorMsg::Event(Event::Query(reply))
     })?;
     spawn_theme_watcher(reloaders.clone(), tx.clone());
-    drop(tx);
+    let status = statusbar::Controller::new(&file_cfg, config_path.as_deref(), move |update| {
+        tx.send(ReactorMsg::Widgets(update)).is_ok()
+    });
+    let position = deck_config.status_bar.position;
 
     let size = session.size;
     let mut reactor = Reactor {
+        status,
         deck: Deck::new(deck_config, size),
         presenter: Presenter::new(theme.clone(), size),
         session,
@@ -263,6 +279,7 @@ fn run(options: &Options) -> io::Result<i32> {
         timers: Timers::default(),
         exit: ExitWatch::new(Instant::now()),
         theme: ThemeState {
+            position,
             live: LiveTheme::new(spec, theme, env),
             reloaders,
             config_path,
@@ -378,19 +395,28 @@ fn spawn_theme_watcher(reloaders: Vec<ThemeReloader>, tx: SyncSender<ReactorMsg>
 ///
 /// Best effort: a read-only or broken config never disturbs the session, and the
 /// reactor never waits on the file system.
-fn persist_theme(path: Option<PathBuf>, name: String) {
+fn persist_theme(path: Option<PathBuf>, changes: ConfigPatch) {
     let Some(path) = path else {
         return;
     };
     let _ = thread::Builder::new()
         .name("zdeck-config-save".to_owned())
         .spawn(move || {
-            let _ = save_config_updates(&path, &ConfigPatch::theme(name));
+            // Never shadow a user's Morrow config with a new TOML file.
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mr"))
+                || (!path.exists() && path.with_extension("mr").exists())
+            {
+                return;
+            }
+            let _ = save_config_updates(&path, &changes);
         });
 }
 
 /// Theme bookkeeping owned by the reactor.
 struct ThemeState {
+    position: zdeck_core::StatusPosition,
     /// Committed theme, previews, and stashed reloads.
     live: LiveTheme,
     /// Prompt-boundary pollers (the fallback to the background watcher).
@@ -726,6 +752,7 @@ impl ExitWatch {
 
 /// Deck-mode reactor state owned by the main thread.
 struct Reactor {
+    status: statusbar::Controller,
     deck: Deck,
     presenter: Presenter,
     session: Session,
@@ -783,6 +810,7 @@ impl Reactor {
         let mode = self.deck.mode();
         let entered_prompt = mode == Mode::Prompt && self.theme.last_mode != Mode::Prompt;
         self.theme.last_mode = mode;
+        self.status.sync(&self.deck);
         if entered_prompt {
             for index in 0..self.theme.reloaders.len() {
                 let Some(reloader) = self.theme.reloaders.get_mut(index) else {
@@ -831,8 +859,22 @@ impl Reactor {
             Effect::CommitTheme(name) => {
                 let (theme, persist) = self.theme.live.commit(&name);
                 self.set_theme(theme);
-                if persist {
-                    persist_theme(self.theme.config_path.clone(), name);
+                let position = self.deck.config().status_bar.position;
+                let changed = position != self.theme.position;
+                if persist || changed {
+                    self.theme.position = position;
+                    let mut patch = if persist {
+                        ConfigPatch::theme(name)
+                    } else {
+                        ConfigPatch::default()
+                    };
+                    if changed {
+                        patch.statusbar = Some(StatusBarPatch {
+                            position: Some(position.name().to_owned()),
+                            ..StatusBarPatch::default()
+                        });
+                    }
+                    persist_theme(self.theme.config_path.clone(), patch);
                 }
             }
             Effect::RevertTheme => {
@@ -952,6 +994,11 @@ impl LoopHandler for Reactor {
                 self.dispatch(Event::Pty(bytes))
             }
             ReactorMsg::Event(event) => self.dispatch(event),
+            ReactorMsg::Widgets(update) => {
+                let mut effects = Vec::new();
+                self.status.apply(update, &mut self.deck, &mut effects);
+                self.execute_all(effects)
+            }
             ReactorMsg::ThemeReload(source, theme) => {
                 self.reload_theme(&source, theme);
                 self.after_effects()?;
@@ -1038,7 +1085,10 @@ impl LoopHandler for Native {
                 let code = self.exit.take_code().or_else(|| self.session.reap());
                 return Ok(Some(code.unwrap_or(1)));
             }
-            ReactorMsg::Event(_) | ReactorMsg::ThemeReload(..) | ReactorMsg::PluginReload(..) => {}
+            ReactorMsg::Event(_)
+            | ReactorMsg::ThemeReload(..)
+            | ReactorMsg::PluginReload(..)
+            | ReactorMsg::Widgets(_) => {}
         }
         Ok(None)
     }

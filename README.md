@@ -180,12 +180,18 @@ Every overlay (`Ctrl-T`, `Ctrl-R`, `Alt-C`, `F2`) uses one multi-token `nucleo-m
   <img src="docs/assets/screenshot-overlay.png" alt="zdeck Ctrl-R interactive multi-token fuzzy history search overlay" width="90%">
 </p>
 
+### A status bar for your shell
+
+Press **`F2`**, then **`Tab`** to preview a bottom bar with the active shell, project tools and clock. Press `Enter` to keep it or `Esc` to go back. The original top line stays the default.
+
+Run `zdeck settings` and press `4` to choose a layout. You can [write a Morrow widget or display your Starship prompt](docs/status-bar.md). Starship, Kubernetes and Linux resource usage each need explicit permission.
+
 ### Omarchy themes, 17 presets, F2 live switcher, and `zdeck settings`
 
 `zdeck` defaults to `theme = "auto"`: on an [Omarchy](https://omarchy.org) desktop it reads `~/.local/state/omarchy/current/theme/colors.toml`, enforces WCAG readability contrast floors, leaves normal backgrounds transparent for translucent terminals, and reloads live whenever you switch Omarchy themes. Everywhere else it follows your terminal's 16 ANSI colors or any of 17 built-in dark and light presets.
 
 - Press **`F2`** inside any prompt to preview all themes live (`Enter` saves to `config.toml`, `Esc` reverts).
-- Run **`zdeck settings`** to open the interactive terminal settings UI with a live side-by-side preview of Appearance, Behavior, and Abbreviations (`[abbr]`), saving atomically with `toml_edit` while preserving your comments and dotfiles symlinks.
+- Run **`zdeck settings`** to preview themes, key behavior, abbreviations and the status bar. Saving preserves comments and dotfile symlinks.
 - Run **`zdeck themes`** to inspect every theme with truecolor swatches and a highlighted sample command.
 
 <p align="center">

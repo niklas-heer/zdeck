@@ -96,6 +96,11 @@ fn run_inner(config_path: Option<PathBuf>) -> io::Result<Option<String>> {
                 "cannot locate config.toml: set HOME or XDG_CONFIG_HOME, or pass --config",
             )
         })?;
+    let path = if !path.exists() && path.with_extension("mr").exists() {
+        path.with_extension("mr")
+    } else {
+        path
+    };
     let (file_config, warning) = FileConfig::load_from(&path);
     let mut model = Model::new(
         &file_config,
@@ -103,6 +108,14 @@ fn run_inner(config_path: Option<PathBuf>) -> io::Result<Option<String>> {
     );
     if let Some(warning) = warning {
         model.warn(format!("{warning}; saving is disabled until it is fixed"));
+    }
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mr"))
+    {
+        model.warn(
+            "Morrow configuration is read-only here. Edit the .mr file to save changes.".into(),
+        );
     }
     let shown_path = display_path(&path);
     let env = ThemeEnv::detect(false);

@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fs;
 
 use config::{FileConfig, UpKeySetting};
-use config_write::{ConfigPatch, WriteError, resolve_target, save_config_updates};
+use config_write::{ConfigPatch, StatusBarPatch, WriteError, resolve_target, save_config_updates};
 
 const COMMENTED: &str = "\
 # zdeck config, managed by chezmoi
@@ -251,4 +251,54 @@ fn shell_is_written_through_a_symlink() {
         fs::read_to_string(&target).expect("target"),
         "shell = \"bash\" # keep\n"
     );
+}
+
+#[test]
+fn statusbar_layout_saves_without_touching_permissions_or_other_settings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    let seed =
+        format!("{COMMENTED}\n[statusbar]\n# opt in to kube context\nallow_kubernetes = true\n");
+    fs::write(&path, &seed).expect("seed");
+    let updates = ConfigPatch {
+        statusbar: Some(StatusBarPatch {
+            position: Some("bottom".into()),
+            left: Some(vec!["directory".into(), "git".into()]),
+            right: Some(vec!["exit".into(), "kubernetes".into()]),
+            separator: Some(" | ".into()),
+            icons: Some(false),
+            ..StatusBarPatch::default()
+        }),
+        ..ConfigPatch::default()
+    };
+    let outcome = save_config_updates(&path, &updates).expect("save");
+    assert!(outcome.changed);
+    let text = fs::read_to_string(&path).expect("read back");
+    assert!(text.starts_with(COMMENTED), "{text}");
+    assert!(
+        text.contains("# opt in to kube context\nallow_kubernetes = true"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("allow_resources") && !text.contains("allow_starship"),
+        "{text}"
+    );
+    let (config, warning) = FileConfig::load_from(&path);
+    assert!(warning.is_none(), "{warning:?}");
+    let bar = &config.statusbar;
+    assert_eq!(bar.position, "bottom");
+    assert_eq!(bar.left, ["directory", "git"]);
+    assert_eq!(bar.center, Vec::<String>::new());
+    assert_eq!(bar.right, ["exit", "kubernetes"]);
+    assert_eq!(bar.separator, " | ");
+    assert!(!bar.icons);
+    assert!(bar.allow_kubernetes && !bar.allow_resources && !bar.allow_starship);
+    assert_eq!(config.theme_spec(), "dracula");
+    assert_eq!(
+        config.abbr.get("gs").map(String::as_str),
+        Some("git status -sb")
+    );
+
+    let again = save_config_updates(&path, &updates).expect("save again");
+    assert!(!again.changed, "re-saving the same layout is a no-op");
 }

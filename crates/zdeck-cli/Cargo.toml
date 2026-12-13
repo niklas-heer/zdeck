@@ -12,6 +12,9 @@ name = "zdeck"
 path = "src/main.rs"
 
 [dependencies]
+jiff.workspace = true
+rustix.workspace = true
+vte.workspace = true
 ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true

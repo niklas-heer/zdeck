@@ -17,8 +17,8 @@ Pass `--config <path>` to load a different file for one session.
 ## Rules
 
 - Every setting is optional. Omitted settings keep their defaults.
-- Unknown keys are ignored.
-- An invalid TOML file or wrong value type causes the file to be ignored with a warning; `zdeck` falls back to defaults and `zdeck doctor` reports the parse error.
+- zdeck ignores unknown keys outside `[statusbar]`. A misspelled key, wrong type or unknown position in that table resets only the bar to its defaults and triggers a warning.
+- If the rest of the TOML file fails to parse, zdeck uses defaults and `zdeck doctor` reports the error.
 - Out-of-range numbers clamp to the nearest limit (for example, `max_menu_rows = 100` becomes `30`).
 - `zdeck settings` and `F2` save changes with `toml_edit`, preserving comments, formatting, unknown keys, and dotfiles symlinks via same-directory atomic rename.
 
@@ -75,13 +75,27 @@ gco = "git checkout"
 gp = "git push"
 ```
 
+## Status bar
+
+Press `F2`, then `Tab` to try different positions. To keep the default top line and show the hosted shell below the prompt, add this table.
+
+```toml
+[statusbar]
+position = "both"
+left = ["shell", "languages"]
+center = ["project"]
+right = ["clock"]
+```
+
+See the [status bar guide](status-bar.md) for all segments, Morrow widgets, Starship and optional data permissions.
+
 ## Interactive settings (`zdeck settings`)
 
-Run `zdeck settings` in any interactive terminal to edit Appearance, Behavior, and Abbreviations with a live preview of the prompt, syntax highlighting, completion menu, and color swatches.
+Run `zdeck settings` in an interactive terminal. The preview shows the prompt, status bar, syntax highlighting, completion menu and colors as you edit.
 
 - `Up` / `Down` or `j` / `k`: move between rows
 - `Left` / `Right`, `Enter`, or `Space`: cycle or toggle the selected setting
-- `Tab` / `Shift-Tab`: switch between Appearance, Behavior, and Abbreviations
+- `Tab` / `Shift-Tab`: switch tabs. Press `4` to edit the status bar
 - `s` or `Ctrl-S`: save changes atomically to `config.toml`
 - `Esc` or `q`: quit (asks once to confirm if there are unsaved changes)
 
