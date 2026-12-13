@@ -1,0 +1,55 @@
+/// Host interface for zdeck status bar widgets written in Morrow.
+///
+/// A widget is a pure function: the host supplies every value through
+/// `StatusContext`, and the widget returns one `Segment`. Widgets have no
+/// externs, so they cannot read files, the environment, the network, or run
+/// processes.
+
+/// Snapshot of shell and system state the host renders a widget from.
+pub record StatusContext {
+    /// Name of the running shell, such as `zsh`.
+    shell: String,
+    /// Current working directory.
+    cwd: String,
+    /// Current Git branch, or empty outside a repository.
+    branch: String,
+    /// Exit status of the last command.
+    exit_code: Int,
+    /// Wall-clock duration of the last command in milliseconds.
+    duration_ms: Int,
+    /// Number of background jobs.
+    jobs: Int,
+    /// Active Python virtual environment name, or empty.
+    venv: String,
+    /// Whether the shell runs over SSH.
+    is_ssh: Bool,
+    /// Formatted local time.
+    clock: String,
+    /// Detected project tools and runners, or empty.
+    project: String,
+    /// Declared language versions, as display text.
+    languages: String,
+    /// Active Kubernetes context, or empty.
+    kubernetes: String,
+    /// First visible Starship line, only when enabled and requested.
+    starship: String,
+    /// CPU usage, as display text.
+    cpu: String,
+    /// Memory usage, as display text.
+    memory: String,
+}
+
+/// One status bar segment. Higher `priority` survives narrow terminals longer.
+pub record Segment {
+    /// Text shown in the status bar.
+    text: String,
+    /// Theme style name, such as `accent`, `muted`, `ok`, `warn`, or `error`.
+    style: String,
+    /// Priority from 0 to 255; the host clamps values outside that range.
+    priority: Int,
+    /// Optional icon shown before `text`.
+    icon: String = "",
+}
+
+/// Renders the widget's segment for the current status snapshot.
+expect pub fn status(ctx: StatusContext) -> Segment

@@ -10,6 +10,7 @@ pub mod git;
 pub mod knowledge;
 pub mod plugin;
 pub mod pool;
+pub mod widgets;
 pub mod xray;
 pub mod zoxide;
 
