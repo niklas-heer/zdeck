@@ -1,4 +1,4 @@
-//! Simulation invariant checkers (I1 through I14).
+//! Simulation invariant checkers (I1 through I15).
 //!
 //! Every checker inspects the production [`zdeck_core::Deck`], the virtual
 //! terminal oracle, and the per-dispatch log recorded by [`SimWorld`]. The
@@ -13,19 +13,22 @@
 //! | I4  | `Running` passes program bytes through verbatim (minus markers) and stdin to the PTY |
 //! | I5  | No session marker or nonce reaches the terminal; prompt keys never hit the PTY |
 //! | I6  | Entering `Prompt` leaves no alt screen or leaked modes; entering `Running` disables paste |
-//! | I7  | Menu and ghost derive only from the current generation; closing a `Files` overlay cancels its walk |
+//! | I7  | Menu and ghost derive only from the current generation; closing a `Files` overlay cancels its walk; only the newest `ProjectTasks` scan of the open task picker reaches its rows |
 //! | I8  | `desired_height <= rows - 1` (at least 1); no drawer stays open below its minimum height |
 //! | I9  | After quiescence with Zsh ready the deck is at `Prompt` and typing changes the view |
 //! | I10 | Wrong-nonce markers never change the mode                                |
 //! | I11 | Typeahead returned by `Sync` reappears in the editor in order            |
 //! | I12 | No faults and bounded state                                              |
 //! | I13 | Same seed yields identical traces and terminal contents                  |
+//! | I14 | Provider replies (`Event::Query`) never edit the buffer                  |
+//! | I15 | Task picker and output picker never submit; task Enter replaces the draft as one undoable edit, any other close keeps it; `Ctrl-E` on one unmarked location prepares an editor command |
 
+use zdeck_core::overlay::{OverlayAccept, OverlayState};
 use zdeck_core::syntax::check_completeness;
 use zdeck_core::view::MIN_ROWS_FOR_DRAWER;
 use zdeck_core::{
-    Completeness, DrawerView, Effect, Event, Micros, Mode, OverlayKind, ShellRequest, SourceId,
-    ViewModel,
+    Completeness, DrawerView, Effect, Event, Micros, Mode, OutputTokenKind, OverlayKind, QueryData,
+    ShellRequest, SourceId, ViewModel,
 };
 
 use crate::fake_zsh::ZshPhase;
@@ -122,6 +125,10 @@ pub struct PromptSnapshot {
     pub overlay_accepts: bool,
     /// Theme highlighted in an open `Themes` overlay.
     pub selected_theme: Option<String>,
+    /// Buffer text an overlay accept would install (`ReplaceBuffer`), if any.
+    pub overlay_replacement: Option<String>,
+    /// Location token highlighted, with nothing marked, in an open `Output` overlay.
+    pub output_location: Option<String>,
     /// Whether the Up-key recall drawer is open.
     pub recall_open: bool,
     /// Menu candidate values in display order.
@@ -154,6 +161,14 @@ impl PromptSnapshot {
                 .overlay()
                 .and_then(|o| o.selected_theme())
                 .map(str::to_owned),
+            overlay_replacement: deck
+                .overlay()
+                .and_then(OverlayState::accept)
+                .and_then(|accept| match accept {
+                    OverlayAccept::ReplaceBuffer(text) => Some(text),
+                    _ => None,
+                }),
+            output_location: deck.overlay().and_then(selected_output_location),
             recall_open: deck.recall().is_some(),
             menu_values: menu_values(world),
             ghost: deck.ghost().map(str::to_owned),
@@ -161,6 +176,41 @@ impl PromptSnapshot {
             dispatch_len: world.dispatches().len(),
         }
     }
+}
+
+/// Returns the highlighted `Location` token of an `Output` overlay with no marks.
+fn selected_output_location(overlay: &OverlayState) -> Option<String> {
+    if overlay.kind() != OverlayKind::Output || !overlay.marked().is_empty() {
+        return None;
+    }
+    let key = overlay.selected_key()?;
+    overlay
+        .output_tokens()
+        .iter()
+        .find(|token| token.value == key && token.kind == OutputTokenKind::Location)
+        .map(|token| token.value.clone())
+}
+
+/// Splits a `path:line[:col]` location into its path and line.
+#[must_use]
+pub fn split_location(location: &str) -> Option<(&str, &str)> {
+    let mut parts = location.split(':');
+    let path = parts.next().filter(|p| !p.is_empty())?;
+    let line = parts
+        .next()
+        .filter(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))?;
+    Some((path, line))
+}
+
+/// Returns every `Submit` text in `effects`.
+fn submits_in<'a>(effects: &[&'a Effect]) -> Vec<&'a str> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::SendShell(ShellRequest::Submit { text }) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Returns the open menu's candidate values in display order.
@@ -435,12 +485,98 @@ impl InvariantChecker {
             self.tick();
         }
 
+        self.check_task_and_output_pickers(record, event, effects, index)?;
+
         // I8: no drawer (overlay or recall) stays open on a terminal too short to show it.
         if record.size_after.rows < MIN_ROWS_FOR_DRAWER {
             ensure(after.overlay.is_none() && !after.recall_open, "I8", || {
                 format!(
                     "drawer open at {:?} (overlay {:?}, recall {}) (dispatch {index})",
                     record.size_after, after.overlay, after.recall_open
+                )
+            })?;
+            self.tick();
+        }
+        Ok(())
+    }
+
+    /// I7 (stale task scans) and I15 (task and output pickers never submit,
+    /// and only an explicit accept edits the draft).
+    fn check_task_and_output_pickers(
+        &mut self,
+        record: &DispatchRecord,
+        event: Option<&Event>,
+        effects: &[&Effect],
+        index: usize,
+    ) -> Check {
+        let (before, after) = (&record.ui_before, &record.ui_after);
+
+        // I7: a scan for a dismissed or reopened picker never reaches its rows
+        // and never reopens a picker.
+        if let Some(Event::Query(reply)) = event
+            && matches!(reply.outcome, Ok(QueryData::ProjectTasks { .. }))
+        {
+            let current = before.overlay == Some(OverlayKind::Tasks)
+                && record.tasks_scan_before == Some(reply.generation);
+            if !current {
+                ensure(
+                    after.overlay == before.overlay && after.task_rows == before.task_rows,
+                    "I7",
+                    || {
+                        format!(
+                            "stale ProjectTasks scan {:?} (newest {:?}) changed the picker: \
+                             {:?} {:?} -> {:?} {:?} (dispatch {index})",
+                            reply.generation,
+                            record.tasks_scan_before,
+                            before.overlay,
+                            before.task_rows,
+                            after.overlay,
+                            after.task_rows
+                        )
+                    },
+                )?;
+                self.tick();
+            }
+        }
+
+        let picker = before
+            .overlay
+            .filter(|kind| matches!(kind, OverlayKind::Tasks | OverlayKind::Output));
+        let Some(kind) = picker else {
+            return Ok(());
+        };
+
+        // I15: one keystroke inside the task or output picker never submits.
+        // (A stdin chunk with several line breaks may accept and then submit
+        // on purpose; workloads never send one while a picker is open.)
+        let single_key = match event {
+            Some(Event::Stdin(bytes)) => {
+                bytes.iter().filter(|b| matches!(b, b'\r' | b'\n')).count() <= 1
+            }
+            _ => true,
+        };
+        if single_key {
+            let submits = submits_in(effects);
+            ensure(submits.is_empty(), "I15", || {
+                format!("{kind:?} picker submitted {submits:?} (dispatch {index})")
+            })?;
+            self.tick();
+        }
+
+        // I15: closing the task picker any way but an explicit accept keeps the draft.
+        let dismissed_without_accept = match event {
+            Some(Event::Stdin(bytes)) => matches!(bytes.as_slice(), b"\x1b" | b"\x03"),
+            Some(_) => true,
+            None => false,
+        };
+        if kind == OverlayKind::Tasks
+            && after.overlay != Some(OverlayKind::Tasks)
+            && dismissed_without_accept
+        {
+            ensure(after.editor == before.editor, "I15", || {
+                format!(
+                    "dismissing the task picker changed the draft {:?} -> {:?} (dispatch {index})",
+                    before.editor, after.editor
                 )
             })?;
             self.tick();
@@ -513,6 +649,17 @@ impl InvariantChecker {
             String::from("session OSC 7734 marker or nonce reached the terminal")
         })?;
         self.tick();
+
+        // I5: the discovery hint is one plain line that never carries the nonce.
+        if let Some(hint) = world.deck.view().status.shortcut_hint.as_deref() {
+            ensure(
+                !hint.chars().any(char::is_control)
+                    && !contains_nonce(hint.as_bytes(), &self.nonce),
+                "I5",
+                || format!("unsafe shortcut hint {hint:?}"),
+            )?;
+            self.tick();
+        }
 
         // I12: no harness faults (presenter errors, livelock) and bounded state.
         let trace = world.trace();
@@ -746,6 +893,80 @@ impl InvariantChecker {
         Ok(())
     }
 
+    /// I15: `Ctrl-E` in the output picker never submits. On one unmarked
+    /// `Location` row it closes the picker and leaves an editor command naming
+    /// that path and line; with marked rows it leaves the draft alone.
+    ///
+    /// `before` must be captured immediately before `Ctrl-E` was fed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `I15` violation.
+    pub fn check_output_prepare(&mut self, world: &SimWorld, before: &PromptSnapshot) -> Check {
+        if before.mode != Mode::Prompt || before.overlay_kind != Some(OverlayKind::Output) {
+            return Ok(());
+        }
+        let effects = dispatch_effects(world, before.dispatch_len);
+        let submits = submits_in(&effects);
+        ensure(submits.is_empty(), "I15", || {
+            format!("Ctrl-E in the output picker submitted {submits:?}")
+        })?;
+        let editor = world.deck.editor_text();
+        let marked = world.deck.overlay().is_some_and(|o| !o.marked().is_empty());
+        if let Some((path, line)) = before.output_location.as_deref().and_then(split_location) {
+            ensure(
+                world.deck.overlay().is_none()
+                    && editor != before.buffer
+                    && editor.contains(path)
+                    && editor.contains(line)
+                    && !editor.contains('\n'),
+                "I15",
+                || {
+                    format!(
+                        "Ctrl-E on location {:?} left overlay {:?} and editor {:?} -> {editor:?}",
+                        before.output_location,
+                        world.deck.overlay().map(OverlayState::kind),
+                        before.buffer
+                    )
+                },
+            )?;
+        } else if marked {
+            ensure(editor == before.buffer, "I15", || {
+                format!(
+                    "Ctrl-E with marked output rows changed the draft {:?} -> {editor:?}",
+                    before.buffer
+                )
+            })?;
+        }
+        self.tick();
+        Ok(())
+    }
+
+    /// I15: one undo after accepting a task restores the draft exactly, and
+    /// redo reinstalls the task (`accepted` is the editor right after Enter).
+    ///
+    /// # Errors
+    ///
+    /// Returns an `I15` violation.
+    pub fn check_task_undo(
+        &mut self,
+        world: &SimWorld,
+        draft: &str,
+        accepted: &str,
+        after_undo: &str,
+        after_redo: &str,
+    ) -> Check {
+        ensure(after_undo == draft && after_redo == accepted, "I15", || {
+            format!(
+                "task accept was not one undoable edit: draft {draft:?}, accepted {accepted:?}, \
+                 undo {after_undo:?}, redo {after_redo:?} (mode {:?})",
+                world.deck.mode()
+            )
+        })?;
+        self.tick();
+        Ok(())
+    }
+
     /// I9: after quiescence with Zsh idle at a prompt, the deck is at
     /// `Prompt` and typing a character changes the view.
     ///
@@ -856,9 +1077,14 @@ fn check_overlay_enter(
     effects: &[&Effect],
     submits: &[&str],
 ) -> Check {
-    ensure(world.deck.overlay().is_none(), "I1", || {
-        format!("Enter left the {:?} overlay open", before.overlay_kind)
-    })?;
+    // An early Enter in the task picker (no row yet) keeps it open on purpose.
+    let may_stay_open =
+        before.overlay_kind == Some(OverlayKind::Tasks) && before.overlay_replacement.is_none();
+    ensure(
+        world.deck.overlay().is_none() || may_stay_open,
+        "I1",
+        || format!("Enter left the {:?} overlay open", before.overlay_kind),
+    )?;
     match before.overlay_kind {
         Some(OverlayKind::Files) => {
             ensure(submits.is_empty(), "I1", || {
@@ -914,6 +1140,28 @@ fn check_overlay_enter(
                     )
                 })?;
             }
+        }
+        Some(OverlayKind::Tasks) => {
+            ensure(submits.is_empty(), "I15", || {
+                format!("Tasks overlay Enter submitted {submits:?}")
+            })?;
+            let expected = before
+                .overlay_replacement
+                .as_deref()
+                .unwrap_or(before.buffer.as_str());
+            ensure(
+                before.overlay_accepts == before.overlay_replacement.is_some()
+                    && world.deck.editor_text() == expected,
+                "I15",
+                || {
+                    format!(
+                        "Tasks overlay Enter (accept {:?}) left editor {:?} -> {:?}",
+                        before.overlay_replacement,
+                        before.buffer,
+                        world.deck.editor_text()
+                    )
+                },
+            )?;
         }
         Some(OverlayKind::Output | OverlayKind::Trust) => {
             ensure(submits.is_empty(), "I1", || {

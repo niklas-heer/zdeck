@@ -469,13 +469,17 @@ impl H {
 
     /// Drives `precmd` through the sync handshake back to the prompt.
     fn prompt_cycle(&mut self) {
+        self.prompt_with_status(0);
+    }
+
+    fn prompt_with_status(&mut self, status: i32) {
         self.seq = self.seq.saturating_add(1);
         self.feed(Event::Shell(ShellFrame::State(ShellMeta {
             seq: Seq(self.seq),
             cwd: "/home/me".into(),
             ..ShellMeta::default()
         })));
-        self.pty(&marker(&format!("end;{};0;1000.000000", self.seq)));
+        self.pty(&marker(&format!("end;{};{status};1000.000000", self.seq)));
         self.pty(&marker(&format!("ready;{}", self.seq)));
         self.feed(Event::Shell(ShellFrame::Sync {
             typeahead: Vec::new(),
@@ -682,4 +686,70 @@ fn truncated_pem_block_still_suppresses_key_body_and_secret_assignments() {
     let filtered = scan_output(secret_lines);
     let filtered_vals: Vec<&str> = filtered.tokens.iter().map(|t| t.value.as_str()).collect();
     assert_eq!(filtered_vals, ["./public/file.rs"]);
+}
+
+#[test]
+fn failure_hint_focuses_first_location_and_prepares_an_undoable_command() {
+    let mut h = H::new(DeckConfig {
+        output_editor: "code".into(),
+        ..DeckConfig::default()
+    });
+    h.stdin(b"cargo test\r");
+    h.pty(&marker("start;1;1001.000000"));
+    h.pty(b"building ./target/debug/app\r\n --> src/lib.rs:42:7\r\n");
+    h.prompt_with_status(101);
+    assert_eq!(
+        h.deck.view().status.shortcut_hint.as_deref(),
+        Some("Alt-O output")
+    );
+
+    h.stdin(b"draft");
+    assert!(h.deck.view().status.shortcut_hint.is_none());
+    h.stdin(b"\x1bo");
+    let overlay = h.overlay().unwrap();
+    assert_eq!(overlay.selected_key(), Some("src/lib.rs:42:7"));
+    assert_eq!(overlay.output_tokens()[0].value, "./target/debug/app");
+    let zdeck_core::DrawerView::Overlay(view) = &h.deck.view().drawer else {
+        panic!("expected output drawer")
+    };
+    assert!(view.footer_hint.as_deref().unwrap().contains("Ctrl-E code"));
+    let effects = h.stdin(b"\x05");
+    assert_eq!(submits(&effects), NO_STRINGS);
+    assert!(h.overlay().is_none());
+    assert_eq!(h.deck.editor_text(), "code --goto src/lib.rs:42:7");
+    h.stdin(b"\x1f");
+    assert_eq!(h.deck.editor_text(), "draft");
+    h.stdin(b"\x15");
+    assert!(h.deck.view().status.shortcut_hint.is_none());
+}
+
+#[test]
+fn output_actions_ignore_marked_tokens_and_unsupported_rows() {
+    let mut h = H::new(DeckConfig::default());
+    h.run("log", &[b"https://example.com/ abcdef12 src/lib.rs:7"]);
+    assert!(h.deck.view().status.shortcut_hint.is_none());
+    h.stdin(b"\x0f\x05");
+    assert_eq!(
+        h.overlay().unwrap().selected_key(),
+        Some("https://example.com/")
+    );
+    h.stdin(b"\t\x05");
+    assert_eq!(h.overlay().unwrap().selected_key(), Some("abcdef12"));
+    assert_eq!(h.deck.editor_text(), "");
+    h.stdin(b"\x03");
+    let effects = h.stdin(b"\x0fabc\x05");
+    assert_eq!(submits(&effects), NO_STRINGS);
+    assert_eq!(h.deck.editor_text(), "git show abcdef12");
+}
+
+#[test]
+fn failed_commands_without_captured_output_have_no_hint() {
+    for chunk in [b"".as_slice(), b"\x1b[?1049hsrc/lib.rs:7\x1b[?1049l"] {
+        let mut h = H::new(DeckConfig::default());
+        h.stdin(b"example\r");
+        h.pty(&marker("start;1;1001.000000"));
+        h.pty(chunk);
+        h.prompt_with_status(1);
+        assert!(h.deck.view().status.shortcut_hint.is_none());
+    }
 }

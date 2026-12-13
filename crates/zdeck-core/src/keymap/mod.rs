@@ -152,6 +152,7 @@ const fn resolve_overlay(key: &Key) -> Action {
 const fn resolve_overlay_special(key: &Key) -> Action {
     match (key.code, Mods::of(key)) {
         (KeyCode::Tab, Mods::Plain) => Action::OverlayToggleMark,
+        (KeyCode::Char('e'), Mods::Ctrl) => Action::PrepareOutputCommand,
         _ => Action::Noop,
     }
 }
@@ -225,6 +226,7 @@ const fn resolve_alt_char(ch: char) -> Action {
     match ch {
         'c' => Action::OpenDirectoryOverlay,
         'o' => Action::OpenOutputOverlay,
+        't' => Action::OpenTasksOverlay,
         'p' => Action::OpenTrustOverlay,
         '.' => Action::InsertLastArg,
         'b' => Action::MoveWordLeft,
@@ -246,6 +248,7 @@ const fn resolve_plain_special(code: KeyCode) -> Action {
         KeyCode::Backspace => Action::DeleteBackward,
         KeyCode::F(1) => Action::ToggleInfoPanel,
         KeyCode::F(2) => Action::OpenThemeOverlay,
+        KeyCode::F(3) => Action::OpenTasksOverlay,
         _ => Action::Noop,
     }
 }

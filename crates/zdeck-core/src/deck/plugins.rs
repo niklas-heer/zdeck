@@ -21,6 +21,7 @@ impl Deck {
     /// ever opens the overlay.
     pub(super) fn on_plugins(&mut self, status: PluginStatus, effects: &mut Vec<Effect>) {
         self.config.plugins_enabled = status.active;
+        self.task_manifest_cwd = status.task_manifest_cwd;
         self.plugin_notices = status.notices;
         if status.pending_trust != self.pending_trust {
             self.pending_trust = status.pending_trust;
@@ -160,6 +161,7 @@ mod tests {
             Event::Plugins(PluginStatus {
                 active: true,
                 loaded_count: 0,
+                task_manifest_cwd: None,
                 pending_trust: names.iter().map(|name| pending(name)).collect(),
                 notices: Vec::new(),
             }),
@@ -355,6 +357,7 @@ mod tests {
             Event::Plugins(PluginStatus {
                 active: false,
                 loaded_count: 0,
+                task_manifest_cwd: None,
                 pending_trust: Vec::new(),
                 notices: vec!["a".into(), "b".into()],
             }),

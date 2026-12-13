@@ -1,16 +1,21 @@
 //! One-row status line: working directory and Git on the left; risk, exit,
-//! duration, and job badges on the right.
+//! duration, and job badges on the right; and, when the row has room to spare,
+//! a quiet shortcut hint just before the badges.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use zdeck_core::{GitStatusInfo, RiskSeverity, Role, StatusView, StyledSpan};
 
-use super::text::{draw_spans, fit_spans, span, spans_width};
+use super::row::clean;
+use super::text::{draw_spans, fit_spans, span, spans_width, text_width};
 use crate::icons::Glyph;
 use crate::theme::Theme;
 
 /// Minimum blank cells kept between the left segment and the right badges.
 const GAP: u16 = 1;
+/// Blank cells kept on each side of the shortcut hint so it never reads as part
+/// of a neighbouring segment.
+const HINT_GAP: u16 = 2;
 
 /// Renders `status` into the single row `area`, truncating the left side first.
 pub fn render_status(frame: &mut Frame<'_>, area: Rect, status: &StatusView, theme: &Theme) {
@@ -18,13 +23,17 @@ pub fn render_status(frame: &mut Frame<'_>, area: Rect, status: &StatusView, the
         return;
     }
 
-    let (right, right_width) = fit_badges(right_badges(status), area.width);
+    let badges = right_badges(status);
+    let all_badges_width = badges_width(&badges);
+    let (right, right_width) = fit_badges(badges, area.width);
     let left_max = if right_width > 0 {
         area.width.saturating_sub(right_width.saturating_add(GAP))
     } else {
         area.width
     };
-    let left = fit_spans(left_segments(status, theme), left_max);
+    let left_spans = left_segments(status, theme);
+    let left_width = spans_width(&left_spans);
+    let left = fit_spans(left_spans, left_max);
 
     let buf = frame.buffer_mut();
     draw_spans(buf, area.x, area.y, &left, left_max, theme);
@@ -32,6 +41,53 @@ pub fn render_status(frame: &mut Frame<'_>, area: Rect, status: &StatusView, the
         let x = area.right().saturating_sub(right_width);
         draw_spans(buf, x, area.y, &right, right_width, theme);
     }
+
+    // The hint only takes space nothing else wants: every badge and the whole
+    // left segment must already fit with room to spare.
+    if right_width < all_badges_width {
+        return;
+    }
+    if let Some(hint) = shortcut_hint(status) {
+        let hint_width = text_width(&hint);
+        let right_reserved = if right_width > 0 {
+            right_width.saturating_add(HINT_GAP)
+        } else {
+            0
+        };
+        let needed = left_width
+            .saturating_add(HINT_GAP)
+            .saturating_add(hint_width)
+            .saturating_add(right_reserved);
+        if needed <= area.width {
+            let x = area
+                .right()
+                .saturating_sub(right_reserved)
+                .saturating_sub(hint_width);
+            draw_spans(
+                buf,
+                x,
+                area.y,
+                &[span(hint, Role::Dimmed)],
+                hint_width,
+                theme,
+            );
+        }
+    }
+}
+
+/// The non-blank shortcut hint with control characters drawn as spaces.
+fn shortcut_hint(status: &StatusView) -> Option<String> {
+    status
+        .shortcut_hint
+        .as_deref()
+        .filter(|hint| !hint.trim().is_empty())
+        .map(clean)
+}
+
+/// Width of every badge laid out with single-space gaps.
+fn badges_width(badges: &[StyledSpan]) -> u16 {
+    let gaps = u16::try_from(badges.len().saturating_sub(1)).unwrap_or(u16::MAX);
+    spans_width(badges).saturating_add(gaps.saturating_mul(GAP))
 }
 
 fn left_segments(status: &StatusView, theme: &Theme) -> Vec<StyledSpan> {

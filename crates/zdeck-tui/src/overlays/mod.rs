@@ -1,5 +1,5 @@
 //! Interactive search overlays for Atuin history (`Ctrl-R`), Zoxide directories
-//! (`Alt-C`), files (`Ctrl-T`), and themes (`F2`).
+//! (`Alt-C`), files (`Ctrl-T`), themes (`F2`), and project tasks (`Alt-T` / `F3`).
 //!
 //! An overlay is a rounded box. Its top border carries the kind's icon, name, and
 //! live count plus status badges (`scanning…`, `capped`, `3 marked`); its bottom
@@ -8,6 +8,7 @@
 //! rectangle it receives, so the overlay stays readable in very small viewports.
 
 mod rows;
+mod tasks;
 mod text;
 
 use ratatui::Frame;
@@ -79,6 +80,7 @@ const fn kind_label(kind: OverlayKind) -> (&'static str, Glyph) {
         OverlayKind::Files => ("Files", Glyph::File),
         OverlayKind::Themes => ("Themes", Glyph::Theme),
         OverlayKind::Output => ("Output", Glyph::Command),
+        OverlayKind::Tasks => ("Project tasks", Glyph::Command),
         OverlayKind::Trust => ("Repo Plugins", Glyph::Info),
     }
 }
@@ -149,7 +151,7 @@ fn title_spans(overlay: &OverlayView, width: u16, theme: &Theme) -> Vec<StyledSp
 /// Default key hints per kind, used when the view supplies none.
 const fn default_hint(kind: OverlayKind) -> &'static str {
     match kind {
-        OverlayKind::History => "Enter edit · Up/Down navigate · Esc cancel",
+        OverlayKind::History | OverlayKind::Tasks => "Enter edit · Up/Down navigate · Esc cancel",
         OverlayKind::Directory => "Enter cd · Up/Down navigate · Esc cancel",
         OverlayKind::Files | OverlayKind::Output => "Enter insert · Tab mark · Esc cancel",
         OverlayKind::Themes => "Enter apply · Up/Down preview · Esc revert",
@@ -200,6 +202,7 @@ fn render_search(frame: &mut Frame<'_>, area: Rect, overlay: &OverlayView, theme
         | OverlayKind::Files
         | OverlayKind::Themes
         | OverlayKind::Output
+        | OverlayKind::Tasks
         | OverlayKind::Trust => DIRECTORY_PROMPT,
     };
     let prompt_width = text_width(prompt);

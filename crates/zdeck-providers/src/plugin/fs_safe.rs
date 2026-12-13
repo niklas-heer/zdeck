@@ -294,22 +294,23 @@ pub fn open_dir(path: &Path) -> Option<OwnedFd> {
     .ok()
 }
 
-/// Reads a confined UTF-8 project file `name` for a plugin query rooted at `host_cwd`.
+/// Finds the nearest confined regular file `name` for a query rooted at `host_cwd`.
 ///
-/// See the module documentation for the full confinement rules.
-#[must_use]
-pub fn read_project_file(
-    cache: &ProjectFileCache,
+/// Returns how many directory levels above `host_cwd` the file lives
+/// (`0` is `host_cwd` itself) and the opened, verified descriptor. Oversized
+/// files and unsafe entries (symlinks, FIFOs, devices) end the search with
+/// `None`, exactly as [`read_project_file`] would.
+fn find_project_file(
     host_cwd: &str,
     name: &str,
     cancel: &CancelToken,
-) -> Option<String> {
+) -> Option<(usize, File, FileKey)> {
     let components = validate_project_file_name(name)?;
     let cwd = Path::new(host_cwd);
     if !cwd.is_absolute() {
         return None;
     }
-    for dir in search_dirs(cwd) {
+    for (depth, dir) in search_dirs(cwd).into_iter().enumerate() {
         if cancel.is_cancelled() {
             return None;
         }
@@ -321,20 +322,72 @@ pub fn read_project_file(
             Probe::Rejected => return None,
             Probe::Found(file) => {
                 let meta = file.metadata().ok()?;
-                if meta.size() > MAX_PROJECT_FILE_BYTES {
-                    return None;
-                }
-                let key = FileKey::from_metadata(&meta);
-                if let Some(text) = cache.get(key) {
-                    return Some(text.to_string());
-                }
-                let text = read_capped_text(&file, MAX_PROJECT_FILE_BYTES)?;
-                cache.insert(key, Arc::from(text.as_str()));
-                return Some(text);
+                return (meta.size() <= MAX_PROJECT_FILE_BYTES)
+                    .then(|| (depth, file, FileKey::from_metadata(&meta)));
             }
         }
     }
     None
+}
+
+/// Number of ancestor directories above `host_cwd` that project file lookups
+/// search: up to the enclosing repository root, or `0` outside a repository
+/// (and for relative paths).
+#[must_use]
+pub fn project_root_depth(host_cwd: &str) -> usize {
+    let cwd = Path::new(host_cwd);
+    if !cwd.is_absolute() {
+        return 0;
+    }
+    search_dirs(cwd).len().saturating_sub(1)
+}
+
+/// Locates the confined project file `name` that [`read_project_file`] would
+/// read, without reading it.
+///
+/// Returns how many directory levels above `host_cwd` the file lives (`0` is
+/// `host_cwd` itself), or `None` when it is absent, unsafe, or oversized.
+#[must_use]
+pub fn locate_project_file(host_cwd: &str, name: &str, cancel: &CancelToken) -> Option<usize> {
+    find_project_file(host_cwd, name, cancel).map(|(depth, _, _)| depth)
+}
+
+/// Reads a confined UTF-8 project file `name` for a plugin query rooted at `host_cwd`.
+///
+/// See the module documentation for the full confinement rules.
+#[must_use]
+pub fn read_project_file(
+    cache: &ProjectFileCache,
+    host_cwd: &str,
+    name: &str,
+    cancel: &CancelToken,
+) -> Option<String> {
+    let (_, file, key) = find_project_file(host_cwd, name, cancel)?;
+    read_cached(cache, &file, key)
+}
+
+/// A task runner will use this directory. If its manifest disappeared after
+/// discovery, never silently substitute a different one from an ancestor.
+pub(super) fn read_local_manifest(
+    cache: &ProjectFileCache,
+    dir: &str,
+    name: &str,
+    cancel: &CancelToken,
+) -> Option<String> {
+    let (depth, file, key) = find_project_file(dir, name, cancel)?;
+    if depth != 0 {
+        return None;
+    }
+    read_cached(cache, &file, key)
+}
+
+fn read_cached(cache: &ProjectFileCache, file: &File, key: FileKey) -> Option<String> {
+    if let Some(text) = cache.get(key) {
+        return Some(text.to_string());
+    }
+    let text = read_capped_text(file, MAX_PROJECT_FILE_BYTES)?;
+    cache.insert(key, Arc::from(text.as_str()));
+    Some(text)
 }
 
 #[cfg(test)]

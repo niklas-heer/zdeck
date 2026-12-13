@@ -11,7 +11,7 @@
 //! | `WritePty` / `SendShell`       | [`FakeZsh`]                                          |
 //! | `ResizePty`                    | [`FakeZsh::resize`]                                  |
 //! | `SetTimer` / `CancelTimer`     | [`TimerQueue`]                                       |
-//! | `StartQuery` / `CancelQueries` | [`FakeProviders`] (multi-batch `FileWalk` streaming) |
+//! | `StartQuery` / `CancelQueries` | [`FakeProviders`] (multi-batch `FileWalk` streaming, delayed `ProjectTasks` scans) |
 //! | `CancelSource`                 | drops that source's queued replies                    |
 //! | `PreviewTheme` / `CommitTheme` / `RevertTheme` | [`Presenter::set_theme`] with the preset |
 //! | `Exit`                         | recorded in [`SimWorld::exit_code`]                  |
@@ -26,9 +26,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use zdeck_core::{
-    Deck, DeckConfig, Effect, Event, FileEntry, Generation, HistoryEntry, Micros, Mode,
-    OverlayKind, PresentOp, QueryData, QueryError, QueryKind, QueryReply, QueryRequest, Size,
-    SourceId, TerminalModes, TimerId,
+    Deck, DeckConfig, DrawerView, Effect, Event, FileEntry, Generation, HistoryEntry, Micros, Mode,
+    OverlayKind, PresentOp, ProjectTask, QueryData, QueryError, QueryKind, QueryReply,
+    QueryRequest, Size, SourceId, TerminalModes, TimerId,
 };
 use zdeck_tui::{Presenter, Theme};
 
@@ -117,7 +117,9 @@ impl TimerQueue {
 /// `FileWalk` streams [`FakeProviders::files`] in up to
 /// [`FakeProviders::file_batches`] batches spaced by
 /// [`FakeProviders::file_batch_interval`], so batches keep arriving across
-/// later keystrokes, closes, and reopens.
+/// later keystrokes, closes, and reopens. A `ProjectTasks` scan answers once
+/// with [`FakeProviders::tasks`] after the extra [`FakeProviders::tasks_latency`],
+/// so typing in the task picker usually races ahead of its result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeProviders {
     /// Base reply latency.
@@ -134,6 +136,12 @@ pub struct FakeProviders {
     pub file_batch_interval: Micros,
     /// History records answering `HistorySearch` queries.
     pub history: Vec<HistoryEntry>,
+    /// Tasks answering `ProjectTasks` scans, in discovery order.
+    pub tasks: Vec<ProjectTask>,
+    /// Whether `ProjectTasks` scans report that discovery hit its limit.
+    pub tasks_truncated: bool,
+    /// Extra latency of a `ProjectTasks` scan (it reads project manifests).
+    pub tasks_latency: Micros,
     /// When non-zero, each queued reply survives a cancellation with
     /// probability `1 / late_reply_one_in`, modelling replies already in
     /// flight when the provider pool cancelled them.
@@ -153,6 +161,9 @@ impl Default for FakeProviders {
             file_batches: 1,
             file_batch_interval: Micros::from_millis(4),
             history: Vec::new(),
+            tasks: Vec::new(),
+            tasks_truncated: false,
+            tasks_latency: Micros(0),
             late_reply_one_in: 0,
             scripted: BTreeMap::new(),
             started: Vec::new(),
@@ -187,10 +198,10 @@ impl FakeProviders {
     fn replies_for(&mut self, request: QueryRequest) -> Vec<(Micros, QueryReply)> {
         let generation = request.generation;
         let source = request.source;
-        let extra = if source == SourceId::Cobra {
-            self.cobra_latency
-        } else {
-            Micros(0)
+        let extra = match (source, &request.kind) {
+            (SourceId::Cobra, _) => self.cobra_latency,
+            (_, QueryKind::ProjectTasks { .. }) => self.tasks_latency,
+            _ => Micros(0),
         };
         let outcomes: Vec<(Micros, Result<QueryData, QueryError>)> =
             match (self.scripted.get(&source), &request.kind) {
@@ -199,6 +210,13 @@ impl FakeProviders {
                 (None, QueryKind::HistorySearch { query, limit, .. }) => {
                     vec![(extra, Ok(self.history_matches(query, *limit)))]
                 }
+                (None, QueryKind::ProjectTasks { .. }) => vec![(
+                    extra,
+                    Ok(QueryData::ProjectTasks {
+                        entries: self.tasks.clone(),
+                        truncated: self.tasks_truncated,
+                    }),
+                )],
                 (None, kind) => vec![(extra, Ok(default_data(kind)))],
             };
         self.started.push(request);
@@ -271,6 +289,10 @@ const fn default_data(kind: &QueryKind) -> QueryData {
             truncated: false,
         },
         QueryKind::Preview { .. } => QueryData::Preview(Vec::new()),
+        QueryKind::ProjectTasks { .. } => QueryData::ProjectTasks {
+            entries: Vec::new(),
+            truncated: false,
+        },
     }
 }
 
@@ -364,6 +386,8 @@ pub struct DispatchRecord {
     pub ui_before: UiSnapshot,
     /// Prompt UI state after the event.
     pub ui_after: UiSnapshot,
+    /// Generation of the newest `ProjectTasks` scan started before the event.
+    pub tasks_scan_before: Option<Generation>,
 }
 
 /// Editor, overlay, and recall state captured around every dispatch (I7, I8, I14).
@@ -377,6 +401,8 @@ pub struct UiSnapshot {
     pub files_walk: Option<Generation>,
     /// Whether the Up-key recall drawer is open.
     pub recall_open: bool,
+    /// Rendered row texts while a `Tasks` overlay is open (empty otherwise).
+    pub task_rows: Vec<String>,
 }
 
 impl UiSnapshot {
@@ -391,7 +417,21 @@ impl UiSnapshot {
                 .filter(|o| o.kind() == OverlayKind::Files)
                 .map(zdeck_core::overlay::OverlayState::open_generation),
             recall_open: deck.recall().is_some(),
+            task_rows: task_rows(deck),
         }
+    }
+}
+
+/// Returns the rendered rows of an open `Tasks` overlay, or nothing.
+///
+/// Only the task picker pays for this copy, so unrelated campaigns stay fast.
+fn task_rows(deck: &Deck) -> Vec<String> {
+    if deck.overlay().map(zdeck_core::overlay::OverlayState::kind) != Some(OverlayKind::Tasks) {
+        return Vec::new();
+    }
+    match &deck.view().drawer {
+        DrawerView::Overlay(view) => view.rows.iter().map(|row| row.primary.clone()).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -430,6 +470,7 @@ pub struct SimWorld {
     trace: Vec<TraceEntry>,
     dispatches: Vec<DispatchRecord>,
     exit_code: Option<i32>,
+    tasks_scan: Option<Generation>,
 }
 
 impl SimWorld {
@@ -475,6 +516,7 @@ impl SimWorld {
             trace: Vec::new(),
             dispatches: Vec::new(),
             exit_code: None,
+            tasks_scan: None,
         }
     }
 
@@ -512,6 +554,12 @@ impl SimWorld {
     #[must_use]
     pub const fn exit_code(&self) -> Option<i32> {
         self.exit_code
+    }
+
+    /// Returns the generation of the newest `ProjectTasks` scan the deck started.
+    #[must_use]
+    pub const fn last_tasks_scan(&self) -> Option<Generation> {
+        self.tasks_scan
     }
 
     /// Returns the number of scheduled but undelivered events.
@@ -671,6 +719,7 @@ impl SimWorld {
         let trace_index = self.trace.len();
         let mode_before = self.deck.mode();
         let ui_before = UiSnapshot::capture(&self.deck);
+        let tasks_scan_before = self.tasks_scan;
         self.trace.push(TraceEntry::Event {
             at,
             event: event.clone(),
@@ -695,6 +744,7 @@ impl SimWorld {
             term_alt_screen: self.vterm.in_alt_screen(),
             ui_before,
             ui_after: UiSnapshot::capture(&self.deck),
+            tasks_scan_before,
         });
     }
 
@@ -728,6 +778,9 @@ impl SimWorld {
             }
             Effect::ResizePty(size) => self.zsh.resize(size),
             Effect::StartQuery(request) => {
+                if matches!(request.kind, QueryKind::ProjectTasks { .. }) {
+                    self.tasks_scan = Some(request.generation);
+                }
                 let jitter = self.jitter(self.providers.jitter_max);
                 let at = Micros(
                     now.0

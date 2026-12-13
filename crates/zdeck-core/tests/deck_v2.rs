@@ -807,3 +807,103 @@ fn plugins_source_only_queried_when_enabled_and_preempted_on_keystroke() {
         "typing a new keystroke must preempt older plugin generations"
     );
 }
+
+#[test]
+fn task_picker_matches_descriptions_and_only_inserts_the_command() {
+    let mut h = H::boot(base_config());
+    h.typed("draft");
+    let open = queries(&h.stdin(b"\x1bt"));
+    let [(generation, SourceId::Plugin, QueryKind::ProjectTasks { cwd })] = open.as_slice() else {
+        panic!("expected a single project query, got {open:?}")
+    };
+    assert_eq!(cwd, "/home/me");
+    assert_eq!(queries(&h.typed("just café")), []);
+    assert_eq!(submits(&h.stdin(ENTER)), Vec::<String>::new());
+    assert!(h.deck.overlay().unwrap().is_loading());
+    let tasks = QueryData::ProjectTasks {
+        entries: vec![
+            zdeck_core::ProjectTask {
+                command: "just serve".into(),
+                description: Some("Start café server".into()),
+            },
+            zdeck_core::ProjectTask {
+                command: "npm run café".into(),
+                description: None,
+            },
+        ],
+        truncated: true,
+    };
+    h.reply(*generation, SourceId::Plugin, tasks);
+    let view = h.deck.overlay().unwrap().to_view(5);
+    assert!(view.truncated);
+    assert_eq!(view.total_count, 1);
+    assert_eq!(view.rows[0].primary, "just serve");
+    assert_eq!(view.rows[0].secondary.as_deref(), Some("Start café server"));
+    assert!(view.rows[0].match_indices.contains(&20));
+    assert_eq!(h.deck.editor_text(), "draft");
+    assert_eq!(submits(&h.stdin(ENTER)), Vec::<String>::new());
+    assert_eq!(h.deck.editor_text(), "just serve");
+    h.stdin(UNDO);
+    assert_eq!(h.deck.editor_text(), "draft");
+}
+
+#[test]
+fn task_picker_handles_disabled_missing_and_failed_lookups() {
+    let mut disabled = H::boot(DeckConfig {
+        task_picker_enabled: false,
+        ..base_config()
+    });
+    assert_eq!(queries(&disabled.stdin(b"\x1bOR")), []);
+    assert!(
+        disabled
+            .deck
+            .overlay()
+            .unwrap()
+            .empty_hint()
+            .unwrap()
+            .contains("Enable")
+    );
+    let mut h = H::boot(base_config());
+    for outcome in [
+        Ok(QueryData::ProjectTasks {
+            entries: Vec::new(),
+            truncated: false,
+        }),
+        Err(zdeck_core::QueryError::Timeout),
+    ] {
+        let generation = queries(&h.stdin(b"\x1bOR"))[0].0;
+        h.feed(Event::Query(QueryReply {
+            generation,
+            source: SourceId::Plugin,
+            outcome,
+        }));
+        let overlay = h.deck.overlay().unwrap();
+        assert!(!overlay.is_loading());
+        assert!(overlay.empty_hint().is_some());
+        h.esc();
+    }
+}
+
+#[test]
+fn task_hint_tracks_the_shell_directory_and_retires_after_first_open() {
+    let mut h = H::boot(base_config());
+    let status = |cwd: &str| {
+        Event::Plugins(zdeck_core::PluginStatus {
+            task_manifest_cwd: Some(cwd.into()),
+            active: true,
+            ..Default::default()
+        })
+    };
+    h.feed(status("/elsewhere"));
+    assert!(h.deck.view().status.shortcut_hint.is_none());
+    h.feed(status("/home/me"));
+    assert_eq!(
+        h.deck.view().status.shortcut_hint.as_deref(),
+        Some("Alt-T tasks")
+    );
+    h.stdin(b"\x1bt");
+    h.meta("/elsewhere");
+    assert!(h.deck.overlay().is_none());
+    h.feed(status("/elsewhere"));
+    assert!(h.deck.view().status.shortcut_hint.is_none());
+}

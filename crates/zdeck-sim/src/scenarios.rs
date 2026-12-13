@@ -3,8 +3,10 @@
 //! A [`Scenario`] is a seeded [`ScenarioConfig`] (terminal size, I/O jitter,
 //! DSR behavior, boot faults, provider faults) plus an ordered list of
 //! high-level [`Action`]s. [`run_actions`] replays the actions against a fresh
-//! [`SimWorld`] and audits invariants I1–I12 after every step; the caller
-//! proves I13 by replaying the same seed twice.
+//! [`SimWorld`] and audits invariants I1–I12, I14, and I15 after every step;
+//! the caller proves I13 by replaying the same seed twice. [`generate_tasks`]
+//! layers task-picker and output-action flows over the same workloads without
+//! changing what [`generate`] produces for any seed.
 //!
 //! Because every random choice derives from the seed, any failing run can be
 //! handed to [`crate::minimize::minimize_steps`] together with
@@ -14,8 +16,8 @@ use std::collections::BTreeMap;
 
 use zdeck_core::{
     Candidate, CandidateKind, DeckConfig, Event, FileEntry, Generation, HistoryEntry, Micros, Mode,
-    OverlayKind, QueryData, QueryError, QueryKind, QueryReply, SignalKind, Size, SourceId, Suffix,
-    TimerId, UpKeyMode,
+    OverlayKind, ProjectTask, QueryData, QueryError, QueryKind, QueryReply, SignalKind, Size,
+    SourceId, Suffix, TimerId, UpKeyMode,
 };
 
 use crate::invariants::{Check, InvariantChecker, InvariantViolation, PromptSnapshot, ensure};
@@ -60,6 +62,20 @@ pub enum Key {
     AltDot,
     /// Space (expands abbreviations).
     Space,
+    /// `Alt-T` project task picker.
+    AltT,
+    /// `F3` project task picker (SS3 form).
+    F3,
+    /// `F3` project task picker (CSI form).
+    F3Csi,
+    /// `Alt-O` last-output token picker.
+    AltO,
+    /// `Ctrl-E` (line end at the prompt, editor command in the output picker).
+    CtrlE,
+    /// `Ctrl-_` undo.
+    Undo,
+    /// `Alt-_` redo.
+    Redo,
 }
 
 impl Key {
@@ -84,6 +100,13 @@ impl Key {
             Self::F2 => b"\x1bOQ",
             Self::AltDot => b"\x1b.",
             Self::Space => b" ",
+            Self::AltT => b"\x1bt",
+            Self::F3 => b"\x1bOR",
+            Self::F3Csi => b"\x1b[13~",
+            Self::AltO => b"\x1bo",
+            Self::CtrlE => b"\x05",
+            Self::Undo => b"\x1f",
+            Self::Redo => b"\x1b_",
         }
     }
 }
@@ -138,6 +161,17 @@ pub enum Action {
     /// Deliver a `Files` batch for an earlier (closed or replaced) walk
     /// (audited by I7 and I14).
     LateFilesBatch,
+    /// Deliver a `ProjectTasks` scan for a dismissed or superseded picker
+    /// (audited by I7 and I14).
+    LateTasksReply,
+    /// Press Enter in the task picker, then optionally undo and redo
+    /// (audited by I15: never submits, one undoable edit).
+    AcceptTask {
+        /// Undo once and redo once after accepting.
+        undo: bool,
+    },
+    /// Press `Ctrl-E` (audited by I15 inside the output picker).
+    PrepareOutput,
 }
 
 /// Environment knobs for one scenario.
@@ -324,6 +358,32 @@ const ATUIN_HISTORY: &[&str] = &[
     "ls -la",
 ];
 
+/// Project tasks answering simulated `ProjectTasks` scans: several runners,
+/// descriptions worth searching, and a shell-quoted task name.
+pub const PROJECT_TASKS: &[(&str, Option<&str>)] = &[
+    ("mise run test", Some("Run workspace tests")),
+    ("mise run test-e2e", Some("Real shell tests")),
+    ("mise run lint", None),
+    ("npm run 'test:ui'", Some("Playwright tests")),
+    ("just test-db", Some("Database integration")),
+    ("make build", None),
+];
+
+/// Extra latency of simulated `ProjectTasks` scans, long enough for typeahead.
+pub const TASKS_LATENCY: Micros = Micros::from_millis(6);
+
+/// Returns [`PROJECT_TASKS`] as core values.
+#[must_use]
+pub fn project_tasks() -> Vec<ProjectTask> {
+    PROJECT_TASKS
+        .iter()
+        .map(|(command, description)| ProjectTask {
+            command: (*command).to_owned(),
+            description: description.map(str::to_owned),
+        })
+        .collect()
+}
+
 const KEYS: &[Key] = &[
     Key::Tab,
     Key::Tab,
@@ -425,6 +485,130 @@ pub fn generate(seed: u64) -> Scenario {
         seed,
         config,
         actions,
+    }
+}
+
+/// Generates the task-picker and output-action scenario for `seed`.
+///
+/// Starts from [`generate`] and splices two to four task or output flows into
+/// its workload at seeded positions. A separate seed salt keeps the base
+/// workload, and therefore every other campaign, unchanged.
+#[must_use]
+pub fn generate_tasks(seed: u64) -> Scenario {
+    let mut scenario = generate(seed);
+    let mut rng = SimRng::new(seed ^ 0x7a5c_0f3e_a17d_0003);
+    let flows = rng.gen_between_u64(2, 4);
+    for _ in 0..flows {
+        let mut flow = Vec::new();
+        push_tasks_flow(&mut rng, &mut flow);
+        let len = scenario.actions.len();
+        let at = splice_point(
+            &scenario.actions,
+            rng.gen_range_usize(len.saturating_add(1)),
+        );
+        scenario.actions.splice(at..at, flow);
+    }
+    scenario
+}
+
+/// Moves `at` past any tiny resize: [`resize_storm`] only survives `1x1`
+/// because its next step grows the terminal again (see [`SIZES`]).
+fn splice_point(actions: &[Action], at: usize) -> usize {
+    let mut at = at.min(actions.len());
+    while at < actions.len()
+        && matches!(
+            actions.get(at.wrapping_sub(1)),
+            Some(Action::Resize(size)) if size.rows < 2 || size.cols < 2
+        )
+    {
+        at = at.saturating_add(1);
+    }
+    at
+}
+
+/// Pushes one task-picker or output-action flow.
+fn push_tasks_flow(rng: &mut SimRng, actions: &mut Vec<Action>) {
+    let opener =
+        |rng: &mut SimRng| pick(rng, &[Key::AltT, Key::AltT, Key::F3, Key::F3Csi], Key::AltT);
+    if rng.gen_bool(3, 4) {
+        actions.push(Action::Quiesce);
+    }
+    match rng.gen_range_u64(5) {
+        0 => {
+            // Optional draft, open, type ahead of the delayed scan, accept or cancel.
+            if rng.gen_bool(1, 2) {
+                actions.push(Action::Type(
+                    pick(rng, &["echo draft", "ls"], "ls").to_owned(),
+                ));
+            }
+            actions.push(Action::Key(opener(rng)));
+            if rng.gen_bool(1, 3) {
+                actions.push(Action::Advance(Micros(rng.gen_between_u64(0, 12_000))));
+            }
+            actions.push(Action::Type(
+                pick(rng, &["test", "lint", "play", "db", "zzz", "t"], "test").to_owned(),
+            ));
+            // Usually let the scan land; otherwise keys race the delayed result.
+            if rng.gen_bool(3, 4) {
+                actions.push(Action::Advance(Micros(rng.gen_between_u64(9_000, 20_000))));
+            }
+            if rng.gen_bool(1, 2) {
+                actions.push(Action::Key(Key::Down));
+            }
+            match rng.gen_range_u64(4) {
+                0 => actions.push(Action::Key(Key::Esc)),
+                1 => actions.push(Action::Key(Key::CtrlC)),
+                _ => actions.push(Action::AcceptTask {
+                    undo: rng.gen_bool(1, 2),
+                }),
+            }
+        }
+        1 => {
+            // Dismiss, reopen, and receive the first scan late.
+            actions.push(Action::Key(opener(rng)));
+            actions.push(Action::Advance(Micros(rng.gen_between_u64(0, 4_000))));
+            actions.push(Action::Key(Key::Esc));
+            actions.push(Action::Advance(Micros::from_millis(30)));
+            actions.push(Action::Key(opener(rng)));
+            actions.push(Action::LateTasksReply);
+            actions.push(Action::Advance(Micros(rng.gen_between_u64(0, 12_000))));
+            actions.push(Action::LateTasksReply);
+            if rng.gen_bool(1, 2) {
+                actions.push(Action::AcceptTask { undo: true });
+            } else {
+                actions.push(Action::Key(Key::Esc));
+            }
+        }
+        2 => {
+            // Short terminal while the picker is open, then a late scan.
+            actions.push(Action::Key(opener(rng)));
+            let (cols, rows) = pick(rng, SHORT_SIZES, (30, 5));
+            actions.push(Action::Resize(Size::new(cols, rows)));
+            actions.push(Action::Resize(Size::new(80, 24)));
+            actions.push(Action::LateTasksReply);
+        }
+        _ => {
+            // A failing build, then the output picker with Ctrl-E, Enter, or Esc.
+            actions.push(Action::Command(String::from("compile-fail")));
+            actions.push(Action::Quiesce);
+            actions.push(Action::Key(Key::AltO));
+            if rng.gen_bool(1, 3) {
+                actions.push(Action::Type(
+                    pick(rng, &["guide", "main", "dead"], "main").to_owned(),
+                ));
+            }
+            if rng.gen_bool(1, 4) {
+                actions.push(Action::Key(Key::Down));
+            }
+            if rng.gen_bool(1, 4) {
+                actions.push(Action::Key(Key::Tab));
+            }
+            match rng.gen_range_u64(4) {
+                0 => actions.push(Action::Enter),
+                1 => actions.push(Action::Key(Key::Esc)),
+                _ => actions.push(Action::PrepareOutput),
+            }
+        }
     }
 }
 
@@ -596,6 +780,17 @@ fn candidate(value: &str, source: SourceId) -> Candidate {
 /// Builds a fresh world for `seed`/`config`, seeds sentinels, and boots the shell.
 #[must_use]
 pub fn build_world(seed: u64, config: &ScenarioConfig) -> (SimWorld, InvariantChecker) {
+    build_world_with(seed, config, v02_deck_config(seed, config))
+}
+
+/// Like [`build_world`], but with an explicit deck configuration (for example
+/// a disabled task picker or a different output editor).
+#[must_use]
+pub fn build_world_with(
+    seed: u64,
+    config: &ScenarioConfig,
+    deck_config: DeckConfig,
+) -> (SimWorld, InvariantChecker) {
     let mut sim = SimConfig {
         io_jitter_max: config.io_jitter_max,
         auto_answer_dsr: config.auto_answer_dsr,
@@ -604,7 +799,7 @@ pub fn build_world(seed: u64, config: &ScenarioConfig) -> (SimWorld, InvariantCh
     };
     sim.zsh.spoof_on_boot = config.spoof_on_boot;
     sim.zsh.motd.clone_from(&config.motd);
-    let mut world = SimWorld::with_config(seed, config.size, v02_deck_config(seed, config), sim);
+    let mut world = SimWorld::with_config(seed, config.size, deck_config, sim);
     world.providers.set_reply(
         SourceId::Carapace,
         Ok(QueryData::Candidates(vec![
@@ -630,6 +825,8 @@ pub fn build_world(seed: u64, config: &ScenarioConfig) -> (SimWorld, InvariantCh
         })
         .collect();
     world.providers.file_batches = 3;
+    world.providers.tasks = project_tasks();
+    world.providers.tasks_latency = TASKS_LATENCY;
     world.providers.history = ATUIN_HISTORY
         .iter()
         .map(|command| HistoryEntry {
@@ -798,6 +995,18 @@ fn type_command(world: &mut SimWorld, command: &str) {
     world.stdin_chunked(command.as_bytes());
 }
 
+fn check_spoofed_markers(world: &mut SimWorld, checker: &mut InvariantChecker) -> Check {
+    world.settle();
+    checker.observe(world)?;
+    if world.pending_deliveries() == 0 {
+        let before = PromptSnapshot::capture(world);
+        let spoof = world.zsh.spoofed_markers();
+        world.step_event(Event::Pty(spoof));
+        checker.check_mode_unchanged(world, &before)?;
+    }
+    Ok(())
+}
+
 fn execute(world: &mut SimWorld, checker: &mut InvariantChecker, action: &Action) -> Check {
     match action {
         Action::Type(text) => world.stdin_chunked(text.as_bytes()),
@@ -832,16 +1041,7 @@ fn execute(world: &mut SimWorld, checker: &mut InvariantChecker, action: &Action
         }
         Action::Advance(delta) => world.advance_time(*delta),
         Action::Quiesce => world.run_until_quiet(Micros::from_secs(5)),
-        Action::SpoofMarkers => {
-            world.settle();
-            checker.observe(world)?;
-            if world.pending_deliveries() == 0 {
-                let before = PromptSnapshot::capture(world);
-                let spoof = world.zsh.spoofed_markers();
-                world.step_event(Event::Pty(spoof));
-                checker.check_mode_unchanged(world, &before)?;
-            }
-        }
+        Action::SpoofMarkers => check_spoofed_markers(world, checker)?,
         Action::StaleReply { ghost } => {
             let current = world.deck.generation();
             if current.0 > 0 {
@@ -894,8 +1094,92 @@ fn execute(world: &mut SimWorld, checker: &mut InvariantChecker, action: &Action
         Action::SigCont => world.step_event(Event::Signal(SignalKind::SigCont)),
         Action::Abbr { word, enter } => type_abbr(world, checker, word, *enter)?,
         Action::LateFilesBatch => deliver_late_files_batch(world, checker)?,
+        Action::LateTasksReply => deliver_late_tasks_reply(world, checker)?,
+        Action::AcceptTask { undo } => accept_task(world, checker, *undo)?,
+        Action::PrepareOutput => {
+            fire_pending_esc(world);
+            world.settle();
+            checker.observe(world)?;
+            let before = PromptSnapshot::capture(world);
+            world.stdin(Key::CtrlE.bytes());
+            checker.check_output_prepare(world, &before)?;
+        }
     }
     Ok(())
+}
+
+/// Presses Enter (I1/I15 through [`InvariantChecker::check_enter`]); when the
+/// task picker was open and replaced the draft, optionally proves that one undo
+/// restores the draft and one redo reinstalls the task (I15).
+fn accept_task(world: &mut SimWorld, checker: &mut InvariantChecker, undo: bool) -> Check {
+    fire_pending_esc(world);
+    world.settle();
+    checker.observe(world)?;
+    let draft = world.deck.editor_text().to_owned();
+    let was_tasks = world.deck.mode() == Mode::Prompt
+        && world
+            .deck
+            .overlay()
+            .map(zdeck_core::overlay::OverlayState::kind)
+            == Some(OverlayKind::Tasks);
+    press_enter(world, checker)?;
+    let accepted = world.deck.editor_text().to_owned();
+    if !undo || !was_tasks || accepted == draft || world.deck.mode() != Mode::Prompt {
+        return Ok(());
+    }
+    world.stdin(Key::Undo.bytes());
+    let after_undo = world.deck.editor_text().to_owned();
+    world.stdin(Key::Redo.bytes());
+    let after_redo = world.deck.editor_text().to_owned();
+    checker.check_task_undo(world, &draft, &accepted, &after_undo, &after_redo)
+}
+
+/// Marker command carried by injected late `ProjectTasks` scans.
+pub const LATE_TASK_MARKER: &str = "mise run LATE_STALE_SCAN";
+
+/// Delivers a `ProjectTasks` scan for a generation that is not the open
+/// picker's newest scan and checks it never reaches the picker (I7).
+fn deliver_late_tasks_reply(world: &mut SimWorld, checker: &mut InvariantChecker) -> Check {
+    world.settle();
+    checker.observe(world)?;
+    let picker_open = world
+        .deck
+        .overlay()
+        .map(zdeck_core::overlay::OverlayState::kind)
+        == Some(OverlayKind::Tasks);
+    let newest = world.last_tasks_scan();
+    let stale = world
+        .providers
+        .started()
+        .iter()
+        .rev()
+        .filter(|request| matches!(request.kind, QueryKind::ProjectTasks { .. }))
+        .map(|request| request.generation)
+        .find(|generation| !picker_open || Some(*generation) != newest);
+    let Some(generation) = stale else {
+        return Ok(());
+    };
+    world.step_event(Event::Query(QueryReply {
+        generation,
+        source: SourceId::Plugin,
+        outcome: Ok(QueryData::ProjectTasks {
+            entries: vec![ProjectTask {
+                command: LATE_TASK_MARKER.to_owned(),
+                description: None,
+            }],
+            truncated: false,
+        }),
+    }));
+    let leaked = match &world.deck.view().drawer {
+        zdeck_core::DrawerView::Overlay(view) => view
+            .rows
+            .iter()
+            .any(|row| row.primary.contains(LATE_TASK_MARKER)),
+        _ => false,
+    };
+    ensure(!leaked, "I7", || {
+        format!("late ProjectTasks scan {generation:?} reached the task picker")
+    })
 }
 
 /// Clears the line, types `abbr`, then presses Space (I1: expands) or Enter

@@ -145,6 +145,7 @@ impl UserReloadOutcome {
             active: !self.provider.is_empty(),
             loaded_count: self.provider.len(),
             pending_trust: Vec::new(),
+            task_manifest_cwd: None,
             notices: self.notices.clone(),
         }
     }

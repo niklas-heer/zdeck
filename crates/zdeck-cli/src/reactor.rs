@@ -228,6 +228,14 @@ fn run(options: &Options) -> io::Result<i32> {
 
     let (plugin_provider, repo_plugins) = build_plugins(&file_cfg, &tx)?;
     deck_config.plugins_enabled = plugin_provider.is_active();
+    deck_config.task_picker_enabled = plugin_provider.builtins().is_some();
+    if let Some(editor) = ["VISUAL", "EDITOR"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|value| !value.trim().is_empty())
+    {
+        deck_config.output_editor = editor;
+    }
 
     let (provider_tx, provider_rx) = mpsc::channel::<QueryReply>();
     let (pool, shared_path) =
@@ -947,7 +955,15 @@ impl LoopHandler for Reactor {
             }
             ReactorMsg::PluginReload(provider, status) => {
                 self.pool.register(provider);
-                self.pool.cancel_source(SourceId::Plugin);
+                // Task discovery uses only the shared built-ins. Cancelling its
+                // single reply during a user plugin reload would strand the picker.
+                if !self
+                    .deck
+                    .overlay()
+                    .is_some_and(|overlay| overlay.kind() == zdeck_core::OverlayKind::Tasks)
+                {
+                    self.pool.cancel_source(SourceId::Plugin);
+                }
                 self.dispatch(Event::Plugins(status))
             }
         }
@@ -1082,6 +1098,7 @@ fn spawn_repo_plugins(
 ) -> io::Result<Sender<PluginCmd>> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<PluginCmd>();
     spawn_named("zdeck-repo-plugins", move || {
+        let mut task_manifest_cwd = None;
         for cmd in cmd_rx {
             match cmd {
                 PluginCmd::PollUser => {
@@ -1092,6 +1109,7 @@ fn spawn_repo_plugins(
                     base_active = provider.is_active();
                     base_loaded = provider.len();
                     let mut status = manager.status(base_active, base_loaded);
+                    status.task_manifest_cwd.clone_from(&task_manifest_cwd);
                     // Only surface failure/error notices on the status line so a normal
                     // hot reload does not stick a persistent notice badge until exit.
                     status
@@ -1109,13 +1127,19 @@ fn spawn_repo_plugins(
                     }
                     continue;
                 }
-                PluginCmd::Sync(cwd) => manager.sync(Path::new(&cwd)),
+                PluginCmd::Sync(cwd) => {
+                    manager.sync(Path::new(&cwd));
+                    task_manifest_cwd = (plugin_config.builtins_enabled
+                        && zdeck_providers::plugin::tasks::has_task_manifest(&cwd, host.as_ref()))
+                    .then_some(cwd);
+                }
                 PluginCmd::Resolve { id, decision } => {
                     // Failures surface as sanitized notices in the status.
                     let _ = manager.resolve_trust(&id, decision);
                 }
             }
-            let status = manager.status(base_active, base_loaded);
+            let mut status = manager.status(base_active, base_loaded);
+            status.task_manifest_cwd.clone_from(&task_manifest_cwd);
             if tx.send(ReactorMsg::Event(Event::Plugins(status))).is_err() {
                 break;
             }

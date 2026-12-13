@@ -678,6 +678,13 @@ impl Providers {
             QueryKind::Complete { .. } => vec![(Micros(0), QueryData::Candidates(Vec::new()))],
             QueryKind::HistoryPrefix { .. } => vec![(Micros(0), QueryData::Ghost(None))],
             QueryKind::Directories { .. } => vec![(Micros(0), QueryData::Directories(Vec::new()))],
+            QueryKind::ProjectTasks { .. } => vec![(
+                Micros(0),
+                QueryData::ProjectTasks {
+                    entries: Vec::new(),
+                    truncated: false,
+                },
+            )],
             QueryKind::GitStatus { .. } => vec![(Micros(0), QueryData::GitStatus(None))],
             QueryKind::CommandInfo { .. } => vec![(Micros(0), QueryData::CommandInfo(None))],
             QueryKind::Preview { .. } => vec![(Micros(0), QueryData::Preview(Vec::new()))],
@@ -1790,9 +1797,13 @@ fn check_overlay_enter(
     effects: &[&Effect],
     submits: &[&str],
 ) -> Check {
-    ensure(world.deck.overlay().is_none(), "I1", || {
-        format!("Enter left the {kind:?} overlay open")
-    })?;
+    // An early Enter in the task picker (no row yet) keeps it and the draft.
+    let early_task_enter = kind == OverlayKind::Tasks && world.deck.editor_text() == before.buffer;
+    ensure(
+        world.deck.overlay().is_none() || early_task_enter,
+        "I1",
+        || format!("Enter left the {kind:?} overlay open"),
+    )?;
     match kind {
         OverlayKind::Files => {
             ensure(submits.is_empty(), "I1", || {
@@ -1832,7 +1843,7 @@ fn check_overlay_enter(
                 || format!("Themes Enter: commits {commits:?}, submits {submits:?}"),
             )?;
         }
-        OverlayKind::Output | OverlayKind::Trust => {
+        OverlayKind::Output | OverlayKind::Trust | OverlayKind::Tasks => {
             ensure(submits.is_empty(), "I1", || {
                 format!("{kind:?} Enter submitted {submits:?}")
             })?;

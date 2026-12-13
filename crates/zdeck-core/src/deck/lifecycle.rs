@@ -199,6 +199,9 @@ impl Deck {
                 Mode::Booting | Mode::Running | Mode::Submitting | Mode::Degraded
             ) =>
             {
+                // Parsing stays lazy. The hint promises a picker, not a match.
+                self.output_hint =
+                    exit_code != 0 && self.output.is_active() && !self.output.is_empty();
                 self.output.finish_command();
                 self.on_command_end(seq, exit_code, at_micros, effects);
             }
@@ -449,6 +452,13 @@ impl Deck {
             ShellFrame::State(meta) => {
                 if meta.cwd != self.last_meta.cwd {
                     self.osc7_seq = None;
+                    if self
+                        .overlay
+                        .as_ref()
+                        .is_some_and(|o| o.kind() == crate::OverlayKind::Tasks)
+                    {
+                        self.close_overlay(effects, false);
+                    }
                 }
                 self.last_meta = meta;
                 if self.session.mode() == Mode::Syncing

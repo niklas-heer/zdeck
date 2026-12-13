@@ -28,6 +28,14 @@ Seven project completers ship inside the `zdeck` binary and compile on demand, s
 | `docker compose`, `podman compose` | `compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml` | Service names for `up`, `down`, `logs`, `exec`, `restart`, `ps`, and related subcommands |
 | `ssh`, `scp`, `sftp` | `~/.ssh/config` (via `ssh_hosts`) | Literal `Host` aliases (never exposes private keys, usernames, or `ProxyCommand`) |
 
+### Search project tasks with `Alt-T` or `F3`
+
+The picker uses only the embedded mise, just, Make and package script completers. It skips user and repository plugins. When you change directories, a background check looks for task files so the status bar can suggest `Alt-T`. Opening the picker loads up to 512 commands. Filtering works locally.
+
+Each runner uses its nearest task file within the project. For a Makefile one directory up, the picker prepares `make -C .. <target>`. For package scripts it checks the `packageManager` field in the package or its workspace ancestors and defaults to `npm`.
+
+Press `Enter` to replace the draft or `Esc` to keep it. Review unfamiliar tasks before running them. The picker quotes task names, but a task can run any command its author put in the project file. Disabling built-ins also disables task discovery.
+
 ### Project file confinement
 
 When a plugin calls `zdeck.read_project_file(name)`, the host enforces all of these rules before opening anything:

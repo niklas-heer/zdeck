@@ -72,6 +72,14 @@ impl Deck {
                 }
                 self.redraw(effects);
             }
+            QueryData::ProjectTasks { entries, truncated } => {
+                if reply.source == SourceId::Plugin
+                    && let Some(overlay) = self.loading_tasks()
+                {
+                    overlay.set_tasks(entries, truncated);
+                    self.redraw(effects);
+                }
+            }
             QueryData::Directories(entries) => {
                 if let Some(overlay) = self
                     .overlay
@@ -103,6 +111,12 @@ impl Deck {
         }
     }
 
+    fn loading_tasks(&mut self) -> Option<&mut OverlayState> {
+        self.overlay
+            .as_mut()
+            .filter(|overlay| overlay.kind() == OverlayKind::Tasks && overlay.is_loading())
+    }
+
     /// Applies a provider failure: clears stale Git and info state, shows an
     /// overlay hint for missing tools, and falls back to local ghost text.
     pub(super) fn on_query_error(
@@ -116,6 +130,18 @@ impl Deck {
             return;
         }
         match source {
+            SourceId::Plugin if generation == self.generation => {
+                if let Some(overlay) = self.loading_tasks() {
+                    overlay.finish_loading();
+                    let hint = if *error == QueryError::Unavailable {
+                        "Enable built-in plugins to search project tasks"
+                    } else {
+                        "Could not load project tasks"
+                    };
+                    overlay.set_empty_hint(Some(hint.to_owned()));
+                    self.redraw_if_prompt(effects);
+                }
+            }
             SourceId::Files => self.on_files_error(generation, effects),
             SourceId::Git => {
                 if self.git.take().is_some() {

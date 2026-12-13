@@ -64,6 +64,14 @@ impl Deck {
                     return;
                 }
             }
+            Action::PrepareOutputCommand => {
+                if let Some(command) = self.output_command() {
+                    self.close_overlay(effects, false);
+                    self.editor.set_text(command);
+                    self.on_buffer_changed(effects);
+                }
+                return;
+            }
             Action::MenuAccept | Action::Submit => {
                 self.accept_overlay(effects);
                 return;
@@ -90,6 +98,10 @@ impl Deck {
         };
         let kind = overlay.kind();
         let accepted = overlay.accept();
+        // An early Enter cannot select an unseen task or dismiss a pending search.
+        if kind == OverlayKind::Tasks && accepted.is_none() {
+            return;
+        }
         // Accepting nothing from the theme picker must not leave a preview applied.
         self.close_overlay(effects, accepted.is_none());
         match accepted {
@@ -179,6 +191,7 @@ impl Deck {
             | OverlayKind::Directory
             | OverlayKind::Themes
             | OverlayKind::Output
+            | OverlayKind::Tasks
             | OverlayKind::Trust => {}
         }
         self.bump_generation(effects);
@@ -199,7 +212,11 @@ impl Deck {
         };
         if matches!(
             kind,
-            OverlayKind::Files | OverlayKind::Themes | OverlayKind::Output | OverlayKind::Trust
+            OverlayKind::Files
+                | OverlayKind::Themes
+                | OverlayKind::Output
+                | OverlayKind::Tasks
+                | OverlayKind::Trust
         ) {
             return;
         }
@@ -236,6 +253,17 @@ impl Deck {
                     limit: DIRECTORY_LIMIT,
                 },
             ),
+            OverlayKind::Tasks => {
+                if !self.config.task_picker_enabled {
+                    return None;
+                }
+                (
+                    SourceId::Plugin,
+                    QueryKind::ProjectTasks {
+                        cwd: self.last_meta.cwd.clone(),
+                    },
+                )
+            }
             OverlayKind::Files => (
                 SourceId::Files,
                 QueryKind::FileWalk {
@@ -253,13 +281,18 @@ impl Deck {
             OverlayKind::Files => return self.open_files_overlay(effects),
             OverlayKind::Themes => return self.open_theme_overlay(effects),
             OverlayKind::Output => return self.open_output_overlay(effects),
-            OverlayKind::History | OverlayKind::Directory => {}
+            OverlayKind::History | OverlayKind::Directory | OverlayKind::Tasks => {}
             OverlayKind::Trust => return,
         }
         if !self.prepare_overlay(effects) {
             return;
         }
-        let mut overlay = OverlayState::new(kind);
+        let mut overlay = if kind == OverlayKind::Tasks {
+            self.tasks_discovered = true;
+            OverlayState::tasks(self.config.task_picker_enabled)
+        } else {
+            OverlayState::new(kind)
+        };
         let initial = if kind == OverlayKind::History {
             overlay.set_history(self.local_history_entries());
             self.editor.text().to_owned()
@@ -326,6 +359,12 @@ impl Deck {
         self.redraw(effects);
     }
 
+    /// Preview and acceptance use the same validated command.
+    pub(super) fn output_command(&self) -> Option<String> {
+        let token = self.overlay.as_ref()?.selected_output()?;
+        crate::output::action_command(token, &self.config.output_editor)
+    }
+
     /// Opens the `Alt-O` / `Ctrl-O` picker over tokens from the last command's output.
     ///
     /// Tokens are extracted here, lazily, never while the command runs. The list
@@ -346,7 +385,12 @@ impl Deck {
             let extraction = self.output.extract_tokens();
             let hint = extraction.empty_hint().map(str::to_owned);
             let truncated = extraction.capture_truncated || extraction.token_limit_reached;
-            OverlayState::output(extraction.tokens, truncated, hint)
+            let mut picker = OverlayState::output(extraction.tokens, truncated, hint);
+            if self.last_exit != 0 {
+                picker.focus_location();
+            }
+            self.output_hint = false;
+            picker
         };
         self.overlay = Some(overlay);
         self.bump_generation(effects);

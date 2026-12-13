@@ -24,7 +24,7 @@ use std::collections::BTreeSet;
 use crate::output::quote_literal_word;
 use crate::proto::{
     ByteSpan, DirectoryEntry, FileEntry, Generation, HistoryEntry, OutputToken, OverlayKind,
-    PendingTrustPlugin, TrustDecision,
+    PendingTrustPlugin, ProjectTask, TrustDecision,
 };
 use matcher::OverlayMatcher;
 
@@ -78,6 +78,24 @@ pub struct TrustRow {
     pub details: String,
 }
 
+/// Search both columns without rebuilding the strings on every keystroke.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TaskRow {
+    task: ProjectTask,
+    searchable: String,
+}
+
+impl From<ProjectTask> for TaskRow {
+    fn from(task: ProjectTask) -> Self {
+        let mut searchable = task.command.clone();
+        if let Some(description) = &task.description {
+            searchable.push(' ');
+            searchable.push_str(description);
+        }
+        Self { task, searchable }
+    }
+}
+
 /// Pure state for an active interactive search overlay.
 ///
 /// `selected` and `scroll_offset` index into the visible rows, not the raw entries.
@@ -91,6 +109,7 @@ pub struct OverlayState {
     themes: Vec<(String, String)>,
     /// Tokens from the last command's output, in source order.
     output: Vec<OutputToken>,
+    tasks: Vec<TaskRow>,
     /// Selectable decision rows for pending repository plugins.
     trust: Vec<TrustRow>,
     /// Indices into the raw entry list for `kind`, best match first.
@@ -128,6 +147,7 @@ impl OverlayState {
             files: Vec::new(),
             themes: Vec::new(),
             output: Vec::new(),
+            tasks: Vec::new(),
             trust: Vec::new(),
             visible: Vec::new(),
             selected: 0,
@@ -215,6 +235,46 @@ impl OverlayState {
         overlay.set_empty_hint(empty_hint);
         overlay.refresh();
         overlay
+    }
+
+    /// Task searches keep the current draft intact until an explicit selection.
+    pub(crate) fn tasks(enabled: bool) -> Self {
+        let mut overlay = Self::new(OverlayKind::Tasks);
+        overlay.loading = enabled;
+        if !enabled {
+            overlay.empty_hint = Some("Enable built-in plugins to search project tasks".into());
+        }
+        overlay
+    }
+
+    pub(crate) fn set_tasks(&mut self, tasks: Vec<ProjectTask>, truncated: bool) {
+        self.loading = false;
+        self.truncated = truncated;
+        self.empty_hint = tasks
+            .is_empty()
+            .then(|| "No tasks found in mise, just, make or package.json".into());
+        self.tasks = tasks.into_iter().map(TaskRow::from).collect();
+        self.refresh();
+    }
+
+    /// The output action applies only to one explicit, unmarked selection.
+    pub(crate) fn selected_output(&self) -> Option<&OutputToken> {
+        if self.kind != OverlayKind::Output || !self.marked.is_empty() {
+            return None;
+        }
+        self.output.get(*self.visible.get(self.selected)?)
+    }
+
+    /// Focus the first diagnostic while preserving source order for multi-select.
+    pub(crate) fn focus_location(&mut self) {
+        if let Some(index) = self
+            .output
+            .iter()
+            .position(|token| token.kind == crate::OutputTokenKind::Location)
+        {
+            self.selected = index;
+            self.scroll_offset = index;
+        }
     }
 
     /// Creates a `Trust` overlay offering [`TRUST_CHOICES`] for each pending
@@ -564,6 +624,7 @@ impl OverlayState {
             OverlayKind::History
             | OverlayKind::Directory
             | OverlayKind::Themes
+            | OverlayKind::Tasks
             | OverlayKind::Trust => {}
         }
         let raw = *self.visible.get(self.selected)?;
@@ -572,6 +633,10 @@ impl OverlayState {
                 .history
                 .get(raw)
                 .map(|entry| OverlayAccept::ReplaceBuffer(entry.command.clone())),
+            OverlayKind::Tasks => self
+                .tasks
+                .get(raw)
+                .map(|row| OverlayAccept::ReplaceBuffer(row.task.command.clone())),
             OverlayKind::Directory => {
                 let entry = self.directories.get(raw)?;
                 shell::cd_command(&entry.path).map(OverlayAccept::SubmitCommand)
@@ -631,6 +696,7 @@ impl OverlayState {
             OverlayKind::Files => self.files.get(raw).map(|entry| entry.path.as_str()),
             OverlayKind::Themes => self.themes.get(raw).map(|(name, _)| name.as_str()),
             OverlayKind::Output => self.output.get(raw).map(|token| token.value.as_str()),
+            OverlayKind::Tasks => self.tasks.get(raw).map(|row| row.task.command.as_str()),
             OverlayKind::Trust => None,
         }
     }
@@ -641,6 +707,7 @@ impl OverlayState {
             OverlayKind::Directory | OverlayKind::Files => OverlayMatcher::for_paths(&self.query),
             OverlayKind::History
             | OverlayKind::Themes
+            | OverlayKind::Tasks
             | OverlayKind::Output
             | OverlayKind::Trust => OverlayMatcher::new(&self.query),
         }
@@ -679,6 +746,11 @@ impl OverlayState {
             OverlayKind::Themes => filter::rank(
                 &mut matcher,
                 self.themes.iter().map(|(name, _)| name.as_str()),
+                |_, _| Ordering::Equal,
+            ),
+            OverlayKind::Tasks => filter::rank(
+                &mut matcher,
+                self.tasks.iter().map(|row| row.searchable.as_str()),
                 |_, _| Ordering::Equal,
             ),
             OverlayKind::Output => filter::rank(

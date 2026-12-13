@@ -17,6 +17,9 @@
 //! `make`, `npm`/`pnpm`/`bun`/`yarn`, `cargo`, `docker compose`, and
 //! `ssh`/`scp`/`sftp` are compiled lazily on first use and merged after user
 //! plugins, which take precedence on identical candidate values.
+//!
+//! The same built-ins (and only they) also answer [`QueryKind::ProjectTasks`]
+//! for the `Alt-T` task picker ([`tasks`]).
 
 pub mod bindings;
 pub mod builtins;
@@ -27,6 +30,7 @@ pub mod iface;
 pub mod repo;
 pub mod runtime;
 pub mod ssh_hosts;
+pub mod tasks;
 pub mod trust;
 pub mod watch;
 
@@ -67,6 +71,7 @@ pub use self::runtime::{
     snapshot_plugin_file, test_plugin_source, test_plugin_source_with_options,
     test_plugin_source_with_origin,
 };
+pub use self::tasks::{MAX_PROJECT_TASKS, PACKAGE_MANAGERS, ProjectTasks};
 pub use self::trust::{TRUST_FILE_NAME, TrustKey, TrustStore, TrustStoreError, default_trust_path};
 pub use self::watch::{PluginDirSnapshot, PluginFileStamp, UserPluginWatcher, UserReloadOutcome};
 pub use morrow::{FuzzOptions, REACH_DIFF_NOTE, ReachDiff, ReachSnapshot};
@@ -433,6 +438,26 @@ impl PluginProvider {
         Ok(out)
     }
 
+    /// Discovers runnable project tasks for `cwd` with only the built-in
+    /// `mise`, `just`, `make`, and `package.json` completers.
+    ///
+    /// User and repository plugins never run, and no project command executes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::Unavailable`] when plugins or built-ins are
+    /// disabled, and [`QueryError::Cancelled`] if cancelled.
+    pub fn project_tasks(
+        &self,
+        cwd: &str,
+        cancel: &CancelToken,
+    ) -> Result<ProjectTasks, QueryError> {
+        let Some(builtins) = &self.builtins else {
+            return Err(QueryError::Unavailable);
+        };
+        builtins.project_tasks(cwd, self.host.as_ref(), cancel)
+    }
+
     fn run_one(
         &self,
         plugin: &LoadedPlugin,
@@ -483,6 +508,13 @@ impl Provider for PluginProvider {
             QueryKind::Complete { context, cwd, .. } => self
                 .complete(context, cwd, cancel)
                 .map(QueryData::Candidates),
+            QueryKind::ProjectTasks { cwd } => {
+                self.project_tasks(cwd, cancel)
+                    .map(|found| QueryData::ProjectTasks {
+                        entries: found.entries,
+                        truncated: found.truncated,
+                    })
+            }
             _ => Err(QueryError::Unavailable),
         };
         QueryReply {

@@ -5,7 +5,7 @@
 <p align="center">
   <strong>A fast inline IDE interface for your real Zsh or Bash session.</strong><br>
   Keep your <code>.zshrc</code> or <code>.bashrc</code>, aliases, functions, hooks, and full-screen terminal apps.<br>
-  Get live completions, zero-config project task completers, <code>Alt-O</code> output picking, live command X-Ray guardrails, Up-key history recall, fuzzy file search, sandboxed Morrow plugins, and Omarchy themes.
+  Find project tasks with <code>Alt-T</code> and jump to compiler errors with <code>Alt-O</code>. Get live completions, command X-Ray warnings, history recall, fuzzy file search, sandboxed Morrow plugins and Omarchy themes.
 </p>
 
 <p align="center">
@@ -49,6 +49,12 @@ Run `mise run bench-check` to reproduce the microbenchmarks locally with automat
 
 ## What you get
 
+### Find a project task and jump to a failing line
+
+Press **`Alt-T`** or **`F3`** in a project. Search by command or description across mise, just, Make and package scripts. In this repository, try typing `test-e2e`. Press `Esc` to keep your draft or `Enter` to put `mise run test-e2e` at the prompt. Review the command and press `Enter` again to run it.
+
+If a command fails and prints `src/lib.rs:42:7`, press **`Alt-O`** then **`Ctrl-E`**. The picker focuses the first source location and prepares an editor command such as `vim +42 -- src/lib.rs`. Review it and press `Enter` to open the file.
+
 ### Live command tags, alias expansions, and validity highlighting
 
 Type any command prefix to see grouped completions tagged by kind (`alias`, `builtin`, `function`, `user command`, and `system`), with optional Nerd Font icons (`icons = true`). Aliases display their expansion (`→ git status -s`), shell builtins carry built-in summaries, installed tools show live one-line descriptions from your OS man-page index (`apropos`/`whatis`, disk-cached in the background), and tools in `$HOME` (`~/.local/bin`, `~/.cargo/bin`) rank ahead of generic system binaries. `zdeck` syncs your shell's live `$PATH` across prompts so binaries added by `mise`, `direnv`, or `nix develop` appear right away.
@@ -87,6 +93,8 @@ Because `zdeck` sits cleanly between you and the shell's PTY, it keeps a bounded
 - File paths and `file:line` compiler locations
 - Git commit SHAs and hex IDs
 - URLs, IP addresses, and UUIDs
+
+With no rows marked, `Ctrl-E` replaces your draft with a command. Paths and source locations use your editor. Hex IDs of 7 to 40 characters use `git show`. zdeck reads `VISUAL` first, then `EDITOR`, at startup. It recognizes `vim`, `vi`, `nvim`, `nano`, `hx`, `code`, `codium` and `cursor` by executable name. It falls back to `vim` for unknown editors or values with arguments.
 
 Press `Tab` to mark multiple tokens in source order and `Enter` to insert them as shell-quoted literal words at your cursor. Output capture strips ANSI escapes, skips secret-looking tokens (such as AWS keys, GitHub tokens, JWTs, PEM blocks, and `SECRET=...` assignments), and never writes to disk.
 
@@ -290,7 +298,8 @@ Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](h
 | `Up` / `Down` | Open and browse History Recall mode (or cycle history / move completion selection) |
 | `Ctrl-R` | Open multi-token fuzzy history search |
 | `Ctrl-T` | Open streaming fuzzy file picker (`Tab` marks multiple paths, `Enter` inserts quoted) |
-| `Alt-O`, `Ctrl-O` | Open last-command output token picker (`Tab` marks multiple tokens, `Enter` inserts quoted) |
+| `Alt-T`, `F3` | Search project tasks and press `Enter` to edit the selected command |
+| `Alt-O`, `Ctrl-O` | Pick from the last output. `Enter` inserts quoted tokens. `Ctrl-E` prepares an editor or Git command |
 | `Alt-P` | Open non-modal repository plugin trust review (or view plugin notices) |
 | `Alt-C` | Open interactive directory jump (preserves your draft line) |
 | `Alt-.` | Insert the last argument from recent history (press repeatedly to cycle older commands) |
@@ -340,10 +349,10 @@ See [docs/configuration.md](docs/configuration.md) for every option, custom them
 
 The interactive state machine, lexer, input decoder, PTY scanner, fuzzy matcher, and completion ranker live in `zdeck-core`. That crate performs zero OS I/O and never reads a wall clock. Terminal frames render through a custom byte-deterministic Ratatui backend (`DeckBackend`) without `crossterm`, so tests drive the real renderer into a `vt100` virtual terminal.
 
-Three verification suites guard every change across 14 formal invariants (I1–I14, including I14 guaranteeing async provider replies never mutate `editor_text()`):
+The simulation checks 15 invariants. I14 protects the draft from late provider replies. I15 checks that task and output actions prepare commands without submitting them.
 
 - **Deterministic simulation (`mise run test-sim` / `mise run soak`):** runs 2,000 seeded fault schedules on every PR and a daily 20,000-seed rotating soak campaign in CI (~3 simulated usage hours per run; verified locally across 120,000 seeds and 85.6 million invariant checks with zero failures). Any failure is automatically minimized and filed as a GitHub issue with a reproducer trace.
-- **Real Zsh end-to-end tests (`mise run test-e2e`):** spawns the compiled `zdeck` binary inside an outer PTY with real Zsh, verifying `Up` History Recall, `Ctrl-T` file picking, `F2` live theme preview, `[abbr]` expansion, `Alt-.`, 100 KB pastes, `Ctrl-C`/`Ctrl-Z`/`Ctrl-D`, alt-screen recovery, and disowned jobs.
+- **Real shell tests (`mise run test-e2e`)** run zdeck in a PTY with Zsh and Bash. They cover project tasks, output actions, history recall, file picking and theme preview. They also exercise abbreviations, `Alt-.`, 100 KB pastes, `Ctrl-C`/`Ctrl-Z`/`Ctrl-D`, alt-screen recovery and disowned jobs.
 - **Release hot-path benchmarks (`mise run bench-check`):** enforces p95 latency budgets on input decoding, PTY scanning, syntax validity, 1,000-candidate ranking, 20,000-file fuzzy refiltering, history recall ranking, and full keystroke-to-ANSI frame rendering.
 
 ### Workspace crates
@@ -355,7 +364,7 @@ Three verification suites guard every change across 14 formal invariants (I1–I
 | `zdeck-pty` | Unix PTY host, idempotent raw-mode `TerminalGuard`, FIFOs, and OS signals |
 | `zdeck-tui` | Custom `DeckBackend`, inline presenter, 17 presets, Omarchy parser, contrast derivation, icons, and widgets |
 | `zdeck-providers` | Bounded worker pool, Morrow `v1.0.0` plugins, local command knowledge (`whatis`/`tldr`/provenance), X-Ray glob preview, Carapace, Cobra, Atuin, Zoxide, and Git |
-| `zdeck-sim` | Deterministic simulation harness (I1–I14), virtual terminal oracle, delta minimizer, soak, and benchmarks |
+| `zdeck-sim` | Deterministic simulation harness (I1–I15), virtual terminal oracle, delta minimizer, soak, and benchmarks |
 | `zdeck-e2e` | Real-Zsh and real-Bash outer-PTY integration suite driving the compiled `zdeck` binary |
 | `zdeck-cli` | The `zdeck` binary: CLI flags, config loader, `toml_edit` writer, Omarchy & plugin watchers, `zdeck settings`, `zdeck plugins`, `zdeck doctor`, and reactor |
 

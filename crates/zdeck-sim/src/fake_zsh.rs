@@ -41,6 +41,11 @@ use zdeck_core::{
     ShellRequest, Size, SourceId, Suffix,
 };
 
+/// Output of the fake `compile-fail` command: two locations, a URL, and a hex id.
+pub const COMPILE_FAIL_OUTPUT: &[u8] = b"error[E0308]: mismatched types\r\n \
+--> src/main.rs:42:7\r\n  = note: see docs/guide.md:3 and https://example.com/E0308\r\n\
+commit deadbeefcafe1234\r\n";
+
 /// One unit of output produced by the fake shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ZshOutput {
@@ -747,6 +752,11 @@ impl FakeZsh {
                     .and_then(|a| a.parse().ok())
                     .unwrap_or(self.last_exit),
             )],
+            // A failing build whose output names source locations (`Alt-O`).
+            "compile-fail" => vec![
+                ZshStep::Output(COMPILE_FAIL_OUTPUT.to_vec()),
+                ZshStep::Finish(101),
+            ],
             "vim" | "less" | "htop" | "tui" => vec![
                 ZshStep::Output(
                     format!("\x1b[?1049h\x1b[H\x1b[2J\x1b[?25l{name}: press q to quit")

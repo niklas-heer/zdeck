@@ -17,7 +17,9 @@ use crate::pool::run_subprocess_bounded_with_status;
 
 use super::bindings::ExternCall;
 use super::capabilities::CapabilityPolicy;
-use super::fs_safe::{ProjectFileCache, read_project_file};
+use super::fs_safe::{
+    ProjectFileCache, locate_project_file, project_root_depth, read_project_file,
+};
 use super::ssh_hosts::read_ssh_hosts;
 
 /// Wall-clock budget for one host `git` helper call.
@@ -108,6 +110,35 @@ pub trait PluginHost: Send + Sync {
         _cancel: &CancelToken,
     ) -> Option<String> {
         None
+    }
+
+    /// Reads a task manifest from this directory only, without ancestor fallback.
+    fn read_local_manifest(&self, dir: &str, name: &str, cancel: &CancelToken) -> Option<String> {
+        if self.project_file_depth(dir, name, cancel)? != 0 {
+            return None;
+        }
+        self.read_project_file(dir, name, cancel)
+    }
+
+    /// Returns how many directory levels above `host_cwd` the confined project
+    /// file `name` lives (`0` is `host_cwd` itself), or `None` when
+    /// [`Self::read_project_file`] would not find it.
+    ///
+    /// The default treats any readable file as living in `host_cwd`.
+    fn project_file_depth(
+        &self,
+        host_cwd: &str,
+        name: &str,
+        cancel: &CancelToken,
+    ) -> Option<usize> {
+        self.read_project_file(host_cwd, name, cancel).map(|_| 0)
+    }
+
+    /// Number of ancestor directories above `host_cwd` that project file
+    /// lookups may reach (`0` when only `host_cwd` is searched, for example
+    /// outside a repository).
+    fn project_root_depth(&self, _host_cwd: &str) -> usize {
+        0
     }
 
     /// Returns literal `Host` aliases safely parsed from `~/.ssh/config`.
@@ -339,6 +370,23 @@ impl PluginHost for SystemPluginHost {
         cancel: &CancelToken,
     ) -> Option<String> {
         read_project_file(&self.project_files, host_cwd, name, cancel)
+    }
+
+    fn project_file_depth(
+        &self,
+        host_cwd: &str,
+        name: &str,
+        cancel: &CancelToken,
+    ) -> Option<usize> {
+        locate_project_file(host_cwd, name, cancel)
+    }
+
+    fn read_local_manifest(&self, dir: &str, name: &str, cancel: &CancelToken) -> Option<String> {
+        super::fs_safe::read_local_manifest(&self.project_files, dir, name, cancel)
+    }
+
+    fn project_root_depth(&self, host_cwd: &str) -> usize {
+        project_root_depth(host_cwd)
     }
 
     fn ssh_hosts(&self, cancel: &CancelToken) -> Vec<String> {

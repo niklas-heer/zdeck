@@ -185,6 +185,16 @@ impl BuiltinPlugins {
         Some(loaded.as_ref())
     }
 
+    /// Capability policy every built-in runs under.
+    pub(super) const fn policy(&self) -> &CapabilityPolicy {
+        &self.policy
+    }
+
+    /// Resource limits every built-in runs under.
+    pub(super) const fn limits(&self) -> &PluginLimits {
+        &self.limits
+    }
+
     /// Runs every built-in routed for `command` and returns merged candidates.
     ///
     /// # Errors

@@ -17,6 +17,7 @@
 //! Tokens that look like credentials (cloud keys, GitHub and API tokens, JWTs,
 //! PEM blocks) are never offered.
 
+mod action;
 mod render;
 mod token;
 
@@ -24,6 +25,7 @@ use std::collections::VecDeque;
 
 use crate::proto::OutputToken;
 
+pub use action::action_command;
 pub use token::scan_output;
 
 /// Default number of raw output bytes retained for the last command (128 KiB).

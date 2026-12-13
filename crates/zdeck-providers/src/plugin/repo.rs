@@ -639,6 +639,7 @@ impl RepoPluginManager {
             active: base_active || !self.active.is_empty(),
             loaded_count: base_loaded.saturating_add(self.active.len()),
             pending_trust: self.pending(),
+            task_manifest_cwd: None,
             notices: self.notices.clone(),
         }
     }

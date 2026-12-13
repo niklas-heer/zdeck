@@ -40,7 +40,7 @@ impl OverlayState {
     /// row matches, so it never competes with real results.
     ///
     /// Match highlight positions are computed only for the rows inside the window,
-    /// as `char` indices into each row's `primary` text.
+    /// as `char` indices into the searchable text of each row.
     #[must_use]
     pub fn to_view(&self, max_visible: usize) -> OverlayView {
         let len = self.visible.len();
@@ -57,7 +57,12 @@ impl OverlayState {
             .filter_map(|(offset, &raw)| {
                 let absolute = start.saturating_add(offset);
                 let mut row = self.row_view(raw, absolute == self.selected)?;
-                row.match_indices = matcher.match_indices(&row.primary);
+                let text = if self.kind == OverlayKind::Tasks {
+                    &self.tasks.get(raw)?.searchable
+                } else {
+                    &row.primary
+                };
+                row.match_indices = matcher.match_indices(text);
                 Some(row)
             })
             .collect();
@@ -82,7 +87,9 @@ impl OverlayState {
 
     fn footer_hint(&self) -> String {
         match self.kind {
-            OverlayKind::History => String::from("Enter edit · Up/Down navigate · Esc cancel"),
+            OverlayKind::History | OverlayKind::Tasks => {
+                String::from("Enter edit · Up/Down navigate · Esc cancel")
+            }
             OverlayKind::Directory => String::from("Enter cd · Up/Down navigate · Esc cancel"),
             OverlayKind::Files | OverlayKind::Output if self.marked.is_empty() => {
                 String::from("Enter insert · Tab mark · Esc cancel")
@@ -116,6 +123,15 @@ impl OverlayState {
                 .map(|(name, subtitle)| theme_row(name, subtitle, selected)),
             OverlayKind::Output => self.output.get(raw).map(|token| {
                 output_row(token, selected, self.marked.contains(token.value.as_str()))
+            }),
+            OverlayKind::Tasks => self.tasks.get(raw).map(|row| OverlayRowView {
+                primary: single_line(&row.task.command),
+                secondary: row.task.description.as_deref().map(single_line),
+                selected,
+                match_indices: Vec::new(),
+                meta: RowMeta::default(),
+                marked: false,
+                is_dir: false,
             }),
             OverlayKind::Trust => self.trust.get(raw).map(|row| trust_row(row, selected)),
         }

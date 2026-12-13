@@ -41,6 +41,7 @@ fn status() -> StatusView {
         is_ssh: false,
         risk: None,
         plugin_badge: None,
+        shortcut_hint: None,
     }
 }
 
@@ -542,6 +543,119 @@ fn plugin_badge_renders_on_the_status_line() {
     let lines = rows(&terminal);
     assert!(lines[0].contains("1 repo plugin [Alt-P]"), "{:?}", lines[0]);
     assert!(lines[0].contains("✘ 130 INT"), "{:?}", lines[0]);
+}
+
+#[test]
+fn shortcut_hint_sits_quietly_before_the_badges_when_there_is_room() {
+    let theme = Theme::default_ansi();
+    let model = ViewModel {
+        status: StatusView {
+            shortcut_hint: Some("Alt-T tasks".to_owned()),
+            ..status()
+        },
+        ..view(DrawerView::None)
+    };
+    let terminal = draw_with(80, 4, &model, &theme);
+    let line = &rows(&terminal)[0];
+    assert!(line.starts_with("~/projects/zdeck"), "{line:?}");
+    assert!(
+        line.ends_with("Alt-T tasks  ✘ 130 INT 12.4s ⚙ 1"),
+        "{line:?}"
+    );
+    let buf = terminal.backend().buffer();
+    let hint_x = (0..80).find(|x| buf[(*x, 0)].symbol() == "A").unwrap();
+    let (cell, dimmed) = (buf[(hint_x, 0)].style(), theme.style(Role::Dimmed));
+    assert_eq!(cell.fg, dimmed.fg);
+    assert_eq!(cell.add_modifier, dimmed.add_modifier);
+
+    // Without badges the hint takes the right edge.
+    let quiet = ViewModel {
+        status: StatusView {
+            cwd: "~/zdeck".to_owned(),
+            shortcut_hint: Some("Alt-T tasks".to_owned()),
+            ..StatusView::default()
+        },
+        ..view(DrawerView::None)
+    };
+    let terminal = draw(40, 2, &quiet);
+    assert_eq!(
+        rows(&terminal)[0],
+        format!("~/zdeck{}Alt-T tasks", " ".repeat(22))
+    );
+}
+
+#[test]
+fn shortcut_hint_hides_before_crowding_cwd_risk_or_badges() {
+    let base = StatusView {
+        shortcut_hint: Some("Alt-T tasks".to_owned()),
+        risk: Some(RiskSeverity::Danger),
+        ..status()
+    };
+    let without_hint = StatusView {
+        shortcut_hint: None,
+        ..base.clone()
+    };
+    // At every width the hint either fits beside everything else or leaves the
+    // row exactly as it would be without it.
+    for width in 1..=90 {
+        let with = draw(
+            width,
+            2,
+            &ViewModel {
+                status: base.clone(),
+                ..view(DrawerView::None)
+            },
+        );
+        let plain = draw(
+            width,
+            2,
+            &ViewModel {
+                status: without_hint.clone(),
+                ..view(DrawerView::None)
+            },
+        );
+        let (with, plain) = (rows(&with)[0].clone(), rows(&plain)[0].clone());
+        if with.contains("Alt-T tasks") {
+            assert!(
+                with.starts_with("~/projects/zdeck"),
+                "width {width}: {with:?}"
+            );
+            assert!(with.contains("✘ 130 INT"), "width {width}: {with:?}");
+            assert!(with.contains("[DANGER]"), "width {width}: {with:?}");
+            assert!(
+                !plain.contains('…'),
+                "width {width}: hint shown while plain row is cut"
+            );
+        } else {
+            assert_eq!(with, plain, "width {width}");
+        }
+    }
+    let narrow = draw(
+        50,
+        2,
+        &ViewModel {
+            status: base,
+            ..view(DrawerView::None)
+        },
+    );
+    assert!(
+        !rows(&narrow)[0].contains("Alt-T"),
+        "{:?}",
+        rows(&narrow)[0]
+    );
+}
+
+#[test]
+fn blank_shortcut_hint_draws_nothing() {
+    let model = ViewModel {
+        status: StatusView {
+            cwd: "~/zdeck".to_owned(),
+            shortcut_hint: Some("  ".to_owned()),
+            ..StatusView::default()
+        },
+        ..view(DrawerView::None)
+    };
+    assert_eq!(rows(&draw(40, 2, &model))[0], "~/zdeck");
 }
 
 fn risk(severity: RiskSeverity, title: &str, reason: &str) -> RiskDiagnostic {

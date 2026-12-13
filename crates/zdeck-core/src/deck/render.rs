@@ -73,13 +73,42 @@ impl Deck {
             is_ssh: self.config.is_ssh,
             risk: crate::xray::highest_severity(self.xray.risk()),
             plugin_badge: self.plugin_badge(),
+            shortcut_hint: self.shortcut_hint().map(str::to_owned),
         }
+    }
+
+    fn shortcut_hint(&self) -> Option<&'static str> {
+        if self.session.mode() != Mode::Prompt
+            || !self.editor.is_empty()
+            || self.overlay.is_some()
+            || self.recall.is_some()
+            || self.menu.is_open()
+            || self.size.rows < view::MIN_ROWS_FOR_DRAWER
+        {
+            return None;
+        }
+        if self.output_hint {
+            return Some("Alt-O output");
+        }
+        (self.config.task_picker_enabled
+            && !self.tasks_discovered
+            && self.task_manifest_cwd.as_deref() == Some(self.last_meta.cwd.as_str()))
+        .then_some("Alt-T tasks")
     }
 
     pub(super) fn drawer_view(&self) -> DrawerView {
         let max = self.max_rows();
         if let Some(overlay) = &self.overlay {
             let mut view = overlay.to_view(max);
+            if let Some(command) = self.output_command() {
+                let tool = command.split_whitespace().next().unwrap_or_default();
+                let action = if tool == "git" { "git show" } else { tool };
+                view.footer_hint = Some(if self.size.cols < 60 {
+                    format!("Enter insert · Ctrl-E {action}")
+                } else {
+                    format!("Enter insert · Ctrl-E {action} · Tab mark · Esc cancel")
+                });
+            }
             if view.empty_hint.is_none() {
                 view.empty_hint.clone_from(&self.overlay_empty_hint);
             }

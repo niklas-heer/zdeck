@@ -173,7 +173,7 @@ Blocking reads stay on their own threads, so a slow provider or a slow PTY read 
 
 Each crate has unit and integration tests. Three suites go further:
 
-- **Deterministic simulation (`zdeck-sim`).** The harness runs the production `Deck` and presenter. It uses a virtual terminal, a fake Zsh actor, fake providers, and a seeded scheduler. One `u64` seed fixes every random choice: byte chunking, latency, and the workload. A failing seed can be replayed exactly. `minimize_steps` reduces a failing event sequence to a smaller one that still fails. The harness runs fourteen checks, labeled I1 through I14, over terminal state and keybinding behavior.
+- **Deterministic simulation (`zdeck-sim`).** The harness runs the production `Deck` and presenter. It uses a virtual terminal, a fake Zsh actor, fake providers, and a seeded scheduler. One `u64` seed fixes every random choice: byte chunking, latency, and the workload. A failing seed can be replayed exactly. `minimize_steps` reduces a failing event sequence to a smaller one that still fails. The harness runs fifteen checks, labeled I1 through I15, over terminal state and keybinding behavior.
 - **Virtual terminal oracle.** Every byte that `zdeck` writes goes through two independent parsers, `vt100` and `vte`. The oracle checks that the screen state matches the model.
 - **End-to-end (`zdeck-e2e`).** These tests start a real Zsh on an outer PTY and drive the `zdeck` binary with real keys.
 

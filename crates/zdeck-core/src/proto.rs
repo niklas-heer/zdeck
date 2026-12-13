@@ -442,6 +442,10 @@ pub enum Action {
     OpenThemeOverlay,
     /// Open the last-command output token picker overlay (Alt+O / Ctrl+O).
     OpenOutputOverlay,
+    /// Search project tasks (Alt+T or F3).
+    OpenTasksOverlay,
+    /// Prepare a command for a single output token (Ctrl+E in the picker).
+    PrepareOutputCommand,
     /// Open the repository plugin trust review overlay (Alt+P).
     OpenTrustOverlay,
     /// Insert the last argument of the previous command at the cursor (Alt+.).
@@ -973,6 +977,11 @@ pub enum QueryKind {
         /// Active flag under cursor, if any.
         flag: Option<String>,
     },
+    /// Discover tasks once for the current project without invoking task runners.
+    ProjectTasks {
+        /// Shell working directory at the time the picker opened.
+        cwd: String,
+    },
     /// Walk files and directories below `root` for the `Ctrl-T` overlay.
     FileWalk {
         /// Directory the walk starts from.
@@ -1015,6 +1024,13 @@ pub enum QueryData {
     GitStatus(Option<GitStatusInfo>),
     /// Contextual info panel content.
     CommandInfo(Option<CommandInfoData>),
+    /// Commands from the built-in project task completers.
+    ProjectTasks {
+        /// Commands and descriptions in discovery order.
+        entries: Vec<ProjectTask>,
+        /// Whether discovery reached its result limit.
+        truncated: bool,
+    },
     /// One streamed batch of the `Ctrl-T` file walk.
     Files {
         /// Entries in this batch, appended to earlier batches.
@@ -1026,6 +1042,15 @@ pub enum QueryData {
     },
     /// Approximate glob expansion previews for the X-Ray info panel.
     Preview(Vec<GlobPreview>),
+}
+
+/// One task that can be placed in the editor for review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectTask {
+    /// Full command with a literal, shell-quoted task name.
+    pub command: String,
+    /// Display-only text from the manifest.
+    pub description: Option<String>,
 }
 
 /// Kind of token extracted from the last foreground command's output (`Alt-O`).
@@ -1186,6 +1211,8 @@ pub struct PluginStatus {
     pub active: bool,
     /// Number of loaded user/repo plugins.
     pub loaded_count: usize,
+    /// Working directory where the background probe found a task manifest.
+    pub task_manifest_cwd: Option<String>,
     /// Repository plugins awaiting explicit user review (`Alt-P`).
     pub pending_trust: Vec<PendingTrustPlugin>,
     /// Recent sanitized reload or diagnostic notices.
@@ -1520,6 +1547,8 @@ pub struct StatusView {
     pub risk: Option<RiskSeverity>,
     /// Short non-modal plugin status badge (e.g. pending repo plugins or reload notice).
     pub plugin_badge: Option<String>,
+    /// Low-priority discovery hint, hidden when space is tight.
+    pub shortcut_hint: Option<String>,
 }
 
 /// Render-ready editor state.
@@ -1603,6 +1632,8 @@ pub enum OverlayKind {
     Themes,
     /// `Alt-O` / `Ctrl-O` last-command output token picker.
     Output,
+    /// `Alt-T` / `F3` project task picker.
+    Tasks,
     /// `Alt-P` repository plugin trust review overlay.
     Trust,
 }
@@ -1632,6 +1663,7 @@ pub struct OverlayRowView {
     /// Whether this row is selected.
     pub selected: bool,
     /// Character indices inside `primary` matched by the filter query.
+    /// Task rows also search the description after a single separating space.
     pub match_indices: Vec<usize>,
     /// Structured metadata for rich row rendering.
     pub meta: RowMeta,
@@ -1780,6 +1812,10 @@ pub struct DeckConfig {
     /// Whether sandboxed Morrow completer plugins are loaded and should be
     /// queried on completions.
     pub plugins_enabled: bool,
+    /// Whether project task discovery via the bundled completers is enabled.
+    pub task_picker_enabled: bool,
+    /// Preferred editor name for output actions, checked against a fixed allowlist.
+    pub output_editor: String,
     /// Whether bounded in-memory capture of the last foreground command's output
     /// (`Alt-O` / `Ctrl-O`) is enabled.
     pub output_capture: bool,
@@ -1826,6 +1862,8 @@ impl Default for DeckConfig {
             defer_sync_to_ready: false,
             abort_via_ctrl_c: false,
             plugins_enabled: false,
+            task_picker_enabled: true,
+            output_editor: String::from("vim"),
             output_capture: true,
             output_capture_bytes: 131_072,
             guardrails: true,
