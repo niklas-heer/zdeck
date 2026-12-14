@@ -4,6 +4,7 @@ mod config;
 mod config_write;
 mod daily;
 mod jobs;
+mod recovery;
 // `doctor::run_doctor` scans `std::env::args` itself; the CLI parses arguments up front
 // and calls `run_doctor_with_args`, leaving that wrapper unused in this binary.
 #[allow(dead_code)]
@@ -44,6 +45,7 @@ Usage:
   zdeck daily [status|preview|enable|disable|pause|resume|restore] [--shell bash|zsh]
                               Guide or manage automatic startup in local terminals
   zdeck jobs <run|list|logs|stop|clear> [options]
+  zdeck config <check|backup|restore|migrate> [options]
   zdeck ask <question>        Match a request to commands with the offline model
   zdeck output clear          Delete saved output snapshots
   zdeck history [status|clear|forget <command>]
@@ -115,6 +117,7 @@ enum Command {
     Daily(Vec<String>),
     DailyStart(ShellFlag),
     Jobs(Vec<String>),
+    Recovery(Vec<String>),
     Ask(String),
     ClearOutput,
     /// Environment diagnostics.
@@ -261,6 +264,7 @@ fn main() -> ExitCode {
         }),
         Ok(Command::Daily(args)) => command_result(daily::run(&args)),
         Ok(Command::Jobs(args)) => command_result(jobs::run(&args)),
+        Ok(Command::Recovery(args)) => command_result(recovery::run(&args)),
         Ok(Command::Ask(question)) => ask(&question),
         Ok(Command::Project { json }) => project::run(json),
         Ok(Command::Workflow(workflows::WorkflowCommand::Fill {
@@ -417,6 +421,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             }
             "daily" if at_start => return Ok(Command::Daily(iter.map(str::to_owned).collect())),
             "jobs" if at_start => return Ok(Command::Jobs(iter.map(str::to_owned).collect())),
+            "config" if at_start => {
+                return Ok(Command::Recovery(iter.map(str::to_owned).collect()));
+            }
             "ask" if at_start => {
                 let text = iter.collect::<Vec<_>>().join(" ");
                 if text.trim().is_empty() || text.len() > 4096 {

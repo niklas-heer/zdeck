@@ -4,6 +4,8 @@
 
 To host Bash instead of Zsh, see [Bash](bash.md).
 
+See [config recovery](recovery.md) to check, back up, migrate or restore a file.
+
 ## Guided setup
 
 Run `zdeck` in a terminal with no zdeck config to start guided setup. Choose a shell, preview themes and status bar layouts, then decide how command help, the Up key and [local history](#local-history) should work. **Save history** starts off. The preview uses sample data.
@@ -77,6 +79,9 @@ Pass `--config <path>` to load a different file for one session.
 | `cursor_query_timeout_ms` | integer | `800` | `100` to `5000` | Timeout waiting for the terminal's `CSI 6n` cursor position reply. |
 | `completion_debounce_ms` | integer | `40` | `0` to `1000` | Debounce delay after a keystroke before requesting passive completions. |
 | `[abbr]` | table of strings | `{}` | `alias = "expansion"` pairs | Fish-style abbreviations expanded on `Space` at command position (never on `Enter`). |
+| `[keys]` | table | `{}` | `shortcut = "Key"` or `shortcut = ["Key", ...]` | Extra keys for pickers, such as `history = "F5"`. Keys with a built-in meaning are refused. See [Keyboard customization and accessibility](accessibility.md). |
+| `[accessibility] preset` | string | `"default"` | `"default"` or `"low-distraction"` | `"low-distraction"` turns off ghost text, picker transitions and icons, and uses the monochrome theme. See [Accessibility](accessibility.md#low-distraction-preset-accessibility). |
+| `[accessibility] monochrome` | boolean | `true` with `low-distraction`, otherwise `false` | `true` or `false` | Use the monochrome `NO_COLOR` theme. |
 | `[plugins] enabled` | boolean | `true` | `true` or `false` | Enable sandboxed Morrow completer plugins (built-ins, user plugins, and trust-gated repo plugins). |
 | `[plugins] builtins` | boolean | `true` | `true` or `false` | Enable the seven zero-config built-in project completers (`mise`, `just`, `make`, `npm`/`pnpm`/`bun`/`yarn`, `cargo`, `docker compose`, `ssh`). |
 | `[plugins] dir` | path | `$XDG_CONFIG_HOME/zdeck/plugins` | Directory path (`~` allowed) | Directory scanned (and hot-reloaded on prompt boundaries) for user `.mr` and `.mrb` plugins. |
