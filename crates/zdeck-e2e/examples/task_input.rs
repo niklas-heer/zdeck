@@ -8,6 +8,19 @@ use zdeck_e2e::Session;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const TIMEOUT: Duration = Duration::from_secs(10);
+const POLL: Duration = Duration::from_micros(100);
+
+// The general E2E wait polls every 10 ms. Discovery can finish in that gap.
+fn wait_for_text(s: &Session, text: &str) -> Result<()> {
+    let start = Instant::now();
+    while !s.screen_rows().iter().any(|row| row.contains(text)) {
+        if start.elapsed() > TIMEOUT {
+            return Err(format!("Picker did not show {text:?}").into());
+        }
+        thread::sleep(POLL);
+    }
+    Ok(())
+}
 
 fn fixture(root: &Path) -> Result<()> {
     fs::create_dir(root.join(".git"))?;
@@ -44,12 +57,7 @@ fn measure(
         query.push(ch);
         let start = Instant::now();
         s.send_bytes(ch.encode_utf8(&mut [0; 4]).as_bytes())?;
-        while !s.screen_rows().iter().any(|row| row.contains(&query)) {
-            if start.elapsed() > TIMEOUT {
-                return Err(format!("Filter did not show {query:?}").into());
-            }
-            thread::sleep(Duration::from_micros(100));
-        }
+        wait_for_text(s, &query)?;
         let latency = start.elapsed();
         if pending {
             scanning.push(latency);
@@ -96,14 +104,12 @@ fn main() -> Result<()> {
             s.wait_for_prompt(TIMEOUT)?;
             for wait in [false, true] {
                 s.send_bytes(b"\x1bOR")?;
-                s.wait_for_screen_contains(
-                    if wait {
-                        "mise run verify"
-                    } else {
-                        "Project tasks"
-                    },
-                    TIMEOUT,
-                )?;
+                let ready = if wait {
+                    "mise run verify"
+                } else {
+                    "Project tasks"
+                };
+                wait_for_text(&s, ready)?;
                 measure(&s, "verify", &mut scanning, &mut idle)?;
                 s.wait_for_screen_contains("mise run verify", TIMEOUT)?;
                 s.send_bytes(b"\x03")?;
@@ -112,7 +118,11 @@ fn main() -> Result<()> {
             s.send_bytes(b"\x04")?;
             s.wait_exit(TIMEOUT)?;
         }
-        report(&format!("{shell} during discovery"), &mut scanning)?;
+        if scanning.is_empty() {
+            println!("{shell} during discovery (0 keys)  scan finished before typing began");
+        } else {
+            report(&format!("{shell} during discovery"), &mut scanning)?;
+        }
         report(&format!("{shell} after discovery"), &mut idle)?;
     }
     Ok(())

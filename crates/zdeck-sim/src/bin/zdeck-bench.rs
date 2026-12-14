@@ -215,6 +215,30 @@ fn bench_pty_scan(scale: usize) -> BenchRecord {
     )
 }
 
+/// Measure the hot output ring separately from terminal mode parsing.
+/// Stream enough build log data to force eviction and a split PEM header.
+fn bench_output_capture(scale: usize) -> BenchRecord {
+    const BYTES: usize = 256 * 1024;
+    let line = b"Compiling zdeck-core v1.1.0 (src/lib.rs)\r\n";
+    let mut log = line.repeat(BYTES.div_ceil(line.len()));
+    log.truncate(BYTES - 5); // Split the marker after its five dashes.
+    log.extend_from_slice(b"-----BEGIN PRIVATE KEY-----\r\n");
+    measure(
+        "output_capture_256k_bytes",
+        80usize.saturating_mul(scale),
+        500_000,
+        || {
+            let mut capture = zdeck_core::output::OutputCapture::default();
+            capture.begin_command();
+            for chunk in log.chunks(4096) {
+                capture.push_bytes(black_box(chunk));
+            }
+            capture.finish_command();
+            black_box(capture);
+        },
+    )
+}
+
 fn bench_syntax_highlight(scale: usize) -> BenchRecord {
     let line = "git log --pretty=format:\"%h %an %s\" --since='2 weeks ago' src/main.rs | rg --line-number $PATTERN # filter";
     measure(
@@ -360,6 +384,40 @@ fn boot_bench_deck() -> Result<Deck, String> {
     Ok(deck)
 }
 
+/// Keep 500 matching rows on screen while the user types and erases the
+/// final 'k' of "git check", before a debounced provider refresh can arrive.
+fn bench_completion_edit(scale: usize) -> Result<BenchRecord, String> {
+    let mut deck = boot_bench_deck()?;
+    let mut effects = Vec::new();
+    deck.handle(
+        Event::Query(QueryReply {
+            generation: deck.generation(),
+            source: SourceId::Carapace,
+            outcome: Ok(QueryData::Candidates(make_candidates(1_000))),
+        }),
+        &mut effects,
+    );
+    let mut add = true;
+    let record = measure(
+        "completion_edit_500",
+        60usize.saturating_mul(scale),
+        2_000_000,
+        || {
+            effects.clear();
+            deck.handle(
+                Event::Stdin(vec![if add { b'k' } else { 0x7f }]),
+                &mut effects,
+            );
+            add = !add;
+            black_box(deck.view());
+        },
+    );
+    if !deck.is_menu_open() || deck.menu().items().len() < 500 {
+        return Err(String::from("completion_edit_500 lost matching rows"));
+    }
+    Ok(record)
+}
+
 fn bench_deck_keystroke_frame(scale: usize) -> Result<BenchRecord, String> {
     let mut deck = boot_bench_deck()?;
     let mut effects = Vec::new();
@@ -460,9 +518,33 @@ fn make_repo_paths(count: usize) -> Vec<FileEntry> {
         .collect()
 }
 
-/// One `Ctrl-T` keystroke over 20,000 streamed paths: each iteration types or
-/// erases the last character of a broad multi-token query, so the overlay
-/// re-ranks every path, then renders the visible window.
+/// Include the cost of building the file index and scoring a fresh query.
+/// A new picker per iteration prevents any query cache from carrying over.
+fn bench_files_search(scale: usize) -> Result<BenchRecord, String> {
+    let files = make_repo_paths(20_000);
+    let mut matched = 0;
+    let record = measure(
+        "files_first_search_20k",
+        12usize.saturating_mul(scale),
+        80_000_000,
+        || {
+            let mut overlay = OverlayState::files(Generation(1), None);
+            overlay.append_files(files.clone(), true, false);
+            for ch in black_box("src mod rs").chars() {
+                overlay.insert_char(ch);
+                black_box(overlay.to_view(8));
+            }
+            matched = overlay.visible_count();
+        },
+    );
+    if matched == 0 {
+        return Err(String::from("files_first_search_20k matched zero rows"));
+    }
+    Ok(record)
+}
+
+/// Alternate between typing and erasing the last character of a broad
+/// multi-token query. The upper percentiles include the slower direction.
 fn bench_files_refilter(scale: usize) -> Result<BenchRecord, String> {
     let mut overlay = OverlayState::files(Generation(1), None);
     overlay.append_files(make_repo_paths(20_000), true, false);
@@ -606,10 +688,13 @@ fn run() -> Result<bool, String> {
     let benchmarks = vec![
         bench_input_decode(args.scale),
         bench_pty_scan(args.scale),
+        bench_output_capture(args.scale),
         bench_syntax_highlight(args.scale),
         bench_complete_rank(args.scale),
+        bench_completion_edit(args.scale)?,
         bench_deck_keystroke_frame(args.scale)?,
         bench_files_refilter(args.scale)?,
+        bench_files_search(args.scale)?,
         bench_syntax_validity(args.scale),
         bench_recall_rank(args.scale)?,
         bench_sim_world(args.scale),

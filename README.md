@@ -62,17 +62,22 @@ When you run a command, your shell takes over. Pipelines, job control and full-s
 
 ## Measured performance
 
-We measured typing while zdeck scanned a generated workspace of 2,000 packages. Each run sent 30 keys per shell through a real PTY and timed how long it took the terminal emulator to see the updated filter.
+The first `Alt-T` search in a generated workspace of 2,000 packages took **10.68 ms** on this build. The same search took 70.46 ms in 1.1.0. Repeat scans took about 8 ms in both builds. See [task discovery results](docs/task-benchmark.md) for the fixture and cancellation timings.
 
-| zdeck 1.0.0 on Linux x86-64 | Median | 95th percentile |
-| --- | ---: | ---: |
-| Type in the task picker during discovery, Bash | 197 µs | 391 µs |
-| Type in the task picker during discovery, Zsh | 188 µs | 428 µs |
-| Produce an ANSI frame after a keystroke | 93 µs | 111 µs |
-| Rank 500 history entries | 131 µs | 162 µs |
-| Filter 20,000 files | 2.52 ms | 3.07 ms |
+| Operation | 1.1.0 median | New median | 1.1.0 p95 | New p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Rank 1,000 completions | 507 µs | 118 µs | 732 µs | 131 µs |
+| Edit a command with 500 matching completions | 456 µs | 156 µs | 642 µs | 200 µs |
+| Open a picker with 20,000 files and type `src mod rs` | 28.32 ms | 10.08 ms | 35.39 ms | 17.37 ms |
+| Type and erase the last letter of that search | 2.33 ms | 0.03 ms | 3.40 ms | 0.61 ms |
+| Scan 256 KiB of terminal output | 570 µs | 235 µs | 760 µs | 266 µs |
+| Capture 256 KiB of command output | 122 µs | 11 µs | 139 µs | 15 µs |
 
-Each column shows the median of five runs on a Ryzen 7 PRO 7840U with Morrow 1.2.0. The slowest run’s 95th percentile for typing was 0.75 ms in Bash and 2.05 ms in Zsh. Run `mise run bench-input` for the first two rows and `mise run bench-check` for the remaining benchmarks and latency budgets.
+Backspace can reuse the previous file matches. The 95th percentile (p95) includes slower edits that score the remaining files again. The first search includes loading the paths into the picker and building the view after each letter. It excludes walking the filesystem.
+
+We also timed how long a key took to appear in the task filter during discovery. Across 150 keys per shell and build, the median stayed near 0.18 ms in both Bash and Zsh. This measures the terminal emulator through a real PTY, before display refresh.
+
+We alternated five pairs of release builds on a Ryzen 7 PRO 7840U running Linux. Each column shows the median of the five runs. We used the same benchmark code for both versions and pinned the table workloads to one CPU. Run `mise run bench-check` for the latency budgets and `mise run bench-input` for the shell tests.
 
 ## What you get
 
@@ -436,7 +441,7 @@ The simulation checks 15 invariants. I14 protects the draft from late provider r
 - **Deterministic simulation (`mise run test-sim` / `mise run soak`):** runs 2,000 seeded fault schedules on every PR and a daily 20,000-seed rotating soak campaign in CI (~3 simulated usage hours per run; verified locally across 120,000 seeds and 85.6 million invariant checks with zero failures). Any failure is automatically minimized and filed as a GitHub issue with a reproducer trace.
 - The [compatibility lab](docs/compatibility.md) exercises Bash and Zsh startup files, tmux, Zellij, shell frameworks and simulated SSH environments.
 - **Real shell tests (`mise run test-e2e`)** run zdeck in a PTY with Zsh and Bash. They cover project tasks, output actions, history recall, file picking and theme preview. They also exercise abbreviations, `Alt-.`, 100 KB pastes, `Ctrl-C`/`Ctrl-Z`/`Ctrl-D`, alt-screen recovery and disowned jobs.
-- **Release hot-path benchmarks (`mise run bench-check`):** enforces p95 latency budgets on input decoding, PTY scanning, syntax validity, 1,000-candidate ranking, 20,000-file fuzzy refiltering, history recall ranking, and full keystroke-to-ANSI frame rendering.
+- **Release hot-path benchmarks (`mise run bench-check`):** enforces p95 latency budgets on input decoding, PTY scanning, output capture, syntax checks, completion ranking and editing, first searches and edits across 20,000 files, history recall and frame rendering.
 
 ### Workspace crates
 
