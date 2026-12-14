@@ -6,6 +6,17 @@ On a fresh machine, you should get a useful prompt, completions, history search 
 
 Optional tools should improve the same experience. For example, `Ctrl-R` should open one history search with the same filters and shortcuts whether or not you use Atuin.
 
+## Included in 1.0
+
+- [Upgrade or remove zdeck](upgrading.md) without losing your shell settings.
+- Try the [1.x configuration](config-v1.toml). Every build checks how the editor and plugin permissions interpret it.
+- Develop [Morrow extensions](extension-compatibility.md) against versioned interfaces. The tests load older source files and compiled examples.
+- [Watch a real failing build](assets/demo.gif), then try the [first-minute exercise](first-minute.md). The Bash and Zsh tests verify the path from task discovery to a passing run.
+
+## What we still need to learn
+
+Can four of five new users reach the failing line without coaching in under a minute? After seven days, do people keep zdeck enabled in their normal terminals? The [observation guide](first-minute.md) separates those questions from automated compatibility results. We have no field results yet.
+
 ## Included in 0.9
 
 - [Add shortcuts and reduce distractions](accessibility.md) without displacing your current keys.

@@ -20,10 +20,12 @@
 ---
 
 <p align="center">
-  <img src="docs/assets/demo.gif" alt="In Zsh, Alt-T reveals a cleanup warning and a build task. After make check fails, Alt-O and Ctrl-E prepare nvim at the Rust error. Ctrl-R finds the failed command again." width="90%">
+  <img src="docs/assets/demo.gif" alt="In Zsh, Alt-T shows what make check runs. F4 finds a Rust error, Neovim fixes it, Alt-R retries the build and Compare shows the change." width="90%">
 </p>
 
 **[Install zdeck](#install-and-quickstart)** and run `zdeck`. zdeck follows your Bash or Zsh login shell. It also works when only one of them is installed.
+
+Already using zdeck? [Upgrade to 1.x](docs/upgrading.md) and check your [Morrow extensions](docs/extension-compatibility.md).
 
 On your first launch, [guided setup](docs/configuration.md#guided-setup) helps you choose a shell, theme, status bar and history preferences. **Press P to try your prompt before saving.** Pick a sample task, see a test fail and find the line that broke. Practice commands never run. Press **F5** to return to setup or **Esc** from setup to start with defaults. Run **`zdeck setup`** to revisit your choices.
 
@@ -58,17 +60,17 @@ When you run a command, your shell takes over. Pipelines, job control and full-s
 
 ## Measured performance
 
-While zdeck scanned a generated workspace of 2,000 packages, typed characters appeared in the task picker in under **0.4 ms** at the 95th percentile in both Bash and Zsh. The test measured 30 keystrokes per shell in a real PTY, up to the point where a terminal emulator could read the updated filter.
+We measured typing while zdeck scanned a generated workspace of 2,000 packages. Each run sent 30 keys per shell through a real PTY and timed how long it took the terminal emulator to see the updated filter.
 
-| zdeck 0.6.0 on Linux x86-64 | Median | 95th percentile |
+| zdeck 1.0.0 on Linux x86-64 | Median | 95th percentile |
 | --- | ---: | ---: |
-| Type in the task picker during discovery, Bash | 186 µs | 239 µs |
-| Type in the task picker during discovery, Zsh | 185 µs | 379 µs |
-| Produce an ANSI frame after a keystroke | 76 µs | 118 µs |
-| Rank 500 history entries | 97 µs | 104 µs |
-| Filter 20,000 files | 2.21 ms | 2.30 ms |
+| Type in the task picker during discovery, Bash | 197 µs | 391 µs |
+| Type in the task picker during discovery, Zsh | 188 µs | 428 µs |
+| Produce an ANSI frame after a keystroke | 93 µs | 111 µs |
+| Rank 500 history entries | 131 µs | 162 µs |
+| Filter 20,000 files | 2.52 ms | 3.07 ms |
 
-These are local measurements on a Ryzen 7 PRO 7840U with Morrow 1.2.0. Run `mise run bench-input` for the first two rows and `mise run bench-check` for the remaining benchmarks and latency budgets.
+Each column shows the median of five runs on a Ryzen 7 PRO 7840U with Morrow 1.2.0. The slowest run’s 95th percentile for typing was 0.75 ms in Bash and 2.05 ms in Zsh. Run `mise run bench-input` for the first two rows and `mise run bench-check` for the remaining benchmarks and latency budgets.
 
 ## What you get
 
@@ -319,6 +321,8 @@ zdeck doctor
 
 Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](https://github.com/niklas-heer/zdeck/releases).
 
+See [upgrading and removing zdeck](docs/upgrading.md) for archive verification and instructions for each package manager.
+
 ### Command-line options
 
 | Command or flag | Effect |
@@ -455,18 +459,19 @@ The simulation checks 15 invariants. I14 protects the draft from late provider r
 
 ## Development
 
-Prerequisites: Rust (`stable`, pinned in `rust-toolchain.toml`), [mise](https://mise.jdx.dev/), [vrdx](https://github.com/niklas-heer/vrdx), and `zsh`.
+Prerequisites: Rust (`stable`, pinned in `rust-toolchain.toml`), [mise](https://mise.jdx.dev/), [vrdx](https://github.com/niklas-heer/vrdx), Bash, Zsh and Make.
 
 ```sh
 mise run check       # format, strict Clippy (-D warnings), all tests + doctests, vrdx validate
 mise run test-sim    # 2,000-seed deterministic simulation suite
-mise run test-e2e    # real-Zsh outer PTY end-to-end suite
+mise run test-e2e    # real Bash and Zsh sessions, including the first-minute exercise
+mise run compatibility  # Linux terminal and framework matrix (requires uv)
 mise run bench-check # release hot-path latency benchmarks with p95 budget checks
 mise run soak        # 20,000-seed release DST soak campaign
 mise run clean-debug # clear Rust debug build artifacts
 ```
 
-To regenerate the demo on Linux, run `mise run build` and `uv run scripts/demo.py`. The script records a real Zsh session in a temporary home. It compiles a small Rust project with a deliberate type error, then adds key labels and playback timing. It uses rustup, Make, Neovim, Git, fontconfig, JetBrainsMono Nerd Font and Liberation Sans.
+To regenerate the demo on Linux, run `mise run build` and `uv run scripts/demo.py`. The script records a real Zsh session in a temporary home. It compiles a Rust project, corrects a type error in Neovim, runs the build again and opens the comparison. The script adds key labels and playback timing. It uses rustup, Make, Neovim, Git, fontconfig, JetBrainsMono Nerd Font and Liberation Sans.
 
 ## License
 
