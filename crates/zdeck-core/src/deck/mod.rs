@@ -21,6 +21,8 @@ struct ShortcutHints {
 
 mod completion;
 pub use completion::quote_for_insert as completion_insert;
+mod forms;
+pub use forms::CommandForm;
 mod lifecycle;
 mod overlay;
 mod plugins;

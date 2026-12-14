@@ -116,7 +116,7 @@ fn info_lines(info: &InfoView, theme: &Theme) -> Vec<Line<'static>> {
         lines.push(styled_line(&format!("Arg: {arg}"), Role::InfoBody, theme));
     }
     if !info.examples.is_empty() {
-        lines.push(Line::default());
+        lines.push(styled_line("F4 edit examples", Role::Dimmed, theme));
         for example in &info.examples {
             lines.push(styled_line(
                 &format!("$ {example}"),

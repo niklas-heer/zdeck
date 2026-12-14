@@ -258,7 +258,7 @@ impl Deck {
     /// Merges live Carapace metadata (authoritative for subcommands and flags)
     /// with local command knowledge (top-level summary, `tldr` examples, and
     /// path provenance).
-    fn merged_info_data(&self) -> Option<CommandInfoData> {
+    pub(super) fn merged_info_data(&self) -> Option<CommandInfoData> {
         let primary = self.carapace_info.as_ref().map(|(_, data)| data);
         let fallback = self.knowledge_info.as_ref().map(|(_, data)| data);
         match (primary, fallback) {

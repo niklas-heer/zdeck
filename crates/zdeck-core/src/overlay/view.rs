@@ -144,7 +144,10 @@ impl OverlayState {
             return parts.join(" · ");
         }
         let words: Vec<&str> = HISTORY_FILTERS.iter().map(|(word, _)| *word).collect();
-        format!("Enter edit · Filter {} · Esc cancel", words.join(" "))
+        format!(
+            "Enter edit · Filter {} @>2s @<5m · Esc cancel",
+            words.join(" ")
+        )
     }
 
     /// Explains an empty filtered `Ctrl-R` list. Returns `None` when no filter

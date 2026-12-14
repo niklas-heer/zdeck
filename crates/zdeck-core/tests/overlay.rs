@@ -1030,7 +1030,7 @@ fn history_and_directory_views_carry_structured_meta_and_footer() {
     );
     assert_eq!(
         view.footer_hint.as_deref(),
-        Some("Enter edit · Filter @here @below @failed @ok · Esc cancel")
+        Some("Enter edit · Filter @here @below @failed @ok @>2s @<5m · Esc cancel")
     );
 
     let mut overlay = OverlayState::new(OverlayKind::Directory);

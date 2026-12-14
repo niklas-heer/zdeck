@@ -464,6 +464,14 @@ pub enum Action {
     SaveOutput,
     /// Prepare a command for a single output token (Ctrl+E in the picker).
     PrepareOutputCommand,
+    /// Prepare a browser command for an HTTP(S) URL.
+    BrowseOutput,
+    /// Prepare a directory change.
+    VisitOutput,
+    /// Request a terminal clipboard write for a selected token.
+    CopyOutput,
+    /// Edit a contextual example.
+    OpenExamples,
     /// Open the repository plugin trust review overlay (Alt+P).
     OpenTrustOverlay,
     /// Insert the last argument of the previous command at the cursor (Alt+.).

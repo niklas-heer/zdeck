@@ -1206,15 +1206,46 @@ pub fn prepare_resume(name: &str) -> io::Result<Resume> {
 ///   recent commands instead. Badge: `session <name>`.
 ///
 /// Errors (no state directory, unsafe or unreadable file) yield no actions.
-pub fn saved_actions(cwd: &str) -> Vec<ProjectTask> {
+pub fn saved_actions(cwd: &str) -> zdeck_core::deck::InspectData {
+    use zdeck_core::deck::{CommandForm, InspectData};
     let Ok(saved) = load_saved() else {
-        return Vec::new();
+        return InspectData::Workflows(vec![], vec![]);
     };
     let physical = Path::new(cwd)
         .canonicalize()
         .ok()
         .and_then(|path| path.into_os_string().into_string().ok());
-    actions_for(&saved, cwd, physical.as_deref())
+    let actions = actions_for(&saved, cwd, physical.as_deref());
+    let forms = actions
+        .iter()
+        .filter_map(|row| {
+            let name = row.workspace.as_deref()?.strip_prefix("workflow ")?;
+            let flow = saved.workflow(name)?;
+            if flow.params.is_empty() {
+                return None;
+            }
+            let slots = model::placeholder_spans(&flow.template)
+                .filter_map(|(start, end, key)| {
+                    let i = flow.params.iter().position(|p| p.name == key)?;
+                    Some((zdeck_core::ByteSpan { start, end }, i))
+                })
+                .collect();
+            Some((
+                row.command.clone(),
+                CommandForm {
+                    name: flow.name.clone(),
+                    template: flow.template.clone(),
+                    slots,
+                    fields: flow
+                        .params
+                        .iter()
+                        .map(|p| (p.name.clone(), p.default.clone()))
+                        .collect(),
+                },
+            ))
+        })
+        .collect();
+    InspectData::Workflows(actions, forms)
 }
 
 fn actions_for(saved: &Saved, cwd: &str, physical: Option<&str>) -> Vec<ProjectTask> {
@@ -1234,17 +1265,15 @@ fn actions_for(saved: &Saved, cwd: &str, physical: Option<&str>) -> Vec<ProjectT
         let applies = flow.applies_in(cwd) || physical.is_some_and(|path| flow.applies_in(path));
         if let (true, Ok(command)) = (applies, flow.render(&[])) {
             let badge = format!("workflow {}", flow.name);
-            push(badge.clone(), command, flow.description.clone());
-            // The form only prints the command; it never starts a second deck.
-            if !flow.params.is_empty()
-                && let Some(name) = quote_literal_word(&flow.name)
-            {
-                push(
-                    badge,
-                    format!("zdeck workflow fill {name}"),
-                    Some("fill in parameters, then print the command".to_owned()),
-                );
-            }
+            let description = if flow.params.is_empty() {
+                flow.description.clone()
+            } else {
+                Some(format!(
+                    "Enter fill · {}",
+                    flow.description.as_deref().unwrap_or(&flow.name)
+                ))
+            };
+            push(badge, command, description);
         }
     }
     let mut sessions: Vec<&SavedSession> = saved.sessions.iter().collect();
@@ -1522,7 +1551,6 @@ mod tests {
             commands,
             [
                 "make all",
-                "zdeck workflow fill global",
                 "cargo run",
                 "cd -- /src/api",
                 "cd -- /src/app",
@@ -1537,7 +1565,7 @@ mod tests {
             "F4 never starts a second deck"
         );
         assert_eq!(
-            actions.get(3).and_then(|task| task.description.as_deref()),
+            actions.get(2).and_then(|task| task.description.as_deref()),
             Some("go to last session: auth")
         );
 
@@ -1547,7 +1575,6 @@ mod tests {
             commands,
             [
                 "make all",
-                "zdeck workflow fill global",
                 "cargo run",
                 "cargo test login",
                 "cargo nextest run",
@@ -1558,11 +1585,11 @@ mod tests {
             "the physical path matches, and duplicates are dropped"
         );
         assert_eq!(
-            here.get(3).and_then(|task| task.workspace.as_deref()),
+            here.get(2).and_then(|task| task.workspace.as_deref()),
             Some("session bug")
         );
         assert_eq!(
-            here.get(4).and_then(|task| task.description.as_deref()),
+            here.get(3).and_then(|task| task.description.as_deref()),
             Some("pinned")
         );
     }

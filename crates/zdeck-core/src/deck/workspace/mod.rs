@@ -1,5 +1,6 @@
 //! On-demand inspection. A host reply belongs to one open picker, directory
 //! and selection. No disk reads, process launches or clocks live here.
+pub(super) mod patterns;
 mod runs;
 use super::Deck;
 use crate::overlay::OverlayState;
@@ -12,6 +13,8 @@ pub use runs::SavedOutput;
 /// Host work needed by the visible pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InspectKind {
+    /// Nearest Git root for contextual history ranking.
+    HistoryRoot,
     /// Directory facts, workflows, saved output, or Git.
     Page(Page),
     /// Only filtered display text reaches a parser.
@@ -35,6 +38,10 @@ pub struct InspectRequest {
 /// Worker result, always delivered with the original request.
 #[derive(Debug)]
 pub enum InspectData {
+    /// Empty when no repository was found.
+    HistoryRoot(String),
+    /// Rows and associated parameter forms from one saved-state read.
+    Workflows(Vec<ProjectTask>, Vec<(String, super::CommandForm)>),
     /// Plain rows with optional previews.
     Rows(Vec<ProjectTask>),
     /// Terminal-safe highlighted lines.
@@ -51,6 +58,10 @@ pub(super) struct EditorVisit {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Workspace {
+    pub form: Option<super::forms::Editing>,
+    pub forms: Vec<(String, super::CommandForm)>,
+    pub picker_title: Option<&'static str>,
+    pub copy_hint: Option<&'static str>,
     pub job_notice: Option<String>,
     pub archive: runs::Archive,
     pub quiet: bool,
@@ -300,6 +311,9 @@ impl Deck {
             Some(Page::Project) if self.workspace.extras.is_empty() => {
                 InspectKind::Page(Page::Project)
             }
+            None if overlay.kind() == OverlayKind::History && overlay.history_root.is_none() => {
+                InspectKind::HistoryRoot
+            }
             None if overlay.kind() == OverlayKind::Files && self.size.cols >= 72 => {
                 InspectKind::File {
                     root: self.workspace.root.clone(),
@@ -329,6 +343,26 @@ impl Deck {
             return;
         };
         match data {
+            InspectData::Workflows(mut rows, forms) => {
+                if !self.workspace.private {
+                    let proposed = patterns::discover(
+                        self.history.records(),
+                        &self.last_meta.cwd,
+                        &self.workspace.exclude,
+                    );
+                    rows.extend(
+                        proposed
+                            .into_iter()
+                            .filter(|task| !forms.iter().any(|(key, _)| key == &task.command)),
+                    );
+                }
+                self.workspace.forms = forms;
+                overlay.set_tasks(rows, false);
+                overlay.set_empty_hint(Some(
+                    "No workflows here · zdeck workflow save NAME 'command'".into(),
+                ));
+            }
+            InspectData::HistoryRoot(root) => overlay.set_history_root(root),
             InspectData::File(lines) => self.workspace.file = Some((request, lines)),
             InspectData::Rows(mut rows) => {
                 if overlay.page == Some(Page::Project) {
@@ -398,6 +432,10 @@ impl Deck {
 
 impl Workspace {
     pub fn reset_picker(&mut self) {
+        self.form = None;
+        self.forms.clear();
+        self.picker_title = None;
+        self.copy_hint = None;
         self.accent_steps = 0;
         self.file = None;
         self.output_id = None;
@@ -453,6 +491,14 @@ impl Workspace {
 
     pub fn decorate(&self, overlay: &OverlayState, view: &mut OverlayView) {
         view.accent_steps = self.accent_steps;
+        if let Some(form) = &self.form {
+            form.decorate(view);
+            return;
+        }
+        if let Some(title) = self.picker_title {
+            view.title = Some(title.into());
+            view.footer_hint = Some("Enter edit · Esc cancel".into());
+        }
         if let Some(page) = overlay.page {
             let (title, footer) = match page {
                 Page::Ask => ("Ask local AI", "Type a question · Enter edit · Esc cancel"),
@@ -474,7 +520,17 @@ impl Workspace {
                 Page::Jobs => ("Background jobs", "Enter edit · Esc cancel"),
                 Page::Git => ("Git changes and branches", "Enter edit · Esc cancel"),
                 Page::Project => ("Project overview", "Enter edit · Esc cancel"),
-                Page::Workflows => ("Workflows and sessions", "Enter edit · Esc cancel"),
+                Page::Workflows => (
+                    "Workflows and sessions",
+                    if overlay
+                        .selected_task()
+                        .is_some_and(|t| t.workspace.as_deref() == Some(patterns::BADGE))
+                    {
+                        "Enter edit · Alt-S prepare save · Esc cancel"
+                    } else {
+                        "Enter edit · Esc cancel"
+                    },
+                ),
             };
             view.title = Some(title.into());
             view.footer_hint = Some(self.notice.as_deref().unwrap_or(footer).to_owned());
@@ -509,33 +565,58 @@ impl Workspace {
             }))
             .collect();
         } else if overlay.kind() == OverlayKind::Output {
-            if let Some(key) = overlay.selected_key()
-                && let Some(index) = self.detail.iter().position(|line| line.contains(key))
-            {
-                let start = index.saturating_sub(1);
-                view.preview = self
-                    .detail
-                    .iter()
-                    .enumerate()
-                    .skip(start)
-                    .take(6)
-                    .map(|(i, line)| {
-                        vec![StyledSpan::new(
-                            line.clone(),
-                            if i == index {
-                                Role::MenuHeader
-                            } else {
-                                Role::MenuDescription
-                            },
-                        )]
-                    })
-                    .collect();
+            self.decorate_output(overlay, view);
+        }
+    }
+
+    fn decorate_output(&self, overlay: &OverlayState, view: &mut OverlayView) {
+        if let Some(key) = overlay.selected_key()
+            && let Some(index) = self.detail.iter().position(|line| line.contains(key))
+        {
+            let start = index.saturating_sub(1);
+            view.preview = self
+                .detail
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(6)
+                .map(|(i, line)| {
+                    vec![StyledSpan::new(
+                        line.clone(),
+                        if i == index {
+                            Role::MenuHeader
+                        } else {
+                            Role::MenuDescription
+                        },
+                    )]
+                })
+                .collect();
+        }
+        if let Some(token) = overlay.selected_output() {
+            let footer = view
+                .footer_hint
+                .get_or_insert_with(|| "Enter insert".into());
+            match token.kind {
+                crate::OutputTokenKind::Url
+                    if token.value.starts_with("http://")
+                        || token.value.starts_with("https://") =>
+                {
+                    footer.push_str(" · Ctrl-B browser");
+                }
+                crate::OutputTokenKind::Path => footer.push_str(" · Ctrl-D cd"),
+                _ => {}
             }
-            if self.output_id.is_some()
-                && let Some(footer) = &mut view.footer_hint
-            {
-                footer.push_str(" · Alt-R retry");
+            if !self.private {
+                footer.push_str(" · Ctrl-Y copy");
             }
+        }
+        if self.output_id.is_some()
+            && let Some(footer) = &mut view.footer_hint
+        {
+            footer.push_str(" · Alt-R retry");
+        }
+        if let Some(hint) = self.copy_hint {
+            view.footer_hint = Some(hint.to_owned());
         }
     }
 }

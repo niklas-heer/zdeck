@@ -394,7 +394,7 @@ pub fn check_note(note: &str) -> Result<(), String> {
 }
 
 /// Byte ranges of `{name}` placeholders whose `{` is not preceded by `$`.
-fn placeholder_spans(template: &str) -> impl Iterator<Item = (usize, usize, &str)> {
+pub(super) fn placeholder_spans(template: &str) -> impl Iterator<Item = (usize, usize, &str)> {
     let mut search = 0;
     std::iter::from_fn(move || {
         loop {

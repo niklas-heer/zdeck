@@ -5,7 +5,7 @@ use crate::{HistoryEntry, ProjectTask};
 
 // Common complete invocations, with no free-form arguments. Small enough to
 // search on demand without building or persisting a second history index.
-const COMMANDS: &[&str] = &[
+pub(super) const COMMANDS: &[&str] = &[
     "git status",
     "git diff",
     "git log",
@@ -114,6 +114,16 @@ impl Deck {
         if self.config.task_picker_enabled && self.task_manifest_cwd.as_deref() == Some(cwd) {
             actions.push((Action::Workspace(Page::Project), "Project detected"));
             actions.push((Action::OpenTasksOverlay, "Tasks here"));
+        }
+        if !self.workspace.private
+            && !super::workspace::patterns::discover(
+                self.history.records(),
+                cwd,
+                &self.workspace.exclude,
+            )
+            .is_empty()
+        {
+            actions.push((Action::Workspace(Page::Workflows), "Repeated steps here"));
         }
         if actions.is_empty() && !self.editor.is_empty() {
             actions.push((Action::OpenFilesOverlay, "Insert into draft"));

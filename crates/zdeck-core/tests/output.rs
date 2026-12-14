@@ -1001,3 +1001,134 @@ fn actions_prioritize_a_failure_then_a_comparison_after_the_fix() {
     assert_eq!(submits(&h.stdin(b"\r")), Vec::<String>::new());
     assert_eq!(h.deck.editor_text(), "");
 }
+
+#[test]
+fn output_extra_actions_require_a_gesture_and_never_execute() {
+    let mut h = H::new(DeckConfig::default());
+    h.run("log", &[b"https://example.org/a?x=2&b=3 /tmp/src/"]);
+    let effects = h.stdin(b"draft\x0f\x02");
+    assert_eq!(submits(&effects), NO_STRINGS);
+    let open = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    assert_eq!(
+        h.deck.editor_text(),
+        format!("{open} 'https://example.org/a?x=2&b=3'")
+    );
+    h.stdin(b"\x1f");
+    let effects = h.stdin(b"\x0ftmp\x19");
+    assert!(effects.contains(&Effect::WriteTerminal(
+        b"\x1b]52;c;L3RtcC9zcmMv\x07".to_vec()
+    )));
+    assert_eq!(h.deck.editor_text(), "draft");
+    let effects = h.stdin(b"\x04");
+    assert_eq!(submits(&effects), NO_STRINGS);
+    assert_eq!(h.deck.editor_text(), "cd -- /tmp/src/");
+    h.stdin(b"\x1f\x0f\t");
+    let fx = h.stdin(b"\x02\x04\x19");
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e,Effect::WriteTerminal(buf) if buf.starts_with(b"\x1b]52")))
+    );
+    assert_eq!(h.deck.editor_text(), "draft");
+}
+
+#[test]
+fn private_output_is_never_copied() {
+    let mut h = H::new(DeckConfig::default());
+    h.deck.configure_workspace(true, vec![]);
+    h.run("log", &[b"/tmp/hidden.rs"]);
+    let fx = h.stdin(b"\x0f\x19");
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e,Effect::WriteTerminal(buf) if buf.starts_with(b"\x1b]52")))
+    );
+}
+
+#[test]
+fn examples_navigate_quote_and_cancel_without_changing_the_original_draft() {
+    let mut h = H::new(DeckConfig::default());
+    h.stdin(b"tar -c\x1bx");
+    assert_eq!(
+        h.overlay().unwrap().selected_key(),
+        Some("tar -czf backup.tar.gz src/")
+    );
+    let effects = h.stdin(b"\rfile name\tother\x1b[Z\x15a;b\r");
+    assert_eq!(submits(&effects), NO_STRINGS);
+    assert_eq!(h.deck.editor_text(), "tar -czf 'a;b' other");
+    h.stdin(b"\x1f");
+    assert_eq!(h.deck.editor_text(), "tar -c");
+    h.stdin(b"\x1bOSedit examples\r\rnew\x03");
+    assert_eq!(h.deck.editor_text(), "tar -c");
+    assert!(h.overlay().is_none());
+}
+
+#[test]
+fn recent_pairs_produce_reviewable_save_commands_only_in_this_session() {
+    use zdeck_core::deck::InspectData;
+    for private in [false, true] {
+        let mut h = H::new(DeckConfig::default());
+        h.deck.configure_workspace(private, vec![]);
+        for cmd in [
+            "make cleanbuild",
+            "just test",
+            "make cleanbuild",
+            "just test",
+        ] {
+            h.run(cmd, &[]);
+        }
+        h.stdin(b"\x1bOSworkflows\r");
+        let request = h.deck.inspection().unwrap();
+        h.deck
+            .inspected(request, InspectData::Workflows(vec![], vec![]), &mut vec![]);
+        if private {
+            assert_eq!(h.overlay().unwrap().selected_key(), None);
+            continue;
+        }
+        assert_eq!(
+            h.overlay().unwrap().selected_key(),
+            Some("make cleanbuild && just test")
+        );
+        let effects = h.stdin(b"\x1bs");
+        assert_eq!(submits(&effects), NO_STRINGS);
+        assert_eq!(
+            h.deck.editor_text(),
+            "zdeck workflow save run-cleanbuild-test --here -- 'make cleanbuild && just test'"
+        );
+    }
+}
+
+#[test]
+fn history_checks_duration_before_dedup_and_boosts_sibling_successes() {
+    use zdeck_core::deck::InspectData;
+    let mut h = H::new(DeckConfig::default());
+    let row = |command: &str, cwd: &str, exit, ms| zdeck_core::HistoryEntry {
+        command: command.into(),
+        cwd: Some(cwd.into()),
+        exit_code: Some(exit),
+        duration_ms: Some(ms),
+        age_secs: None,
+    };
+    h.deck.restore_history(vec![
+        row("make aaa", "/home/me", 0, 2500),
+        row("make aaa", "/home/me", 1, 100),
+        row("make bbb", "/home/sibling", 0, 100),
+        row("make ccc", "/home2/other", 0, 100),
+    ]);
+    h.stdin(b"\x12make");
+    let request = h.deck.inspection().unwrap();
+    h.deck.inspected(
+        request,
+        InspectData::HistoryRoot("/home".into()),
+        &mut vec![],
+    );
+    assert_eq!(h.overlay().unwrap().selected_key(), Some("make bbb"));
+    h.stdin(b" @>2s @<1m @ok");
+    let rows = h.overlay().unwrap().to_view(8).rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].primary, "make aaa");
+    h.stdin(b" @<2500ms");
+    assert_eq!(h.overlay().unwrap().selected_key(), None);
+}

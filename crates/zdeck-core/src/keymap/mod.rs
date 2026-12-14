@@ -151,9 +151,19 @@ pub fn resolve(event: &InputEvent, ctx: KeymapContext) -> Action {
 pub fn resolve_with(event: &InputEvent, ctx: KeymapContext, aliases: &KeyAliases) -> Action {
     let action = resolve(event, ctx);
     match event {
-        InputEvent::Key(key) if !ctx.overlay_open && action == Action::Noop => aliases
-            .lookup(key)
-            .map_or(Action::Noop, aliases::Shortcut::action),
+        InputEvent::Key(key) if !ctx.overlay_open && action == Action::Noop => {
+            aliases.lookup(key).map_or_else(
+                || {
+                    // Alt-X was free in 1.0. Preserve any user binding for it.
+                    if key.code == KeyCode::Char('x') && Mods::of(key) == Mods::Alt {
+                        Action::OpenExamples
+                    } else {
+                        Action::Noop
+                    }
+                },
+                aliases::Shortcut::action,
+            )
+        }
         _ => action,
     }
 }
@@ -180,6 +190,10 @@ const fn resolve_overlay_special(key: &Key) -> Action {
     match (key.code, Mods::of(key)) {
         (KeyCode::Tab, Mods::Plain) => Action::OverlayToggleMark,
         (KeyCode::Char('e'), Mods::Ctrl) => Action::PrepareOutputCommand,
+        (KeyCode::Char('b'), Mods::Ctrl) => Action::BrowseOutput,
+        (KeyCode::Char('d'), Mods::Ctrl) => Action::VisitOutput,
+        (KeyCode::Char('y'), Mods::Ctrl) => Action::CopyOutput,
+        (KeyCode::BackTab, _) | (KeyCode::Tab, Mods::Shift) => Action::TabCompletePrev,
         (KeyCode::Char('r'), Mods::Alt) => Action::Retry,
         (KeyCode::Char('p'), Mods::Alt) => Action::PinOutput,
         (KeyCode::Char('s'), Mods::Alt) => Action::SaveOutput,

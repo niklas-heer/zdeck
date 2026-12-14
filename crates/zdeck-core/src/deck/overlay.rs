@@ -19,26 +19,13 @@ const FILE_WALK_FAILED_HINT: &str = "file walk failed";
 
 impl Deck {
     pub(super) fn on_overlay_action(&mut self, action: Action, effects: &mut Vec<Effect>) {
+        if self.special_overlay_action(&action, effects) {
+            return;
+        }
         let max = self.max_rows();
         let Some(overlay) = self.overlay.as_mut() else {
             return;
         };
-        if overlay.page == Some(crate::WorkspacePage::Runs)
-            && matches!(
-                action,
-                Action::MenuAccept | Action::Submit | Action::PinOutput | Action::SaveOutput
-            )
-        {
-            self.select_run(&action, effects);
-            return;
-        }
-        if action == Action::Retry
-            && (overlay.kind() == OverlayKind::Output
-                || overlay.page == Some(crate::WorkspacePage::Problems))
-        {
-            self.retry(effects);
-            return;
-        }
         let moved_from = matches!(
             action,
             Action::MenuNext | Action::MenuPrev | Action::MenuPageDown | Action::MenuPageUp
@@ -118,6 +105,53 @@ impl Deck {
         self.redraw(effects);
     }
 
+    fn special_overlay_action(&mut self, action: &Action, effects: &mut Vec<Effect>) -> bool {
+        let Some(overlay) = self.overlay.as_mut() else {
+            return true;
+        };
+        self.workspace.copy_hint = None;
+        if self.workspace.form.is_some() {
+            self.form_input(action, effects);
+            return true;
+        }
+        if matches!(
+            action,
+            Action::CopyOutput | Action::VisitOutput | Action::BrowseOutput
+        ) {
+            self.extra_output_action(action, effects);
+            return true;
+        }
+        if *action == Action::SaveOutput
+            && overlay.page == Some(crate::WorkspacePage::Workflows)
+            && let Some(save) = overlay
+                .selected_task()
+                .and_then(super::workspace::patterns::save)
+        {
+            self.close_overlay(effects, false);
+            self.editor.set_text(save);
+            self.on_buffer_changed(effects);
+            self.redraw(effects);
+            return true;
+        }
+        if overlay.page == Some(crate::WorkspacePage::Runs)
+            && matches!(
+                action,
+                Action::MenuAccept | Action::Submit | Action::PinOutput | Action::SaveOutput
+            )
+        {
+            self.select_run(action, effects);
+            return true;
+        }
+        if *action == Action::Retry
+            && (overlay.kind() == OverlayKind::Output
+                || overlay.page == Some(crate::WorkspacePage::Problems))
+        {
+            self.retry(effects);
+            return true;
+        }
+        false
+    }
+
     fn settle_selection(&mut self, moved_from: Option<usize>, effects: &mut Vec<Effect>) {
         if self.workspace.transitions
             && !self.workspace.quiet
@@ -143,6 +177,9 @@ impl Deck {
 
     /// Accepts the highlighted overlay row, closes the overlay, and applies the result.
     fn accept_overlay(&mut self, effects: &mut Vec<Effect>) {
+        if !self.workspace.forms.is_empty() && self.start_form(effects) {
+            return;
+        }
         let Some(overlay) = self.overlay.as_ref() else {
             return;
         };
@@ -497,6 +534,65 @@ impl Deck {
         }
         self.overlay = Some(overlay);
         self.bump_generation(effects);
+        self.redraw(effects);
+    }
+
+    fn extra_output_action(&mut self, action: &Action, effects: &mut Vec<Effect>) {
+        use crate::OutputTokenKind;
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let Some(token) = self
+            .overlay
+            .as_ref()
+            .and_then(OverlayState::selected_output)
+        else {
+            return;
+        };
+        let raw = token.value.as_str();
+        if raw.len() > 4096 || crate::output::sensitive_script(raw) {
+            return;
+        }
+        let Some(word) = crate::output::quote_literal_word(raw) else {
+            return;
+        };
+        let command = match (action, token.kind) {
+            (Action::CopyOutput, _) => {
+                // A gesture is required. Only copy tokens present in redacted
+                // lines, so a value beside a credential key cannot escape.
+                if self.workspace.detail.iter().any(|line| line.contains(raw)) {
+                    let encoded = STANDARD.encode(raw);
+                    effects.push(Effect::WriteTerminal(
+                        format!("\x1b]52;c;{encoded}\x07").into_bytes(),
+                    ));
+                    self.workspace.copy_hint = Some("Clipboard request sent · Esc close");
+                } else {
+                    self.workspace.copy_hint =
+                        Some("Copy unavailable for private or hidden output");
+                }
+                self.redraw(effects);
+                return;
+            }
+            (Action::BrowseOutput, OutputTokenKind::Url)
+                if raw.starts_with("https://") || raw.starts_with("http://") =>
+            {
+                let opener = if cfg!(target_os = "macos") {
+                    "open"
+                } else {
+                    "xdg-open"
+                };
+                format!("{opener} {word}")
+            }
+            (Action::VisitOutput, OutputTokenKind::Path) => {
+                if raw.starts_with('/') {
+                    format!("cd -- {word}")
+                } else {
+                    format!("cd -- ./{word}")
+                }
+            }
+            _ => return,
+        };
+        self.close_overlay(effects, false);
+        self.editor.set_text(command);
+        self.on_buffer_changed(effects);
         self.redraw(effects);
     }
 

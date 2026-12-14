@@ -503,7 +503,7 @@ fn ctrl_d_is_eof_on_empty_buffer_and_delete_forward_otherwise() {
                 overlay_open: true,
                 ..empty
             },
-            Action::Noop,
+            Action::VisitOutput,
         ),
     ]);
     for ctx in all_contexts() {

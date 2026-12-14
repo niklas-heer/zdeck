@@ -69,6 +69,7 @@ Bracketed paste always inserts text literally and never submits, even when it co
 | --- | --- |
 | `Up`, `Ctrl-P` | Open History Recall mode (`up_key_mode = "search"`), step older, or move up in multiline / selected completion menu. |
 | `Down`, `Ctrl-N` | Step newer in History Recall, enter completion menu, or move down in multiline buffer. |
+| `Alt-X` | [Edit a command example](#editing-command-examples). A custom alias already assigned to this key takes precedence. |
 | `F4`, `Alt-K` | Search actions by name. Try `next`, `failed`, `tasks` or `status bar`. Choosing an action keeps the draft intact. |
 | `Ctrl-R` | Open multi-token fuzzy history search overlay. |
 | `Ctrl-T` | Open streaming fuzzy file picker overlay. |
@@ -107,6 +108,14 @@ Press `F4`, type `next` and press `Enter`. Each suggestion explains why it appea
 
 Suggestions use a small list of built-in commands. The picker looks at up to 256 recent pairs of commands from this session. It ignores saved history, commands from other directories and arbitrary arguments. It creates no new history file. A separate `Enter` at the prompt runs the command.
 
+### Editing command examples
+
+Type `tar -c`, press `Alt-X` and choose the example with `backup.tar.gz`. You can also press `F4` and search for `edit examples`.
+
+Type the archive name, press Tab and type the source directory. Use Shift-Tab to go back. A blank field keeps its original value. The preview updates as you type.
+
+Press Enter to put the command at your prompt, or Esc to keep your draft. Check the command before pressing Enter again. zdeck quotes each replacement as a literal shell word. It offers fields for simple arguments. Edit flags and shell expressions directly at the prompt.
+
 ### History filters in `Ctrl-R`
 
 The draft you bring into `Ctrl-R` stays literal, even if it includes `@here`. Type a filter word in the picker to narrow history by where a command ran or how it ended. Filter words mix with search text in any order, so `@failed cargo` and `cargo @failed` find the same commands.
@@ -117,12 +126,18 @@ The draft you bring into `Ctrl-R` stays literal, even if it includes `@here`. Ty
 | `@below` | ran in the current directory or one of its subdirectories. Press `Ctrl-R` from a project root to search the whole project. |
 | `@failed` | exited with a non-zero status. |
 | `@ok` | exited with status 0. |
+| `@>2s` | took longer than two seconds. |
+| `@<1m` | finished in under a minute. |
+
+Use whole numbers with `ms`, `s`, `m` or `h`. Combine bounds to search a range, such as `cargo @failed @>5s @<2m`. A run with no recorded duration cannot match a duration filter. zdeck checks the runs it has locally and the results Atuin returns.
+
+An empty search keeps the most recent commands first. When you type search text, successful runs in this directory get the largest ranking boost. Other successes under the nearest Git root get a smaller boost. Ties keep their original order.
 
 You can use one directory word and one exit word together, such as `@here @failed`. If you type two words from the same group, the last one wins. Words are case-insensitive. Any other word that starts with `@`, such as `@team`, is ordinary search text.
 
 The overlay footer shows the available filter words, suggests completions while you type one, and lists the active filters. zdeck searches for the plain text only. It never sends filter words to Atuin as text. `@here`, `@ok`, and `@failed` become Atuin's `--cwd`, `--exit`, and `--exclude-exit` options, so Atuin applies these filters before its result limit. zdeck applies `@below` locally to the results it receives.
 
-A filter needs a recorded directory or exit status. Atuin records both. zdeck records both in this session and can [keep completed runs across restarts](configuration.md#local-history). Lines loaded from your shell's history file have neither, so filters hide them. The footer then says how many commands it hid this way, for example `3 hidden, no exit status`.
+The filters use recorded directories, exit statuses and durations. Atuin and zdeck can supply all three. zdeck can [keep completed runs across restarts](configuration.md#local-history). Lines loaded from your shell's history file lack this information, so filters hide them. The footer then says how many commands it hid this way, for example `3 hidden, no exit status`.
 
 ## Workspace actions
 
@@ -139,6 +154,9 @@ The search overlays share one multi-token fuzzy matcher (`nucleo-matcher` with s
 | `Up`, `Ctrl-P` / `Down`, `Ctrl-N` | Move selection (`F2` previews the highlighted theme live). |
 | `PageUp` / `PageDown` | Page through results. |
 | `Tab` | In `F2`, cycle through top, bottom, both and hidden. In Files and Output, toggle the highlighted row’s mark and advance. |
+| `Ctrl-B` | In Output, prepare `open` on macOS or `xdg-open` on Linux for an HTTP or HTTPS URL. |
+| `Ctrl-D` | In Output, prepare `cd --` for a directory path. Choose a directory yourself. The picker does no filesystem lookup. |
+| `Ctrl-Y` | In Output, request a copy of the selected token via OSC 52. This requires terminal clipboard support and is unavailable for private or hidden output. |
 | `Ctrl-E` | In Output, clear any marks first. Prepare an editor command for a path or location, or `git show` for a 7 to 40 character hex ID. This replaces the draft. Press `Enter` at the prompt to run it. |
 | `Enter` | `Ctrl-R`, `Alt-T` and `F3` load the selection into the editor. `Ctrl-T` inserts quoted paths. `Alt-O` and `Ctrl-O` insert quoted tokens in source order. `Alt-C` changes directory. `Alt-P` applies the selected trust decision (default `Deny`). `F2` applies the theme and bar placement. It saves changes to TOML when you use a TOML config. |
 | `Esc`, `Ctrl-C` | Keep the draft and close the overlay. In `F2`, revert both previews. In `Ctrl-T`, cancel the file search. In `Alt-P`, dismiss without deciding. |

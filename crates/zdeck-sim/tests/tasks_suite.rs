@@ -979,3 +979,32 @@ fn f4_after_a_failure_preserves_drafts_across_fragmented_input() {
         assert_eq!(sim.submits().len(), 1);
     }
 }
+
+#[test]
+fn seeded_form_edits_keep_drafts_and_scrollback_and_never_submit() {
+    for seed in 0..48 {
+        let mut sim = Sim::new(seed);
+        sim.run("compile-fail");
+        sim.type_text("tar -c");
+        sim.type_text("\x1bx");
+        sim.type_text("backup");
+        sim.type_text("\r");
+        sim.type_text("my archive");
+        sim.type_text("\t");
+        sim.type_text("source");
+        sim.quiet();
+        assert_eq!(sim.editor(), "tar -c", "seed {seed}");
+        assert_eq!(sim.rows(), ["tar -czf 'my archive' source"], "seed {seed}");
+        if seed % 2 == 0 {
+            sim.type_text("\r");
+            assert_eq!(sim.editor(), "tar -czf 'my archive' source");
+            sim.key(Key::Undo);
+        } else {
+            sim.esc();
+        }
+        sim.quiet();
+        assert_eq!(sim.editor(), "tar -c");
+        assert_eq!(sim.submits(), ["compile-fail"]);
+        assert_eq!(sim.checker.check_scrollback(&sim.world), Ok(()));
+    }
+}

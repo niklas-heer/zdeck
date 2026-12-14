@@ -8,6 +8,7 @@ rust-version.workspace = true
 description = "Sans-I/O state machine, parser, syntax, and completion engine for zdeck"
 
 [dependencies]
+base64.workspace = true
 nucleo-matcher.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true

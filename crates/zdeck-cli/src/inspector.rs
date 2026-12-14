@@ -94,12 +94,27 @@ fn inspect(
 ) -> InspectData {
     let cwd = &request.cwd;
     let rows = match &request.kind {
+        InspectKind::HistoryRoot => {
+            let path = std::path::Path::new(cwd);
+            let root = path.ancestors().take(64).find(|dir| {
+                path.is_absolute()
+                    && dir
+                        .join(".git")
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_dir() || m.is_file())
+            });
+            return InspectData::HistoryRoot(
+                root.and_then(std::path::Path::to_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
+        }
         InspectKind::File { root, relative } => {
             return InspectData::File(crate::inspect::walk_file(cwd, root, relative));
         }
         InspectKind::Problems { output, editor } => crate::problems::rows(output, editor, parsers),
         InspectKind::Page(Page::Project) => crate::project::overview(cwd),
-        InspectKind::Page(Page::Workflows) => crate::workflows::saved_actions(cwd),
+        InspectKind::Page(Page::Workflows) => return crate::workflows::saved_actions(cwd),
         InspectKind::Page(Page::Saved) => crate::snapshots::list(cwd),
         InspectKind::Page(Page::Extensions) => extensions(plugins),
         InspectKind::Page(Page::Jobs) => crate::jobs::actions(cwd),

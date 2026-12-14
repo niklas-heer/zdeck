@@ -665,3 +665,59 @@ fn bash_find_fix_retry_and_compare() {
 fn zsh_find_fix_retry_and_compare() {
     fix_receipt("zsh");
 }
+
+fn inline_forms(shell: &str) {
+    let state = tempfile::tempdir().unwrap();
+    let result = std::process::Command::new(zdeck_e2e::zdeck_binary().unwrap())
+        .env_clear()
+        .env("HOME", state.path())
+        .env("XDG_STATE_HOME", state.path())
+        .args([
+            "workflow",
+            "save",
+            "greeting",
+            "echo {person} {word} {person}",
+            "--param",
+            "person",
+            "--param",
+            "word=welcome",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let s = boot(
+        Session::builder()
+            .arg("--shell")
+            .arg(shell)
+            .env("XDG_STATE_HOME", state.path()),
+    );
+    let mark = s.raw_len();
+    s.send_bytes(b"draft\x1bOSworkflows\r").unwrap();
+    s.wait_for_screen_contains("Enter fill", T).unwrap();
+    s.send_bytes(ENTER).unwrap();
+    s.wait_for_screen_contains("1/2", T).unwrap();
+    s.send_bytes(b"\t\r").unwrap();
+    s.wait_for_screen_contains("Fill required fields", T)
+        .unwrap();
+    s.send_bytes(b"my friend\t$(id)\r").unwrap();
+    wait_buffer(&s, "echo 'my friend' '$(id)' 'my friend'");
+    assert_not_executed(&s, mark, "workflow form");
+    s.send_bytes(b"\x1f").unwrap();
+    wait_buffer(&s, "draft");
+    s.send_bytes(b"\x15tar -c\x1bx").unwrap();
+    s.wait_for_screen_contains("Command examples", T).unwrap();
+    s.send_bytes(b"backup\r").unwrap();
+    s.wait_for_screen_contains("1/2", T).unwrap();
+    s.send_bytes(b"my archive.tar.gz\tsrc path\r").unwrap();
+    wait_buffer(&s, "tar -czf 'my archive.tar.gz' 'src path'");
+    assert_not_executed(&s, mark, "example form");
+}
+
+#[test]
+fn bash_inline_forms_stage_in_current_shell() {
+    inline_forms("bash");
+}
+#[test]
+fn zsh_inline_forms_stage_in_current_shell() {
+    inline_forms("zsh");
+}

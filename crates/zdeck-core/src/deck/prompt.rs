@@ -121,6 +121,7 @@ impl Deck {
                 self.menu.close();
                 self.redraw(effects);
             }
+            Action::OpenExamples => self.open_examples(effects),
             Action::OpenSuggestions => self.open_overlay(OverlayKind::Suggestions, effects),
             Action::OpenFailedHistory => self.open_search(OverlayKind::History, true, effects),
             Action::OpenActionsOverlay => self.open_overlay(OverlayKind::Actions, effects),

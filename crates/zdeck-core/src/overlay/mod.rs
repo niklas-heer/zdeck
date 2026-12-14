@@ -84,6 +84,12 @@ const ACTIONS: &[(&str, &str, &str, crate::Action)] = &[
         crate::Action::OpenThemeOverlay,
     ),
     (
+        "Edit command examples",
+        "Alt-X",
+        "fill arguments placeholders",
+        crate::Action::OpenExamples,
+    ),
+    (
         "Toggle command help and examples",
         "F1",
         "info panel flags",
@@ -415,6 +421,7 @@ pub struct OverlayState {
     replace_span: Option<ByteSpan>,
     /// Shell working directory that `@here` and `@below` compare against.
     history_cwd: String,
+    pub(crate) history_root: Option<String>,
     /// The `History` query split into search text and `@` filters.
     history_query: HistoryQuery,
     /// History records hidden only because they lack filtered metadata.
@@ -459,10 +466,13 @@ impl OverlayState {
             path_prefix: String::new(),
             replace_span: None,
             history_cwd: String::new(),
+            history_root: None,
             history_query: HistoryQuery {
                 text: String::new(),
                 place: HistoryPlace::Anywhere,
                 exit: HistoryExit::Any,
+                longer: None,
+                shorter: None,
                 pending: None,
             },
             history_unknown: 0,
@@ -507,10 +517,16 @@ impl OverlayState {
     pub fn set_history_cwd(&mut self, cwd: &str) {
         if self.history_cwd != cwd {
             cwd.clone_into(&mut self.history_cwd);
+            self.history_root = None;
             self.history_sent = None;
             let anchor = self.anchor();
             self.refresh_from(anchor);
         }
+    }
+
+    pub(crate) fn set_history_root(&mut self, root: String) {
+        self.history_root = Some(root);
+        self.refresh_from(self.anchor());
     }
 
     /// Returns the `History` query split into search text and `@` filters.
@@ -567,6 +583,11 @@ impl OverlayState {
             overlay.action_keys = ACTIONS
                 .iter()
                 .map(|(_, keys, _, action)| {
+                    if *action == crate::Action::OpenExamples
+                        && aliases.lookup(&crate::Key::alt('x')).is_some()
+                    {
+                        return "Edit".into();
+                    }
                     let extra = aliases.labels_for(action);
                     if extra.is_empty() {
                         (*keys).to_owned()
@@ -1257,6 +1278,52 @@ impl OverlayState {
         }
     }
 
+    // Filter before deduplication to keep the newest *matching* run.
+    // Score each line once and keep raw order for ties and empty searches.
+    fn rank_history(&mut self, matcher: &mut OverlayMatcher) -> Vec<usize> {
+        let mut seen = std::collections::HashSet::new();
+        let mut unknown = std::collections::HashSet::new();
+        let mut ranked = Vec::new();
+        let root = self.history_root.as_deref().filter(|s| !s.is_empty());
+        for (raw, entry) in self.history.iter().enumerate() {
+            let key = entry.command.as_str();
+            if seen.contains(key) {
+                continue;
+            }
+            let Some(score) = matcher.score_text(key) else {
+                continue;
+            };
+            match self.history_query.admit(entry, &self.history_cwd) {
+                Admission::Match => {
+                    seen.insert(key);
+                }
+                Admission::Unknown => {
+                    unknown.insert(key);
+                    continue;
+                }
+                Admission::Reject => continue,
+            }
+            let bonus = if matcher.is_empty()
+                || self.history_cwd.is_empty()
+                || entry.exit_code != Some(0)
+            {
+                0
+            } else {
+                match entry.cwd.as_deref() {
+                    Some(dir) if dir == self.history_cwd => 24,
+                    Some(dir) if root.is_some_and(|r| std::path::Path::new(dir).starts_with(r)) => {
+                        14
+                    }
+                    _ => 0,
+                }
+            };
+            ranked.push((std::cmp::Reverse(score.saturating_add(bonus)), raw));
+        }
+        self.history_unknown = unknown.difference(&seen).count();
+        ranked.sort_unstable();
+        ranked.into_iter().map(|(_, raw)| raw).collect()
+    }
+
     /// Ranks every raw entry: best score first, then the kind's tie-break.
     ///
     /// Ties fall back to recency for history (earlier is newer), built-in recent
@@ -1266,33 +1333,7 @@ impl OverlayState {
     fn ranked(&mut self) -> Vec<usize> {
         let mut matcher = self.matcher();
         match self.kind {
-            OverlayKind::History => {
-                let mut ranked = filter::rank(
-                    &mut matcher,
-                    self.history.iter().map(|entry| entry.command.as_str()),
-                    |_, _| Ordering::Equal,
-                );
-                // Keep the newest matching run. A success in another
-                // directory must not shadow an earlier failure here.
-                let mut seen = std::collections::HashSet::new();
-                let mut unknown = std::collections::HashSet::new();
-                ranked.retain(|&raw| {
-                    let Some(entry) = self.history.get(raw) else {
-                        return false;
-                    };
-                    let key = entry.command.as_str();
-                    match self.history_query.admit(entry, &self.history_cwd) {
-                        Admission::Match => seen.insert(key),
-                        Admission::Unknown => {
-                            unknown.insert(key);
-                            false
-                        }
-                        Admission::Reject => false,
-                    }
-                });
-                self.history_unknown = unknown.difference(&seen).count();
-                ranked
-            }
+            OverlayKind::History => self.rank_history(&mut matcher),
             OverlayKind::Directory => {
                 directories::rank(&mut matcher, &self.directories, self.recent_directories)
             }

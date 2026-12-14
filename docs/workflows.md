@@ -137,12 +137,24 @@ zdeck refuses to save a draft, context, note, pinned command, template or defaul
 
 Press F4 and search for `workflows`. Each badge identifies the source of a command.
 
-- `workflow NAME` inserts the workflow with its saved defaults.
-- `workflow NAME` also offers `zdeck workflow fill NAME` when the workflow has parameters. Running it asks for the values and prints the command. It never adds `--shell`.
+- `workflow NAME` opens a form in the same prompt when the workflow takes parameters. Otherwise it puts the command directly in the editor.
+- `Repeated here` offers a pair of commands you have run successfully together at least twice in this directory.
 - `session NAME`, outside that session's directory, inserts `cd -- DIR`. The most recently used session comes first. zdeck does not start a second zdeck inside the first.
 - `session NAME`, inside that directory, offers the saved draft, then pinned commands, then recent commands.
 
-Reopen the list to see changes you just made.
+### Fill a command in the current shell
+
+Try `zdeck workflow save archive 'tar -czf {file} {source}' --param file --param source=src`. Open F4, choose Workflows and select `archive`. Type `project backup.tar.gz`, press Tab and leave the source blank to use `src`. Press Enter to review `tar -czf 'project backup.tar.gz' src` at the prompt.
+
+Shift-Tab goes back. Ctrl-U clears a field. Esc cancels the form and keeps your draft. Filling the form leaves saved defaults unchanged. If you run the resulting command, normal shell history rules apply.
+
+### Save a repeated pair
+
+If you run `cargo check` followed by `cargo test` twice, F4 suggests Workflows. Choose the row marked `Repeated here` and press Enter to review `cargo check && cargo test`. The second command runs only if the first succeeds.
+
+Press Alt-S on that row to prepare a project-local save command instead. Edit the proposed name or command, then press Enter at the prompt to save. Reopen Workflows to see the result.
+
+zdeck checks up to 256 recent commands in this session. It recognizes common commands and simple named tasks. Failures, excluded commands and directory changes break a pair. Private sessions and restored history stay out of discovery.
 
 ## Where the file lives
 

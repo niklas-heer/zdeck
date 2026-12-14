@@ -74,6 +74,10 @@ pub struct HistoryQuery {
     pub place: HistoryPlace,
     /// Exit-status constraint.
     pub exit: HistoryExit,
+    /// Strict lower duration bound, in milliseconds.
+    pub longer: Option<u64>,
+    /// Strict upper duration bound, in milliseconds.
+    pub shorter: Option<u64>,
     /// Trailing `@` word that is a prefix of a filter word still being typed.
     pub pending: Option<String>,
 }
@@ -125,12 +129,15 @@ impl HistoryQuery {
     /// Whether any directory or exit-status filter is active.
     #[must_use]
     pub fn is_filtered(&self) -> bool {
-        self.place != HistoryPlace::Anywhere || self.exit != HistoryExit::Any
+        self.place != HistoryPlace::Anywhere
+            || self.exit != HistoryExit::Any
+            || self.longer.is_some()
+            || self.shorter.is_some()
     }
 
     /// Active filter words in canonical order, for example `["@here", "@failed"]`.
     #[must_use]
-    pub fn active_words(&self) -> Vec<&'static str> {
+    pub fn active_words(&self) -> Vec<String> {
         let place = match self.place {
             HistoryPlace::Anywhere => None,
             HistoryPlace::Here => Some("@here"),
@@ -141,12 +148,25 @@ impl HistoryQuery {
             HistoryExit::Success => Some("@ok"),
             HistoryExit::Failure => Some("@failed"),
         };
-        place.into_iter().chain(exit).collect()
+        place
+            .into_iter()
+            .chain(exit)
+            .map(str::to_owned)
+            .chain(self.longer.map(|ms| format!("@>{ms}ms")))
+            .chain(self.shorter.map(|ms| format!("@<{ms}ms")))
+            .collect()
     }
 
     /// Names the metadata the active filters need, for "N without …" hints.
     #[must_use]
     pub fn needed_metadata(&self) -> &'static str {
+        if self.longer.is_some() || self.shorter.is_some() {
+            return if self.place == HistoryPlace::Anywhere && self.exit == HistoryExit::Any {
+                "duration"
+            } else {
+                "run metadata"
+            };
+        }
         match (
             self.place != HistoryPlace::Anywhere,
             self.exit != HistoryExit::Any,
@@ -176,9 +196,17 @@ impl HistoryQuery {
             HistoryExit::Success => entry.exit_code.map(|code| code == 0),
             HistoryExit::Failure => entry.exit_code.map(|code| code != 0),
         };
-        match (place, exit) {
-            (Some(false), _) | (_, Some(false)) => Admission::Reject,
-            (Some(true), Some(true)) => Admission::Match,
+        let duration = if self.longer.is_none() && self.shorter.is_none() {
+            Some(true)
+        } else {
+            entry.duration_ms.map(|ms| {
+                self.longer.is_none_or(|lower| ms > lower)
+                    && self.shorter.is_none_or(|upper| ms < upper)
+            })
+        };
+        match (place, exit, duration) {
+            (Some(false), _, _) | (_, Some(false), _) | (_, _, Some(false)) => Admission::Reject,
+            (Some(true), Some(true), Some(true)) => Admission::Match,
             _ => Admission::Unknown,
         }
     }
@@ -191,10 +219,34 @@ impl HistoryQuery {
             "@below" => self.place = HistoryPlace::Below,
             "@ok" => self.exit = HistoryExit::Success,
             "@failed" => self.exit = HistoryExit::Failure,
-            _ => return false,
+            other => {
+                let (bound, raw) = if let Some(raw) = other.strip_prefix("@>") {
+                    (&mut self.longer, raw)
+                } else if let Some(raw) = other.strip_prefix("@<") {
+                    (&mut self.shorter, raw)
+                } else {
+                    return false;
+                };
+                let Some(ms) = parse_duration(raw) else {
+                    return false;
+                };
+                *bound = Some(ms);
+            }
         }
         true
     }
+}
+
+fn parse_duration(raw: &str) -> Option<u64> {
+    let (digits, unit) = raw.split_at(raw.bytes().take_while(u8::is_ascii_digit).count());
+    let multiplier = match unit {
+        "ms" => 1,
+        "s" => 1000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        _ => return None,
+    };
+    digits.parse::<u64>().ok()?.checked_mul(multiplier)
 }
 
 /// Filter words that start with `prefix`, for completion hints.
@@ -266,6 +318,23 @@ mod tests {
             exit_code,
             duration_ms: None,
             age_secs: None,
+        }
+    }
+
+    #[test]
+    fn duration_bounds_are_strict_and_do_not_consume_unrelated_text() {
+        let q = HistoryQuery::parse("test @>1s @>1M @<1h");
+        assert_eq!(q.text, "test");
+        assert_eq!(q.longer, Some(60_000));
+        assert_eq!(q.shorter, Some(3_600_000));
+        let mut run = entry(None, None);
+        assert_eq!(q.admit(&run, ""), Admission::Unknown);
+        run.duration_ms = Some(60_000);
+        assert_eq!(q.admit(&run, ""), Admission::Reject);
+        run.duration_ms = Some(60_001);
+        assert_eq!(q.admit(&run, ""), Admission::Match);
+        for bad in ["@>18446744073709551615h", "@>ms", "@>foo", "@<10", "@<1day"] {
+            assert_eq!(HistoryQuery::parse(bad).text, bad);
         }
     }
 
