@@ -29,7 +29,9 @@ On your first launch, [guided setup](docs/configuration.md#guided-setup) helps y
 
 **Press `F4` or `Alt-K` to find an action.** Try `tasks`, `failed` or `status bar`. Type [`next`](docs/keybindings.md#suggested-commands) to see what you can do in this directory. Run `zdeck tour` to practice on sample data.
 
-**[New in 0.6](docs/workspace.md)** · Search for `overview` in F4 to see a project’s setup steps, tools and tasks. After a test fails, open `problems` to find the source line. Fix it, press `Alt-R` to prepare another run, then search for `compare` to see what changed.
+**Try [daily startup](docs/daily.md)** with `zdeck daily preview`. Run `zdeck daily` to review the change before enabling it. Check for conflicts with `zdeck doctor`. A plain installation leaves your shell files alone.
+
+**[Work through a failing test](docs/workspace.md)** · Search for `overview` in F4 to see a project’s setup steps, tools and tasks. After a test fails, open `problems` to find the source line. Fix it, press `Alt-R` to prepare another run, then search for `compare` to see what changed.
 
 You can also [ask a question offline](docs/assistant.md), [save a workflow or resume a draft](docs/workflows.md), or [browse bundled Morrow extensions](docs/registry.md).
 
@@ -331,6 +333,7 @@ Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](h
 | `zdeck history` | Check local history settings. Use `clear` to delete saved runs or `forget 'make test'` to remove one command |
 | `--native` | Run the resolved shell with no `zdeck` hooks (raw passthrough) |
 | `--config <path>` | Load a specific config file instead of the default path |
+| `zdeck daily` | Review automatic startup for local terminals. Use `pause`, `resume` or `disable` to change it later |
 | `zdeck tour` | Practice four shortcuts on sample data or pipe the guide as plain text |
 | `zdeck setup` | Reopen guided setup and review changes before saving |
 | `zdeck settings` | Open the interactive terminal settings UI with live preview |

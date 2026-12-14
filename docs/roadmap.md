@@ -6,6 +6,12 @@ On a fresh machine, you should get a useful prompt, completions, history search 
 
 Optional tools should improve the same experience. For example, `Ctrl-R` should open one history search with the same filters and shortcuts whether or not you use Atuin.
 
+## Included in 0.7
+
+- Open F4 after a failure, an edit or a second test run. The picker puts relevant actions first and explains why. Type to search all actions in the usual order.
+- Use `zdeck doctor` to check your shell setup. Review [daily startup](daily.md) before you decide whether to enable it.
+- Run the [first-minute exercise](first-minute.md) in a disposable project. We measure first-time use separately from automated tests.
+
 ## Included in 0.6
 
 1. [Find your way around a project](project.md). Press F4 and search for `overview` or `branches`.
