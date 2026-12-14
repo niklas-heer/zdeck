@@ -946,6 +946,7 @@ name = "zdeck-core"
 version = "1.1.0"
 dependencies = [
  "base64",
+ "memchr",
  "nucleo-matcher",
  "unicode-segmentation",
  "unicode-width 0.2.0",

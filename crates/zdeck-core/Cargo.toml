@@ -9,6 +9,7 @@ description = "Sans-I/O state machine, parser, syntax, and completion engine for
 
 [dependencies]
 base64.workspace = true
+memchr.workspace = true
 nucleo-matcher.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true

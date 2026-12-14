@@ -208,8 +208,25 @@ impl PtyScanner {
     /// Feeds a raw PTY byte chunk and emits ordered [`PtyItem`] values.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<PtyItem> {
         let mut sink = Sink::default();
-        for &byte in bytes {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            // In Ground only ESC changes state. Copy output (including UTF-8,
+            // CR/LF and C0 controls) up to it in one pass. A split sequence
+            // always resumes in the byte parser before taking this fast path.
+            if self.state == State::Ground {
+                let Some(pos) = memchr::memchr(ESC, rest) else {
+                    sink.bytes(rest);
+                    break;
+                };
+                let (text, escape) = rest.split_at(pos);
+                sink.bytes(text);
+                rest = escape;
+            }
+            let Some((&byte, tail)) = rest.split_first() else {
+                break;
+            };
             while self.step(byte, &mut sink) == Flow::Reprocess {}
+            rest = tail;
         }
         sink.finish()
     }
@@ -417,6 +434,33 @@ mod tests {
     fn plain_bytes_pass_through_in_one_item() {
         assert_eq!(scan(b"ls\r\n"), vec![PtyItem::Bytes(b"ls\r\n".to_vec())]);
         assert_eq!(scan(b""), Vec::new());
+    }
+
+    #[test]
+    fn bulk_passthrough_matches_byte_parser_across_split_controls() {
+        let mut input = Vec::new();
+        for n in 0..96 {
+            input.extend(std::iter::repeat_n(b'x', n));
+            input.extend_from_slice("🦀\r\n".as_bytes());
+            input.extend(0_u8..=255);
+            input.extend_from_slice(b"\x1b[32mPASS\x1b[0m\x1b]0;title\x07\x1b[?1049h");
+            input.extend_from_slice(b"\x1b]7734;feedface;ready;3\x07\x1b[?1049l");
+            input.extend_from_slice(b"\x1b]7734;wrong;accept\x1b\\\x1bPabc\x1b\\");
+        }
+        input.extend_from_slice(b"\x1b]7734;feed");
+        for width in [1, 7, 31, 64, 4096, input.len()] {
+            let mut bulk = PtyScanner::new(NONCE);
+            let mut scalar = bulk.clone();
+            for chunk in input.chunks(width) {
+                let mut sink = super::Sink::default();
+                for &byte in chunk {
+                    while scalar.step(byte, &mut sink) == super::Flow::Reprocess {}
+                }
+                assert_eq!(bulk.feed(chunk), sink.finish());
+                assert_eq!(bulk.modes(), scalar.modes());
+            }
+            assert_eq!(bulk.finish(), scalar.finish());
+        }
     }
 
     #[test]

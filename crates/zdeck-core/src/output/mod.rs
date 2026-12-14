@@ -21,6 +21,7 @@ mod action;
 mod render;
 mod token;
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use crate::proto::OutputToken;
@@ -242,6 +243,14 @@ impl OutputCapture {
         }
     }
 
+    /// Most captures never wrap around the ring. Borrow those directly.
+    fn snapshot(&self) -> Cow<'_, [u8]> {
+        match self.bytes.as_slices() {
+            (first, []) => Cow::Borrowed(first),
+            parts => Cow::Owned(<[_; 2]>::from(parts).concat()),
+        }
+    }
+
     /// Render visible, non-sensitive lines for explicit searches and exports.
     /// Drop the entire capture on PEM or cursor addressing. The first line
     /// after eviction may have lost the key naming a secret.
@@ -251,7 +260,7 @@ impl OutputCapture {
             return Vec::new();
         }
         let mut renderer = render::LineRenderer::new();
-        let bytes = self.bytes.iter().copied().collect::<Vec<_>>();
+        let bytes = self.snapshot();
         let mut rows = VecDeque::new();
         let mut skip = self.truncated;
         let mut sink = |line: &str| {
@@ -305,10 +314,7 @@ impl OutputCapture {
                 token_limit_reached: false,
             };
         }
-        let (front, back) = self.bytes.as_slices();
-        let mut bytes = Vec::with_capacity(self.bytes.len());
-        bytes.extend_from_slice(front);
-        bytes.extend_from_slice(back);
+        let bytes = self.snapshot();
         let mut extraction = if self.truncated && self.saw_pem {
             token::scan_output_truncated_pem(&bytes)
         } else {
@@ -323,23 +329,20 @@ impl OutputCapture {
 /// contains a PEM header (`-----BEGIN `).
 fn contains_pem_marker(existing: &VecDeque<u8>, chunk: &[u8]) -> bool {
     const MARKER: &[u8] = b"-----BEGIN ";
-    if chunk.windows(MARKER.len()).any(|w| w == MARKER) {
+    const OVERLAP: usize = MARKER.len() - 1;
+    if memchr::memmem::find(chunk, MARKER).is_some() {
         return true;
     }
-    let tail_len = MARKER.len().saturating_sub(1).min(existing.len());
-    if tail_len == 0 {
+    // A crossing match must contain the previous chunk's last byte.
+    if !existing.back().is_some_and(|byte| MARKER.contains(byte)) {
         return false;
     }
-    let mut seam = Vec::with_capacity(tail_len.saturating_add(MARKER.len()));
-    let start = existing.len().saturating_sub(tail_len);
-    for idx in start..existing.len() {
-        if let Some(&b) = existing.get(idx) {
-            seam.push(b);
-        }
-    }
-    let head_len = MARKER.len().saturating_sub(1).min(chunk.len());
-    if let Some(head) = chunk.get(..head_len) {
-        seam.extend_from_slice(head);
+    let tail = existing.iter().rev().take(OVERLAP).rev();
+    let head = chunk.iter().take(OVERLAP);
+    // Zero padding cannot match any byte of the marker.
+    let mut seam = [0; 2 * OVERLAP];
+    for (slot, &byte) in seam.iter_mut().zip(tail.chain(head)) {
+        *slot = byte;
     }
     seam.windows(MARKER.len()).any(|w| w == MARKER)
 }

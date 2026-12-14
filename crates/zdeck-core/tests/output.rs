@@ -671,6 +671,25 @@ fn configured_capacity_bounds_the_ring_buffer() {
 }
 
 #[test]
+fn pem_header_split_at_every_byte_still_hides_wrapped_output() {
+    let header = b"-----BEGIN PRIVATE KEY-----";
+    for cut in 0..=header.len() {
+        let mut capture = OutputCapture::new(64);
+        capture.begin_command();
+        capture.push_bytes(&[b'x'; 60]);
+        let (head, tail) = header.split_at(cut);
+        capture.push_bytes(head);
+        capture.push_bytes(tail);
+        capture.push_bytes(&[b'a'; 53]);
+        capture.push_bytes(b"\n./secret/path.rs\n");
+        capture.finish_command();
+        assert!(capture.is_truncated());
+        assert!(capture.safe_lines().is_empty(), "cut {cut}");
+        assert!(capture.extract_tokens().tokens.is_empty(), "cut {cut}");
+    }
+}
+
+#[test]
 fn truncated_pem_block_still_suppresses_key_body_and_secret_assignments() {
     let mut capture = OutputCapture::new(96);
     capture.begin_command();
