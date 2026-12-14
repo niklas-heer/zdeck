@@ -6,6 +6,14 @@ On a fresh machine, you should get a useful prompt, completions, history search 
 
 Optional tools should improve the same experience. For example, `Ctrl-R` should open one history search with the same filters and shortcuts whether or not you use Atuin.
 
+## Included in 1.1
+
+- Press `Alt-X` to [edit a command example](keybindings.md#editing-command-examples). Use Tab to move between arguments.
+- Open [workflows](workflows.md#finding-saved-commands-with-f4) in F4. Fill parameters in your current prompt or save a pair of tasks you often run together.
+- Search history with `@>2s` and `@<1m`. Successful commands from your directory and repository get a ranking boost.
+- In `Alt-O`, prepare a browser command with `Ctrl-B`, prepare a directory change with `Ctrl-D` or request a clipboard copy with `Ctrl-Y`.
+- [Hot reload](plugins.md#hot-reload) checks embedded Morrow tests before replacing a user completer.
+
 ## Included in 1.0
 
 - [Upgrade or remove zdeck](upgrading.md) without losing your shell settings.

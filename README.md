@@ -25,6 +25,8 @@
 
 **[Install zdeck](#install-and-quickstart)** and run `zdeck`. zdeck follows your Bash or Zsh login shell. It also works when only one of them is installed.
 
+**New in [1.1](docs/roadmap.md#included-in-11)** · Type `tar -c`, press `Alt-X` and choose a command example. Tab through its arguments, then press Enter to review the command. The same form works for [saved workflows](docs/workflows.md#finding-saved-commands-with-f4) in F4.
+
 Already using zdeck? [Upgrade to 1.x](docs/upgrading.md) and check your [Morrow extensions](docs/extension-compatibility.md).
 
 On your first launch, [guided setup](docs/configuration.md#guided-setup) helps you choose a shell, theme, status bar and history preferences. **Press P to try your prompt before saving.** Pick a sample task, see a test fail and find the line that broke. Practice commands never run. Press **F5** to return to setup or **Esc** from setup to start with defaults. Run **`zdeck setup`** to revisit your choices.
@@ -373,15 +375,16 @@ See [upgrading and removing zdeck](docs/upgrading.md) for archive verification a
 | `Right` / `End` / `Ctrl-E` | Accept inline ghost text at the end of the line (`Alt-F` accepts one word) |
 | `Up` / `Down` | Open and browse History Recall mode (or cycle history / move completion selection) |
 | `F4`, `Alt-K` | Search actions by name and see their shortcuts |
-| `Ctrl-R` | Search history with optional `@here`, `@below`, `@failed` and `@ok` filters |
+| `Ctrl-R` | Search history by directory, exit status or duration. Try `@here @failed @>2s` |
 | `Ctrl-T` | Open streaming fuzzy file picker (`Tab` marks multiple paths, `Enter` inserts quoted) |
 | `Alt-T`, `F3` | Search project tasks and press `Enter` to edit the selected command |
-| `Alt-O`, `Ctrl-O` | Pick from the last output. `Enter` inserts quoted tokens. `Ctrl-E` prepares an editor or Git command |
+| `Alt-O`, `Ctrl-O` | Pick from the last output. [Insert, edit, open a URL, change directory or copy](docs/keybindings.md#workspace-actions) |
 | `Alt-H` | Search recent output here. Use `Alt-P` to pin a run or `Alt-S` to save a filtered snapshot |
 | `Alt-R` | Bring this directory’s last eligible failed command back to the prompt for editing |
 | `Alt-P` | Open non-modal repository plugin trust review (or view plugin notices) |
 | `Alt-C` | Jump to a recent directory and keep your draft |
 | `Alt-.` | Insert the last argument from recent history (press repeatedly to cycle older commands) |
+| `Alt-X` | Edit a contextual command example |
 | `F1` | Show or hide the contextual info panel |
 | `F2` | Open live theme switcher (`Up`/`Down` preview, `Enter` saves, `Esc` reverts) |
 | `Ctrl-C` | Cancel the current prompt line (or interrupt the running command) |
