@@ -17,3 +17,11 @@ Our target is for four of five first-time users to reach the failing line within
 3. Remove the extra `+ 1` from the sum. Save the file and exit the editor.
 4. Press Alt-R, then Enter. Look for `Receipt total correct`.
 5. Press F4 and choose Compare. Exit the shell with Ctrl-D.
+
+## Follow up after a week
+
+Ask participants who want to try zdeck in their usual shell to run `zdeck daily preview` first. They can launch it manually instead. Show them how to [pause or disable automatic startup](daily.md) before they start.
+
+Ask each person to keep a short local note for seven days. For each day, mark whether they used zdeck, whether they had to switch back and which task prompted the switch. Omit command text, paths, output and personal details. No history or telemetry setting needs to change.
+
+At the end, record how many people used zdeck on their last working day, how many would keep it and which compatibility problem came up most often. Report how many completed the week. Keep the first-minute times separate from the daily-use answers.

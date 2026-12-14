@@ -580,3 +580,88 @@ fn bash_workspace_actions_preserve_drafts_and_require_explicit_submit() {
 fn zsh_workspace_actions_preserve_drafts_and_require_explicit_submit() {
     workspace_actions(Session::builder().arg("--shell").arg("zsh"));
 }
+
+/// Replay the first-minute exercise. The fixture editor corrects just the
+/// selected line, so the retry can only pass if we opened the right file.
+fn fix_receipt(shell: &str) {
+    let (tools, path) = fixture_path_with_editors(&["vim"]);
+    std::fs::write(
+        tools.path().join("vim"),
+        r#"#!/bin/sh
+[ "$#" = 3 ] && [ "$1" = +2 ] && [ "$2" = -- ] && [ "$3" = src/total.sh ] || exit 4
+printf '%s\n' '#!/bin/sh' 'echo $((2 + 3))' > "$3"
+"#,
+    )
+    .unwrap();
+    // Use the same files a first-time user gets, including the diagnostic.
+    let exercise = include_str!("../../../scripts/first-minute.sh");
+    let fixture = |begin, end| {
+        exercise
+            .split_once(begin)
+            .unwrap()
+            .1
+            .split_once(end)
+            .unwrap()
+            .0
+    };
+    let makefile = fixture("<<'MAKE'\n", "\nMAKE\n");
+    let source = fixture("<<'SCRIPT'\n", "\nSCRIPT\n");
+    let s = boot(
+        Session::builder()
+            .arg("--shell")
+            .arg(shell)
+            .env("EDITOR", "vim")
+            .env("VISUAL", "vim")
+            .env("PATH", path)
+            .file("shop/src/total.sh", format!("{source}\n"))
+            .file("shop/Makefile", format!("{makefile}\n"))
+            .cwd("shop"),
+    );
+    let mark = s.raw_len();
+    s.send_bytes(b"\x1bORtest").unwrap();
+    s.wait_for_screen_contains("make test", T).unwrap();
+    s.send_bytes(ENTER).unwrap();
+    wait_buffer(&s, "❯ make test");
+    assert_not_executed(&s, mark, "choosing a test");
+    enter(&s);
+    assert!(
+        s.history_text().contains("expected 5, got 6"),
+        "{}",
+        s.history_text()
+    );
+
+    let mark = s.raw_len();
+    s.send_bytes(b"\x1bOSproblems\r").unwrap();
+    s.wait_for_screen_contains("vim +2 -- src/total.sh", T)
+        .unwrap();
+    s.send_bytes(ENTER).unwrap();
+    wait_buffer(&s, "❯ vim +2 -- src/total.sh");
+    assert_not_executed(&s, mark, "choosing a problem");
+    enter(&s);
+    let mark = s.raw_len();
+    s.send_bytes(b"\x1br").unwrap();
+    wait_buffer(&s, "❯ make test");
+    assert_not_executed(&s, mark, "retrying a test");
+    enter(&s);
+    assert!(
+        has_line(&s, "Receipt total correct"),
+        "{}",
+        s.history_text()
+    );
+
+    s.send_bytes(b"\x1bOScompare\r").unwrap();
+    s.wait_for_screen_contains("Compare runs", T).unwrap();
+    s.wait_for_screen_contains("+ Receipt total correct", T)
+        .unwrap();
+    s.wait_for_screen_contains("− src/total.sh:2:1", T).unwrap();
+}
+
+#[test]
+fn bash_find_fix_retry_and_compare() {
+    fix_receipt("bash");
+}
+
+#[test]
+fn zsh_find_fix_retry_and_compare() {
+    fix_receipt("zsh");
+}

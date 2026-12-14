@@ -8,6 +8,7 @@
 import errno
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -32,7 +33,8 @@ PALETTE = dict(default=INK, black="#171924", red="#ff819a", green=ACCENT,
                cyan="#72d8ff", white=INK, brown="#f9c573")
 MAKEFILE = """## Check the Rust source
 check:
-	@rustc --error-format=short src/main.rs
+	@rustc --error-format=short --emit=metadata src/main.rs
+	@echo "Build passed"
 ## Compile a release build
 build:
 	@rustc -O src/main.rs
@@ -112,8 +114,10 @@ def record(home):
         raise SystemExit(f"Build zdeck with 'mise run build' first. Missing executable: {BIN}")
     project = home / "orbit"
     (project / "src").mkdir(parents=True)
+    (home / ".config/zdeck").mkdir(parents=True)
+    (home / ".config/zdeck/config.toml").write_text('shell = "zsh"\n')
     (project / "Makefile").write_text(MAKEFILE)
-    (project / "src/main.rs").write_text('fn main() {\n    let answer: u32 = "42";\n}\n')
+    (project / "src/main.rs").write_text('fn main() {\n    let _answer: u32 = "42";\n}\n')
     rustc = subprocess.check_output(["rustup", "which", "rustc"], text=True).strip()
     tools = home / "bin"
     tools.mkdir()
@@ -123,7 +127,7 @@ def record(home):
             raise SystemExit(f"Install {name} to record the demo.")
         (tools / name).symlink_to(tool)
     (tools / "rustc").symlink_to(rustc)
-    env = dict(HOME=str(home), PATH=str(tools), LANG="C.UTF-8", TERM="xterm-256color",
+    env = dict(HOME=str(home), SHELL=str(tools / "zsh"), PATH=str(tools), LANG="C.UTF-8", TERM="xterm-256color",
                COLORTERM="truecolor", EDITOR="nvim", ZDOTDIR=str(home))
     pid, fd = pty.fork()
     if pid == 0:
@@ -137,13 +141,40 @@ def record(home):
             os._exit(127)
     screen = pyte.Screen(COLS, ROWS)
     screen.write_process_input = lambda data: os.write(fd, data.encode())
-    stream = pyte.ByteStream(screen)
+    # pyte does not swap screen buffers on DECSET 1049. Route the editor
+    # to its own buffer so its status line cannot bleed into the shell.
+    primary = pyte.ByteStream(screen)
+    alternate = None
+    pending = b""
+
+    def feed(data):
+        nonlocal pending, alternate
+        # pyte displays device-control strings as editor text (e.g. XTGETTCAP).
+        pending += re.sub(rb"\x1bP[^\x1b]*\x1b\\", b"", data)
+        while pending:
+            marker = b"\x1b[?1049l" if alternate else b"\x1b[?1049h"
+            stream = alternate[1] if alternate else primary
+            if marker not in pending:
+                # A terminal control may straddle two reads.
+                split = max((i for i in range(1, len(marker)) if pending.endswith(marker[:i])), default=0)
+                end = len(pending) - split
+                stream.feed(pending[:end])
+                pending = pending[end:]
+                return
+            before, pending = pending.split(marker, 1)
+            stream.feed(before)
+            if alternate:
+                alternate = None
+            else:
+                editor = pyte.Screen(COLS, ROWS)
+                editor.write_process_input = screen.write_process_input
+                alternate = (editor, pyte.ByteStream(editor))
     frames, durations = [], []
 
     def snap(key, match, step, title, keys, duration):
         if key:
             os.write(fd, key)
-        end = time.monotonic() + 15
+        end = time.monotonic() + 8
         text = ""
         while time.monotonic() < end:
             if select.select([fd], [], [], 0.18)[0]:
@@ -155,18 +186,15 @@ def record(home):
                     data = b""
                 if not data:
                     raise RuntimeError(f"zdeck stopped before {match!r}\n" + "\n".join(screen.display))
-                stream.feed(data)
+                feed(data)
                 continue
-            text = "\n".join(screen.display)
-            if match == "@failed" and not any(
-                "make check" in line for line in screen.display[screen.cursor.y+1:]
-            ):
-                continue
+            active = alternate[0] if alternate else screen
+            text = "\n".join(active.display)
             if match in text:
                 if not step:
                     return
                 assert str(home) not in text and str(Path.home()) not in text
-                frames.append(paint(screen, step, title, keys))
+                frames.append(paint(active, step, title, keys))
                 durations.append(duration)
                 return
         raise RuntimeError(f"Missing {match!r}\n{text}")
@@ -180,10 +208,16 @@ def record(home):
         snap(b"eck", "> check", 2, "Inspect the build command", ["Ctrl-U", "check"], 1800)
         snap(b"\r", "Task X-Ray", 3, "Review the command at the prompt", ["Enter"], 2300)
         snap(b"\r", "Alt-O output", 3, "Run it and see what failed", ["Enter"], 2200)
-        snap(b"\x1bo", "Ctrl-E nvim", 4, "Find the compiler’s source location", ["Alt-O"], 2550)
-        snap(b"\x05", "nvim +2 -- src/main.rs", 4, "Prepare an editor at the failing line", ["Ctrl-E"], 2250)
-        snap(b"\x15\x12", "History", 5, "Search command history", ["Ctrl-U", "Ctrl-R"], 1250)
-        snap(b"@failed", "@failed", 5, "Find failed commands", ["@failed"], 2450)
+        snap(b"\x1bOS", "Problems", 4, "Find the next step after a failure", ["F4"], 2200)
+        snap(b"\r", "nvim +2", 4, "Jump to the line that failed", ["Enter"], 1700)
+        snap(b"\r", "nvim +2 -- src/main.rs", 4, "Review the editor command", ["Enter"], 1450)
+        snap(b"\r", "_answer:", 0, "", [], 0)
+        snap(b':s/"42"/42/\r\x0c', "let _answer: u32 = 42;", 4, "Fix the type in Neovim", ["Edit"], 1750)
+        snap(b":wq\r", "Alt-R retry", 4, "Return to the failed build", ["Save", "Quit"], 1350)
+        assert 'u32 = 42;' in (project / "src/main.rs").read_text()
+        snap(b"\x1br", "make check", 5, "Retry the same build", ["Alt-R"], 1500)
+        snap(b"\r", "Build passed", 5, "Check the result", ["Enter"], 1850)
+        snap(b"\x1bOScompare\r", "Compare runs", 5, "See what changed between runs", ["F4", "compare", "Enter"], 3200)
     finally:
         os.close(fd)
         try:
