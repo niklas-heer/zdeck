@@ -296,6 +296,12 @@ __zdeck_prompt() {
   KEYTIMEOUT=1
   __zdeck_strip_hooks
   bindkey -A __zdeck main
+  # ZLE's single-line mode can omit a zero-width prompt when the terminal
+  # lacks cursor movement. Send the ready marker once outside PROMPT.
+  if ! zmodload zsh/terminfo 2>/dev/null || [[ -z ${terminfo[cuu1]-} ]]; then
+    PROMPT=
+    __zdeck_osc ready $__zdeck_seq
+  fi
 }
 
 __zdeck_start() {

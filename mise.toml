@@ -65,3 +65,8 @@ run = "cargo clean --profile dev"
 [tasks.clean]
 description = "Remove all Cargo build artifacts"
 run = "cargo clean"
+
+[tasks.compatibility]
+description = "Exercise Bash and Zsh startup, terminals, frameworks and multiplexers"
+depends = ["build"]
+run = 'uv run scripts/compatibility.py --zdeck "${CARGO_TARGET_DIR:-target}/release/zdeck"'

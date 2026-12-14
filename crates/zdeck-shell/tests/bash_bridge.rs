@@ -131,10 +131,20 @@ impl Shell {
             })
             .unwrap();
         let mut cmd = CommandBuilder::new(bash_path());
-        cmd.arg("--rcfile");
-        cmd.arg(runtime.bash_rcfile());
-        cmd.arg("-i");
         cmd.env_clear();
+        if opts.login {
+            cmd.arg("--login");
+            cmd.arg("--noprofile");
+            cmd.env("ZDECK_BASH_BOOT", runtime.bash_rcfile());
+            cmd.env(
+                "PROMPT_COMMAND",
+                r#"builtin unset PROMPT_COMMAND; builtin source "$ZDECK_BASH_BOOT""#,
+            );
+        } else {
+            cmd.arg("--rcfile");
+            cmd.arg(runtime.bash_rcfile());
+        }
+        cmd.arg("-i");
         cmd.env("HOME", home.path());
         cmd.env("PATH", std::env::var_os("PATH").unwrap());
         cmd.env("TERM", "xterm-256color");

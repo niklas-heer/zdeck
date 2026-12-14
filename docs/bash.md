@@ -92,11 +92,8 @@ The report shows the detected Bash version, the active tier, and which features 
 
 ### Startup files
 
-`zdeck` starts Bash with a private `--rcfile`. That file sources your normal startup files first, then adds the `zdeck` hooks:
+For a regular interactive session, zdeck passes a private `--rcfile` to Bash. It sources `~/.bashrc` before installing the editor hooks.
 
-- An interactive shell sources `~/.bashrc`.
-- A login shell (`zdeck --login`) sources `/etc/profile`, then the first of `~/.bash_profile`, `~/.bash_login`, or `~/.profile`.
+For `zdeck --login`, Bash ignores `--rcfile`. zdeck starts `bash --login --noprofile -i` and uses a one-time prompt hook to load its startup script. That script removes the hook, sources `/etc/profile` and reads the first available file among `~/.bash_profile`, `~/.bash_login` and `~/.profile`. Bash sets `login_shell` and reads `~/.bash_logout` on exit.
 
-### Zsh is unchanged
-
-Adding Bash support did not change how Zsh starts or behaves. To always use Zsh, set `shell = "zsh"`.
+To always use Zsh, set `shell = "zsh"`.

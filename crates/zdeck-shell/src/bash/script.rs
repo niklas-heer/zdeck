@@ -1,6 +1,6 @@
 //! Bash `--rcfile` shim rendering and the Readline `bind -x` bridge.
 //!
-//! The host starts `bash --rcfile <shim> -i`. The shim:
+//! The host uses `bash --rcfile <shim> -i` or a one-time prompt hook for login shells. The shim:
 //!
 //! 1. reads the test-only tier cap [`MAX_TIER_ENV`] and removes it from the
 //!    environment before any user file runs;
@@ -110,6 +110,11 @@ pub fn render_bashrc(config: &ScriptConfig, login: bool) -> String {
     out.push_str(BRIDGE);
     out.push_str(COMPLETE);
     out.push_str(INSTALL);
+    if login {
+        // The first PROMPT_COMMAND is already executing. Explicitly
+        // establish the initial prompt before handing off to Readline.
+        out.push_str("__zdeck_end && :\n__zdeck_prompt\n");
+    }
     out.replace("@NONCE@", &bash_quote(&config.nonce))
         .replace("@REQ_FIFO@", &bash_quote(&config.req_fifo))
         .replace("@RSP_FIFO@", &bash_quote(&config.rsp_fifo))
@@ -162,7 +167,8 @@ fi
 ";
 
 /// Sources the login files Bash would read for `bash -l`.
-const LOGIN_RC: &str = r"if [ -r /etc/profile ]; then
+const LOGIN_RC: &str = r"unset ZDECK_BASH_BOOT
+if [ -r /etc/profile ]; then
   . /etc/profile
 fi
 if [ -r ~/.bash_profile ]; then

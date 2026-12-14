@@ -1,0 +1,9 @@
+// zdeck compatibility lab: a predictable Zellij with no frames or bars.
+pane_frames false
+simplified_ui true
+show_startup_tips false
+show_release_notes false
+mouse_mode false
+session_serialization false
+default_mode "locked"
+show_setup_screen false

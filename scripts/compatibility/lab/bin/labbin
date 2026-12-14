@@ -1,0 +1,3 @@
+#!/bin/sh
+# Found only through the PATH entry the lab startup files add.
+printf 'labbin-%s\n' "$((6 * 7))"

@@ -1,0 +1,4 @@
+# zdeck compatibility lab: a small, offline Starship prompt.
+add_newline = false
+command_timeout = 300
+format = "lab-starship $directory$character"

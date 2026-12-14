@@ -56,9 +56,8 @@ impl Default for SpawnConfig {
 impl SpawnConfig {
     /// Builds a Bash spawn configuration.
     ///
-    /// With a shim, the arguments are `--rcfile <shim> -i`. Bash requires
-    /// `--rcfile` before `-i`, and ignores it in login mode, so `-l` is never
-    /// passed; the shim sources the login files itself when `login` is set.
+    /// Interactive shells use --rcfile. Login Bash ignores that option, so
+    /// let the first prompt load the same shim with profile handling enabled.
     /// Without a shim (`--native`), the arguments are `-i`, plus `-l` for a
     /// login shell.
     #[must_use]
@@ -70,10 +69,20 @@ impl SpawnConfig {
         cwd: Option<PathBuf>,
     ) -> Self {
         let mut args = Vec::new();
+        let mut extra_env = Vec::new();
         if let Some(rcfile) = rcfile {
-            args.push(OsString::from("--rcfile"));
-            args.push(rcfile.into_os_string());
-            args.push(OsString::from("-i"));
+            if login {
+                args.extend(["--login", "--noprofile", "-i"].map(OsString::from));
+                extra_env.push(("ZDECK_BASH_BOOT".into(), rcfile.into_os_string()));
+                extra_env.push((
+                    "PROMPT_COMMAND".into(),
+                    r#"builtin unset PROMPT_COMMAND; builtin source "$ZDECK_BASH_BOOT""#.into(),
+                ));
+            } else {
+                args.push(OsString::from("--rcfile"));
+                args.push(rcfile.into_os_string());
+                args.push(OsString::from("-i"));
+            }
         } else {
             args.push(OsString::from("-i"));
             if login {
@@ -88,7 +97,7 @@ impl SpawnConfig {
             login,
             cwd,
             program_args: Some(args),
-            extra_env: Vec::new(),
+            extra_env,
         }
     }
 
@@ -350,11 +359,11 @@ mod tests {
     }
 
     #[test]
-    fn bash_args_put_rcfile_before_interactive_and_never_login() {
+    fn bash_uses_rcfile_or_a_one_time_login_prompt_hook() {
         let shim = SpawnConfig::for_bash(
             PathBuf::from("/bin/bash"),
             Some(PathBuf::from("/run/zd/bashrc")),
-            true,
+            false,
             Size::default(),
             None,
         );
@@ -369,6 +378,20 @@ mod tests {
         assert_eq!(shim.zsh_path, PathBuf::from("/bin/bash"));
         assert_eq!(shim.zdot_dir, None);
 
+        let login = SpawnConfig::for_bash(
+            "bash".into(),
+            Some("/tmp/test with spaces/bashrc".into()),
+            true,
+            Size::default(),
+            None,
+        );
+        assert_eq!(
+            login.args(),
+            ["--login", "--noprofile", "-i"].map(OsString::from)
+        );
+        assert!(login.extra_env.iter().any(
+            |(key, value)| key == "ZDECK_BASH_BOOT" && value == "/tmp/test with spaces/bashrc"
+        ));
         let native = |login| {
             SpawnConfig::for_bash(PathBuf::from("bash"), None, login, Size::default(), None).args()
         };
