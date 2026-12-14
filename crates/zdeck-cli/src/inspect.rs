@@ -3898,11 +3898,21 @@ mod tests {
         let merge = Command::new("git")
             .arg("-C")
             .arg(root)
-            .args(["merge", "side"])
+            .args([
+                "-c",
+                "user.name=Test User",
+                "-c",
+                "user.email=test@example.com",
+                "merge",
+                "side",
+            ])
             .env("LC_ALL", "C")
             .output()
             .expect("merge");
-        assert!(!merge.status.success(), "expected merge conflict");
+        assert!(
+            !merge.status.success() && String::from_utf8_lossy(&merge.stdout).contains("CONFLICT"),
+            "expected a real merge conflict: {merge:?}"
+        );
 
         let tasks = git(root.to_str().expect("utf8"));
         for task in &tasks {
