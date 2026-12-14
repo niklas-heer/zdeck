@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "zdeck-cli"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "jiff",
  "nix",
@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "zdeck-core"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "base64",
  "memchr",
@@ -954,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "zdeck-e2e"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "portable-pty",
  "tempfile",
@@ -964,7 +964,7 @@ dependencies = [
 
 [[package]]
 name = "zdeck-providers"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "morrow-lang",
  "rustix",
@@ -978,7 +978,7 @@ dependencies = [
 
 [[package]]
 name = "zdeck-pty"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "nix",
  "portable-pty",
@@ -990,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "zdeck-shell"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "portable-pty",
  "tempfile",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "zdeck-sim"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "zdeck-tui"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "ratatui",
  "serde",

@@ -6,6 +6,12 @@ On a fresh machine, you should get a useful prompt, completions, history search 
 
 Optional tools should improve the same experience. For example, `Ctrl-R` should open one history search with the same filters and shortcuts whether or not you use Atuin.
 
+## Included in 1.1.1
+
+- Open `Alt-T` without waiting for the bundled Morrow plugins to compile. Cargo now compiles them when it builds zdeck.
+- Search large file lists with `Ctrl-T`. Editing the query reuses earlier matches, even as more paths arrive.
+- Browse large completion menus and capture long command output with fewer copies. See the [measurements](../README.md#measured-performance).
+
 ## Included in 1.1
 
 - Press `Alt-X` to [edit a command example](keybindings.md#editing-command-examples). Use Tab to move between arguments.
