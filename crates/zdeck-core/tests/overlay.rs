@@ -1458,3 +1458,315 @@ fn tasks_preserve_provider_grouping_and_selection_identity_across_updates() {
         ))
     );
 }
+
+// --- Behavioral parity tests for incremental file picker ---------------------
+
+fn reference_rank_files(entries: &[FileEntry], query: &str) -> Vec<usize> {
+    let mut matcher = OverlayMatcher::for_paths(query);
+    let mut scored: Vec<(u32, usize)> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(raw, entry)| matcher.score_text(&entry.path).map(|score| (score, raw)))
+        .collect();
+    scored.sort_unstable_by(|(score_a, a), (score_b, b)| {
+        let path_a = entries.get(*a).map(|e| e.path.as_str());
+        let path_b = entries.get(*b).map(|e| e.path.as_str());
+        score_b
+            .cmp(score_a)
+            .then_with(|| path_a.map(str::len).cmp(&path_b.map(str::len)))
+            .then_with(|| path_a.cmp(&path_b))
+            .then_with(|| a.cmp(b))
+    });
+    scored.into_iter().map(|(_, raw)| raw).collect()
+}
+
+fn assert_files_parity(overlay: &OverlayState, step: &str) {
+    let expected = reference_rank_files(overlay.file_entries(), overlay.query());
+    assert_eq!(
+        overlay.visible_indices(),
+        expected.as_slice(),
+        "visible order diverged at {step} for query {:?}",
+        overlay.query()
+    );
+    let view = overlay.to_view(8);
+    assert_eq!(view.total_count, expected.len(), "total_count at {step}");
+    let mut matcher = OverlayMatcher::for_paths(overlay.query());
+    for row in &view.rows {
+        assert_eq!(
+            row.match_indices,
+            matcher.match_indices(&row.primary),
+            "match_indices diverged for {:?} at {step}",
+            row.primary
+        );
+    }
+}
+
+fn parity_repo_paths(count: usize) -> Vec<FileEntry> {
+    const ROOTS: &[&str] = &[
+        "crates/zdeck-core/src",
+        "crates/zdeck-cli/src",
+        "web/src/components",
+        "docs/guide",
+        "vendor/acme/lib",
+    ];
+    const MODULES: &[&str] = &["deck", "overlay", "recall", "syntax", "view", "ModUpper"];
+    const FILES: &[&str] = &[
+        "mod.rs",
+        "lib.rs",
+        "view.rs",
+        "README.md",
+        "café.rs",
+        "über_mod.rs",
+    ];
+    (0..count)
+        .map(|idx| {
+            let root = idx
+                .checked_rem(ROOTS.len())
+                .and_then(|i| ROOTS.get(i))
+                .copied()
+                .unwrap_or("src");
+            let module = (idx / 3)
+                .checked_rem(MODULES.len())
+                .and_then(|i| MODULES.get(i))
+                .copied()
+                .unwrap_or("mod");
+            let name = (idx / 5)
+                .checked_rem(FILES.len())
+                .and_then(|i| FILES.get(i))
+                .copied()
+                .unwrap_or("lib.rs");
+            let is_dir = idx.is_multiple_of(19);
+            let path = if is_dir {
+                format!("{root}/{module}_{idx}/")
+            } else {
+                format!("{root}/{module}_{}/{idx}_{name}", idx / 32)
+            };
+            FileEntry { path, is_dir }
+        })
+        .collect()
+}
+
+#[test]
+fn files_interactive_typing_matches_reference_ordering_and_view() {
+    let mut overlay = OverlayState::files(Generation(1), None);
+    overlay.append_files(parity_repo_paths(1_200), true, false);
+    assert_files_parity(&overlay, "initial empty");
+
+    for ch in "src mod rs".chars() {
+        overlay.insert_char(ch);
+        assert_files_parity(&overlay, &format!("type {ch:?}"));
+    }
+    while overlay.backspace() {
+        assert_files_parity(&overlay, "backspace");
+    }
+    assert_eq!(overlay.query(), "");
+
+    for ch in "src mod View".chars() {
+        overlay.insert_char(ch);
+        assert_files_parity(&overlay, &format!("smart-case {ch:?}"));
+    }
+    overlay.clear_query();
+    assert_files_parity(&overlay, "clear_query");
+
+    // Multi-word paste extending a prefix frame.
+    overlay.insert_str("src");
+    assert_files_parity(&overlay, "prefix src");
+    overlay.insert_str(" mod rs");
+    assert_files_parity(&overlay, "paste extension");
+}
+
+#[test]
+fn files_operators_and_non_monotonic_edits_match_reference() {
+    let mut entries = parity_repo_paths(300);
+    entries.extend(files(&[
+        "mod.rs",
+        "src/mod.rs",
+        "src/Mod.rs",
+        "src/mod.rs$extra",
+        "src/a b/mod.rs",
+        "src/!bang/mod.rs",
+        "src/^caret/mod.rs",
+        "src/'quote/mod.rs",
+    ]));
+    let mut overlay = OverlayState::files(Generation(1), None);
+    overlay.append_files(entries, true, false);
+
+    let sequences: &[&[&str]] = &[
+        &["^src", "/", "mod", ".rs$"],
+        &["'mod", ".rs", " ", "!cli"],
+        &["src ", "!mod", ".rs"],
+        &["mod", "$", "e", "x"],
+        &["^Mod", ".rs"],
+        &["src ", "!", " ", "^", " ", "'", " ", "$"],
+        &["\\!bang", " ", "\\^caret", " ", "\\'quote", " ", "a\\ b"],
+    ];
+    for seq in sequences {
+        overlay.clear_query();
+        assert_files_parity(&overlay, "reset");
+        for part in *seq {
+            for ch in part.chars() {
+                overlay.insert_char(ch);
+                assert_files_parity(&overlay, &format!("op type {ch:?}"));
+            }
+        }
+        while overlay.backspace() {
+            assert_files_parity(&overlay, "op backspace");
+        }
+    }
+}
+
+#[test]
+fn files_unicode_normalization_case_and_highlights_match_reference() {
+    let entries = files(&[
+        "café/mod.rs",
+        "cafe\u{301}/mod.rs",
+        "cafe/mod.rs",
+        "über/src/lib.rs",
+        "ÜBER/src/lib.rs",
+        "uber/src/lib.rs",
+        "src/日本語/view.rs",
+        "src/🎉/test.rs",
+        "src/naïve/file.rs",
+        "src/naive/file.rs",
+        "src/bad\u{0085}ctrl.rs",
+        "src/bad\nline.rs",
+    ]);
+    let mut overlay = OverlayState::files(Generation(1), None);
+    overlay.append_files(entries, true, false);
+    assert_files_parity(&overlay, "unicode empty");
+
+    // C1 control character (U+0085) and ASCII newline must both flatten to spaces.
+    let view = overlay.to_view(20);
+    assert!(view.rows.iter().any(|r| r.primary == "src/bad ctrl.rs"));
+    assert!(view.rows.iter().any(|r| r.primary == "src/bad line.rs"));
+
+    for query in [
+        "cafe mod",
+        "café mod",
+        "uber",
+        "UBER",
+        "Über",
+        "日本",
+        "🎉",
+        "src !café",
+        "src !cafe",
+        "naive",
+        "naïve",
+    ] {
+        overlay.clear_query();
+        for ch in query.chars() {
+            overlay.insert_char(ch);
+            assert_files_parity(&overlay, &format!("unicode {query:?}"));
+        }
+        while overlay.backspace() {
+            assert_files_parity(&overlay, &format!("unicode bs {query:?}"));
+        }
+    }
+}
+
+#[test]
+fn files_async_streaming_selection_marks_duplicates_and_clone_parity() {
+    let seed = file_seed("vim src/mo", 10).unwrap();
+    let mut overlay = OverlayState::files(Generation(9), Some(&seed));
+    assert_eq!(overlay.query(), "mo");
+    assert_files_parity(&overlay, "pre-seed empty");
+
+    let all = parity_repo_paths(400);
+    let (batch1, rest) = all.split_at(120);
+    let (batch2, batch3) = rest.split_at(140);
+
+    overlay.append_files(batch1.to_vec(), false, false);
+    assert_files_parity(&overlay, "batch1");
+    overlay.select_next(8);
+    overlay.select_next(8);
+    let marked_path = overlay.selected_key().unwrap().to_owned();
+    assert!(overlay.toggle_mark(8));
+    assert!(overlay.marked().contains(marked_path.as_str()));
+    let tracked = overlay.selected_key().unwrap().to_owned();
+
+    // Empty batch preserves exact state and anchor behavior.
+    overlay.append_files(Vec::new(), false, false);
+    assert_files_parity(&overlay, "empty batch");
+
+    // Duplicate paths and better matches streamed while query and selection are active.
+    let mut with_dups = batch2.to_vec();
+    with_dups.push(file("mo.rs"));
+    with_dups.push(file("mo.rs"));
+    overlay.append_files(with_dups, false, true);
+    assert_files_parity(&overlay, "batch2+dups");
+    assert_eq!(overlay.selected_key(), Some(tracked.as_str()));
+    assert!(overlay.is_truncated());
+
+    // Clone mid-session; both copies must stay equal and match the reference oracle.
+    let mut cloned = overlay.clone();
+    assert_eq!(overlay, cloned);
+    for target in [&mut overlay, &mut cloned] {
+        target.insert_char('d');
+        target.append_files(batch3.to_vec(), true, false);
+        target.insert_str(" rs");
+        target.backspace();
+        assert_files_parity(target, "post-clone stream");
+    }
+    assert_eq!(overlay, cloned);
+
+    // Reaching the same query via direct entry vs refine+backspace must compare equal.
+    let mut direct = OverlayState::files(Generation(9), Some(&seed));
+    direct.insert_str("d r");
+    direct.append_files(overlay.file_entries().to_vec(), true, true);
+    assert_eq!(direct.visible_indices(), overlay.visible_indices());
+    assert_eq!(direct.query(), overlay.query());
+}
+
+#[test]
+fn files_seeded_differential_parity_with_reference_matcher() {
+    const NAMES: &[&str] = &[
+        "src/", "lib", "mod.rs", "Mod.rs", "é", "café", "-x", "a b", "日本", "view.rs",
+    ];
+    const QUERY_PARTS: &[&str] = &["s", "r", "M", " ", "!m", "^s", "$", "é", "'mo", "mod", "rs"];
+
+    for seed in 1..=16_u64 {
+        let mut rng = Lcg(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut overlay = OverlayState::files(Generation(seed), None);
+        for step in 0..150_usize {
+            let pick = |rng: &mut Lcg, n: usize| {
+                usize::try_from(rng.below(u64::try_from(n).unwrap())).unwrap()
+            };
+            match rng.below(9) {
+                0 => {
+                    let count = pick(&mut rng, 5);
+                    let batch: Vec<FileEntry> = (0..count)
+                        .map(|i| {
+                            let a = NAMES[pick(&mut rng, NAMES.len())];
+                            let b = NAMES[pick(&mut rng, NAMES.len())];
+                            file(&format!("{a}{b}{step}_{i}"))
+                        })
+                        .collect();
+                    overlay.append_files(batch, false, false);
+                }
+                1 => overlay.insert_str(QUERY_PARTS[pick(&mut rng, QUERY_PARTS.len())]),
+                2 => {
+                    let ch = QUERY_PARTS[pick(&mut rng, QUERY_PARTS.len())]
+                        .chars()
+                        .next()
+                        .unwrap();
+                    overlay.insert_char(ch);
+                }
+                3 => {
+                    overlay.backspace();
+                }
+                4 => {
+                    overlay.clear_query();
+                }
+                5 => overlay.select_next(5),
+                6 => overlay.select_prev(5),
+                7 => {
+                    overlay.toggle_mark(5);
+                }
+                _ => {
+                    overlay = overlay.clone();
+                }
+            }
+            assert_files_parity(&overlay, &format!("seed={seed} step={step}"));
+        }
+    }
+}

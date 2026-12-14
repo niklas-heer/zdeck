@@ -15,6 +15,7 @@
 //! list. Until then the selection stays pinned to the best match at the top.
 
 pub mod directories;
+mod file_index;
 mod filter;
 mod history_query;
 pub mod matcher;
@@ -392,6 +393,7 @@ pub struct OverlayState {
     /// Current directory, never offered as a jump target.
     directory_cwd: String,
     files: Vec<FileEntry>,
+    file_index: file_index::FileIndex,
     themes: Vec<(String, String)>,
     /// Tokens from the last command's output, in source order.
     output: Vec<OutputToken>,
@@ -450,6 +452,7 @@ impl OverlayState {
             recent_directories: 0,
             directory_cwd: String::new(),
             files: Vec::new(),
+            file_index: file_index::FileIndex::new(),
             themes: Vec::new(),
             output: Vec::new(),
             tasks: Vec::new(),
@@ -1069,10 +1072,22 @@ impl OverlayState {
     /// `done` stops the loading indicator; `truncated` latches once any batch reports it.
     pub fn append_files(&mut self, entries: Vec<FileEntry>, done: bool, truncated: bool) {
         let anchor = self.anchor();
+        let old_len = self.files.len();
         self.files.extend(entries);
         self.loading = !done;
         self.truncated |= truncated;
-        self.refresh_from(anchor);
+        if self.kind == OverlayKind::Files {
+            let query = if self.page == Some(crate::WorkspacePage::Ask) {
+                ""
+            } else {
+                self.query.as_str()
+            };
+            self.file_index
+                .on_files_appended(&self.files, old_len, query, &mut self.visible);
+            self.apply_anchor_and_clamp(anchor);
+        } else {
+            self.refresh_from(anchor);
+        }
     }
 
     /// Toggles the mark on the selected file or token and moves the selection down
@@ -1411,7 +1426,21 @@ impl OverlayState {
 
     /// Re-ranks the rows, then moves the selection onto `anchor` when it is still visible.
     fn refresh_from(&mut self, anchor: Option<String>) {
-        self.visible = self.ranked();
+        if self.kind == OverlayKind::Files {
+            let query = if self.page == Some(crate::WorkspacePage::Ask) {
+                ""
+            } else {
+                self.query.as_str()
+            };
+            self.file_index
+                .refilter(&self.files, query, &mut self.visible);
+        } else {
+            self.visible = self.ranked();
+        }
+        self.apply_anchor_and_clamp(anchor);
+    }
+
+    fn apply_anchor_and_clamp(&mut self, anchor: Option<String>) {
         if let Some(position) = anchor.and_then(|anchor| {
             self.visible
                 .iter()

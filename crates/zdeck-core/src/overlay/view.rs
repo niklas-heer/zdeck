@@ -357,6 +357,9 @@ fn format_duration(ms: u64) -> String {
 
 /// Replaces control characters, such as newlines in multi-line commands, with spaces.
 pub(super) fn single_line(text: &str) -> String {
+    if text.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return text.to_owned();
+    }
     text.chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect()
