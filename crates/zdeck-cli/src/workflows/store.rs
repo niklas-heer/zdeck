@@ -69,6 +69,13 @@ impl Saved {
     pub fn session(&self, name: &str) -> Option<&SavedSession> {
         self.sessions.iter().find(|session| session.name == name)
     }
+
+    /// Finds a session by name for editing.
+    pub fn session_mut(&mut self, name: &str) -> Option<&mut SavedSession> {
+        self.sessions
+            .iter_mut()
+            .find(|session| session.name == name)
+    }
 }
 
 /// The state directory from the environment, shared with local history.

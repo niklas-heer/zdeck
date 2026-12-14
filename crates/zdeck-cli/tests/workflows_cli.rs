@@ -159,3 +159,196 @@ fn session_save_show_and_forget() {
             .success()
     );
 }
+
+fn zdeck_with_input(state: &Path, cwd: &Path, args: &[&str], input: &str) -> Output {
+    use std::io::Write as _;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zdeck"))
+        .args(args)
+        .current_dir(cwd)
+        .env("XDG_STATE_HOME", state)
+        .env("XDG_CONFIG_HOME", state.join("config"))
+        .env("HOME", state)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn zdeck binary");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .expect("write input");
+    child.wait_with_output().expect("wait for zdeck")
+}
+
+fn save_restart(state: &Path) {
+    ok(&zdeck(
+        state,
+        state,
+        &[
+            "workflow",
+            "save",
+            "restart",
+            "kubectl -n {ns} rollout restart deploy/{app}",
+            "--param",
+            "ns=prod",
+            "--param",
+            "app",
+        ],
+    ));
+}
+
+#[test]
+fn fill_prompts_and_prints_without_saving_values() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state = tmp.path();
+    save_restart(state);
+    let before = std::fs::read(state.join("zdeck").join("workflows.json")).expect("read");
+
+    let out = zdeck_with_input(
+        state,
+        state,
+        &["workflow", "fill", "restart"],
+        "\nweb; rm -rf ~\n",
+    );
+    assert_eq!(
+        ok(&out),
+        "kubectl -n prod rollout restart deploy/'web; rm -rf ~'\n",
+        "only the command reaches stdout"
+    );
+    let prompts = String::from_utf8_lossy(&out.stderr);
+    assert!(prompts.contains("ns (default prod): "), "{prompts}");
+    assert!(prompts.contains("nothing has run"), "{prompts}");
+    let after = std::fs::read(state.join("zdeck").join("workflows.json")).expect("read");
+    assert_eq!(before, after, "typed values are never saved");
+
+    let cancelled = zdeck_with_input(state, state, &["workflow", "fill", "restart"], "dev\n");
+    assert!(!cancelled.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&cancelled.stdout),
+        "",
+        "cancel prints no command"
+    );
+    assert!(String::from_utf8_lossy(&cancelled.stderr).contains("cancelled"));
+
+    let secret = zdeck_with_input(
+        state,
+        state,
+        &["workflow", "fill", "restart", "-p", "ns=dev"],
+        "ghp_abcdefghijklmnopqrstuvwxyz0123\nghp_abcdefghijklmnopqrstuvwxyz0123\nghp_abcdefghijklmnopqrstuvwxyz0123\n",
+    );
+    assert!(!secret.status.success());
+    assert_eq!(String::from_utf8_lossy(&secret.stdout), "");
+
+    let native = zdeck_with_input(
+        state,
+        state,
+        &["workflow", "fill", "restart", "--shell", "--", "--native"],
+        "",
+    );
+    assert_eq!(
+        native.status.code(),
+        Some(2),
+        "a draft needs the zdeck editor"
+    );
+    assert!(
+        !String::from_utf8_lossy(&native.stderr).contains("Fill in"),
+        "bad options fail before the form asks anything"
+    );
+}
+
+#[test]
+fn project_pins_notes_and_last_session() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state = tmp.path();
+    let api = state.join("api");
+    let web = state.join("web");
+    std::fs::create_dir(&api).expect("mkdir");
+    std::fs::create_dir(&web).expect("mkdir");
+    ok(&zdeck(
+        state,
+        &api,
+        &["session", "save", "api", "--draft", "cargo test"],
+    ));
+    ok(&zdeck(state, &web, &["session", "save", "web"]));
+
+    ok(&zdeck(
+        state,
+        &api,
+        &["session", "pin", ".", "cargo nextest run"],
+    ));
+    ok(&zdeck(
+        state,
+        &api,
+        &["session", "note", ".", "retry flag is flaky"],
+    ));
+    let dup = zdeck(state, &api, &["session", "pin", "api", "cargo nextest run"]);
+    assert!(!dup.status.success(), "no duplicate pins");
+    let secret = zdeck(
+        state,
+        &api,
+        &[
+            "session",
+            "pin",
+            "api",
+            "curl https://me:hunter2@example.com/",
+        ],
+    );
+    assert!(!secret.status.success());
+
+    let last = ok(&zdeck(state, state, &["session", "show", "-", "--json"]));
+    let json: serde_json::Value = serde_json::from_str(&last).expect("json");
+    assert_eq!(json["name"], "api", "pinning marks the session used");
+    assert_eq!(json["pinned"][0], "cargo nextest run");
+    assert_eq!(json["notes"][0], "retry flag is flaky");
+
+    ok(&zdeck(
+        state,
+        state,
+        &["session", "save", "api", "--dir", "api", "--force"],
+    ));
+    let replaced = ok(&zdeck(state, state, &["session", "show", "api", "--json"]));
+    let json: serde_json::Value = serde_json::from_str(&replaced).expect("json");
+    assert!(json.get("draft").is_none(), "--force replaces the draft");
+    assert_eq!(
+        json["pinned"][0], "cargo nextest run",
+        "pins survive --force"
+    );
+
+    ok(&zdeck(
+        state,
+        state,
+        &[
+            "session",
+            "update",
+            "web",
+            "--draft",
+            "npm test",
+            "--context",
+            "css",
+        ],
+    ));
+    let listed = ok(&zdeck(state, &web, &["session", "list"]));
+    assert!(
+        listed.lines().any(|line| line.starts_with(". web  ")),
+        "{listed}"
+    );
+    assert!(listed.contains("api  "), "{listed}");
+
+    ok(&zdeck(state, state, &["session", "unpin", "api", "1"]));
+    ok(&zdeck(
+        state,
+        state,
+        &["session", "unnote", "api", "retry flag is flaky"],
+    ));
+    let shown = ok(&zdeck(state, state, &["session", "show", "api", "--json"]));
+    let json: serde_json::Value = serde_json::from_str(&shown).expect("json");
+    assert!(
+        json.get("pinned").is_none() && json.get("notes").is_none(),
+        "{shown}"
+    );
+
+    let nowhere = zdeck(state, state, &["session", "show", "."]);
+    assert!(!nowhere.status.success(), "no session for the state dir");
+}

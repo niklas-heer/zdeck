@@ -1,11 +1,14 @@
 //! Saved named workflows and explicit project sessions.
 //!
-//! `zdeck workflow ...` keeps command templates with safely quoted parameters.
-//! `zdeck session ...` keeps a directory, an editor draft, an optional context
-//! label and filtered recent commands. Nothing saved here ever runs on its
-//! own: [`saved_actions`] offers the commands to the F4 picker for review, and
-//! `zdeck session resume` only places the draft in the editor.
+//! `zdeck workflow ...` keeps command templates with safely quoted parameters,
+//! and `zdeck workflow fill` asks for them in a small form.
+//! `zdeck session ...` keeps a project directory, an editor draft, an optional
+//! context label, filtered recent commands, pinned commands and notes. Nothing
+//! saved here ever runs on its own: [`saved_actions`] offers the commands to
+//! the F4 picker for review, and `zdeck session resume` and
+//! `zdeck workflow fill --shell` only place a draft in the editor.
 
+pub mod fill;
 pub mod model;
 pub mod store;
 
@@ -17,7 +20,7 @@ use std::process::ExitCode;
 use zdeck_core::ProjectTask;
 use zdeck_core::output::quote_literal_word;
 
-use model::{MAX_RECENT, Param, SavedSession, Workflow};
+use model::{MAX_NOTES, MAX_PINNED, MAX_RECENT, Param, SavedSession, Workflow};
 use store::Saved;
 
 /// Most F4 actions offered from saved workflows and sessions.
@@ -47,6 +50,15 @@ pub enum WorkflowCommand {
     },
     /// Delete a workflow.
     Forget { name: String },
+    /// Ask for parameters, then print the command or start a deck with it as
+    /// a draft. Never runs it.
+    Fill {
+        name: String,
+        /// Values given with `--param`; these are not asked again.
+        values: Vec<(String, String)>,
+        /// `Some(session options)` starts a new zdeck with the draft.
+        shell: Option<Vec<String>>,
+    },
 }
 
 /// Where a saved workflow applies.
@@ -79,12 +91,41 @@ pub enum SessionCommand {
     /// Delete a session.
     Forget { name: String },
     /// Start zdeck in the saved directory with the draft in the editor.
+    /// `name` may be [`LAST`] or [`HERE`].
     Resume {
         name: String,
         /// Remaining session options, parsed like `zdeck [options]`.
         args: Vec<String>,
     },
+    /// Change some fields of a session, keeping pins and notes.
+    Update {
+        name: String,
+        dir: Option<PathBuf>,
+        /// New draft, if any.
+        draft: Option<String>,
+        /// Remove the draft (`--no-draft`).
+        clear_draft: bool,
+        /// New context label, if any.
+        context: Option<String>,
+        /// Remove the context label (`--no-context`).
+        clear_context: bool,
+        /// Refresh recent commands with this many.
+        recent: Option<usize>,
+    },
+    /// Pin a command to a session.
+    Pin { name: String, command: String },
+    /// Remove a pinned command by 1-based number or exact text.
+    Unpin { name: String, which: String },
+    /// Add a note to a session.
+    Note { name: String, text: String },
+    /// Remove a note by 1-based number or exact text.
+    Unnote { name: String, which: String },
 }
+
+/// Session name meaning "the most recently used session".
+pub const LAST: &str = "-";
+/// Session name meaning "the session saved for the current directory".
+pub const HERE: &str = ".";
 
 fn take_value<'a>(
     flag: &str,
@@ -114,6 +155,37 @@ fn need_name<'a>(what: &str, rest: &mut impl Iterator<Item = &'a str>) -> Result
     let name = rest.next().ok_or_else(|| format!("{what} needs a name"))?;
     model::check_name(name)?;
     Ok(name.to_owned())
+}
+
+/// A session name, or `-`/`--last` for the last used one, or `.` for the one
+/// saved for the current directory. Saved names never start with `-` or `.`.
+fn need_session<'a>(
+    what: &str,
+    rest: &mut impl Iterator<Item = &'a str>,
+) -> Result<String, String> {
+    let name = rest.next().ok_or_else(|| {
+        format!("{what} needs a name, '-' for the last session or '.' for this directory")
+    })?;
+    match name {
+        LAST | "--last" => Ok(LAST.to_owned()),
+        HERE => Ok(HERE.to_owned()),
+        _ => model::check_name(name).map(|()| name.to_owned()),
+    }
+}
+
+fn need_text<'a>(what: &str, rest: &mut impl Iterator<Item = &'a str>) -> Result<String, String> {
+    let text = rest
+        .next()
+        .ok_or_else(|| format!("{what} needs one quoted argument"))?;
+    no_more(rest)?;
+    Ok(text.to_owned())
+}
+
+fn parse_recent(raw: &str) -> Result<usize, String> {
+    raw.parse::<usize>()
+        .ok()
+        .filter(|n| *n <= MAX_RECENT)
+        .ok_or_else(|| format!("--recent expects 0 to {MAX_RECENT}, got '{raw}'"))
 }
 
 fn only_json<'a>(what: &str, rest: impl Iterator<Item = &'a str>) -> Result<bool, String> {
@@ -170,10 +242,39 @@ pub fn parse_workflow<'a>(
             no_more(rest)?;
             Ok(WorkflowCommand::Forget { name })
         }
+        Some("fill") => parse_workflow_fill(rest),
         Some(other) => Err(format!(
-            "unknown workflow subcommand '{other}' (expected list, show, save, set or forget)"
+            "unknown workflow subcommand '{other}' (expected list, show, fill, save, set or forget)"
         )),
     }
+}
+
+fn parse_workflow_fill<'a>(
+    mut rest: impl Iterator<Item = &'a str>,
+) -> Result<WorkflowCommand, String> {
+    let name = need_name("workflow fill", &mut rest)?;
+    let mut values = Vec::new();
+    let mut shell: Option<Vec<String>> = None;
+    while let Some(arg) = rest.next() {
+        let (flag, inline) = split_flag(arg);
+        match flag {
+            "--print" if inline.is_none() => shell = None,
+            "--shell" if inline.is_none() => shell = Some(Vec::new()),
+            "--param" | "-p" => values.push(key_value(take_value(flag, inline, &mut rest)?)?),
+            "--" if inline.is_none() => {
+                let Some(args) = shell.as_mut() else {
+                    return Err("session options after -- need --shell".to_owned());
+                };
+                args.extend(rest.by_ref().map(str::to_owned));
+            }
+            _ => return Err(format!("unknown workflow fill argument '{arg}'")),
+        }
+    }
+    Ok(WorkflowCommand::Fill {
+        name,
+        values,
+        shell,
+    })
 }
 
 fn parse_workflow_save<'a>(
@@ -254,7 +355,7 @@ pub fn parse_session<'a>(
             json: only_json("session list", rest)?,
         }),
         Some("show") => {
-            let name = need_name("session show", &mut rest)?;
+            let name = need_session("session show", &mut rest)?;
             Ok(SessionCommand::Show {
                 name,
                 json: only_json("session show", rest)?,
@@ -266,7 +367,7 @@ pub fn parse_session<'a>(
             Ok(SessionCommand::Forget { name })
         }
         Some("resume") => {
-            let name = need_name("session resume", &mut rest)?;
+            let name = need_session("session resume", &mut rest)?;
             Ok(SessionCommand::Resume {
                 name,
                 args: rest.map(str::to_owned).collect(),
@@ -286,16 +387,7 @@ pub fn parse_session<'a>(
                     "--dir" => dir = Some(PathBuf::from(take_value(flag, inline, &mut rest)?)),
                     "--draft" => draft = Some(take_value(flag, inline, &mut rest)?.to_owned()),
                     "--context" => context = Some(take_value(flag, inline, &mut rest)?.to_owned()),
-                    "--recent" => {
-                        let raw = take_value(flag, inline, &mut rest)?;
-                        recent = raw
-                            .parse::<usize>()
-                            .ok()
-                            .filter(|n| *n <= MAX_RECENT)
-                            .ok_or_else(|| {
-                                format!("--recent expects 0 to {MAX_RECENT}, got '{raw}'")
-                            })?;
-                    }
+                    "--recent" => recent = parse_recent(take_value(flag, inline, &mut rest)?)?,
                     _ => return Err(format!("unknown session save argument '{arg}'")),
                 }
             }
@@ -308,10 +400,81 @@ pub fn parse_session<'a>(
                 force,
             })
         }
+        Some("update") => parse_session_update(rest),
+        Some("pin") => {
+            let name = need_session("session pin", &mut rest)?;
+            let command = need_text("session pin", &mut rest)?;
+            model::check_pin(&command)?;
+            Ok(SessionCommand::Pin { name, command })
+        }
+        Some("unpin") => {
+            let name = need_session("session unpin", &mut rest)?;
+            let which = need_text("session unpin", &mut rest)?;
+            Ok(SessionCommand::Unpin { name, which })
+        }
+        Some("note") => {
+            let name = need_session("session note", &mut rest)?;
+            let text = need_text("session note", &mut rest)?;
+            model::check_note(&text)?;
+            Ok(SessionCommand::Note { name, text })
+        }
+        Some("unnote") => {
+            let name = need_session("session unnote", &mut rest)?;
+            let which = need_text("session unnote", &mut rest)?;
+            Ok(SessionCommand::Unnote { name, which })
+        }
         Some(other) => Err(format!(
-            "unknown session subcommand '{other}' (expected list, show, save, forget or resume)"
+            "unknown session subcommand '{other}' (expected list, show, save, update, pin, unpin, note, unnote, forget or resume)"
         )),
     }
+}
+
+fn parse_session_update<'a>(
+    mut rest: impl Iterator<Item = &'a str>,
+) -> Result<SessionCommand, String> {
+    let name = need_session("session update", &mut rest)?;
+    let mut dir = None;
+    let mut draft = None;
+    let mut clear_draft = false;
+    let mut context = None;
+    let mut clear_context = false;
+    let mut recent = None;
+    while let Some(arg) = rest.next() {
+        let (flag, inline) = split_flag(arg);
+        match flag {
+            "--dir" => dir = Some(PathBuf::from(take_value(flag, inline, &mut rest)?)),
+            "--draft" => draft = Some(take_value(flag, inline, &mut rest)?.to_owned()),
+            "--no-draft" if inline.is_none() => clear_draft = true,
+            "--context" => context = Some(take_value(flag, inline, &mut rest)?.to_owned()),
+            "--no-context" if inline.is_none() => clear_context = true,
+            "--recent" => recent = Some(parse_recent(take_value(flag, inline, &mut rest)?)?),
+            _ => return Err(format!("unknown session update argument '{arg}'")),
+        }
+    }
+    if (draft.is_some() && clear_draft) || (context.is_some() && clear_context) {
+        return Err("give a new value or remove it, not both".to_owned());
+    }
+    if dir.is_none()
+        && draft.is_none()
+        && !clear_draft
+        && context.is_none()
+        && !clear_context
+        && recent.is_none()
+    {
+        return Err(
+            "session update needs --dir, --draft, --no-draft, --context, --no-context or --recent"
+                .to_owned(),
+        );
+    }
+    Ok(SessionCommand::Update {
+        name,
+        dir,
+        draft,
+        clear_draft,
+        context,
+        clear_context,
+        recent,
+    })
 }
 
 fn no_more<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<(), String> {
@@ -372,7 +535,55 @@ fn to_json(value: &impl serde::Serialize) -> io::Result<String> {
 
 /// Runs a `zdeck workflow` command.
 pub fn run_workflow(command: WorkflowCommand) -> ExitCode {
-    report(workflow_output(command))
+    match command {
+        WorkflowCommand::Fill {
+            name,
+            values,
+            shell,
+        } => run_fill(&name, &values, shell.is_some()),
+        other => report(workflow_output(other)),
+    }
+}
+
+/// Runs the fill form on stdin, prompting on stderr. `Ok(None)` means the
+/// user cancelled; a message was already printed. Never runs the command.
+///
+/// # Errors
+///
+/// Fails when the workflow is missing, a value is unsafe, or reading fails.
+pub fn prepare_fill(name: &str, values: &[(String, String)]) -> io::Result<Option<String>> {
+    let saved = load_saved()?;
+    let flow = saved
+        .workflow(name)
+        .ok_or_else(|| invalid(format!("no workflow named '{name}'")))?;
+    let filled = fill::run_form(flow, values, &mut io::stdin().lock(), &mut io::stderr())?;
+    match filled {
+        fill::Filled::Draft(draft) => Ok(Some(draft)),
+        fill::Filled::Cancelled => {
+            eprintln!("zdeck: cancelled; nothing was printed or run.");
+            Ok(None)
+        }
+    }
+}
+
+/// Prints the filled command to stdout for review. `--shell` is started by
+/// `main`, which owns session option parsing.
+fn run_fill(name: &str, values: &[(String, String)], shell: bool) -> ExitCode {
+    if shell {
+        eprintln!("zdeck: workflow fill --shell is not available in this build; use --print");
+        return ExitCode::from(2);
+    }
+    match prepare_fill(name, values) {
+        Ok(Some(draft)) => {
+            eprintln!("Review this command before you run it; nothing has run:");
+            crate::report::write(&format!("{draft}\n"))
+        }
+        Ok(None) => ExitCode::FAILURE,
+        Err(err) => {
+            eprintln!("zdeck: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn workflow_output(command: WorkflowCommand) -> io::Result<String> {
@@ -434,6 +645,7 @@ fn workflow_output(command: WorkflowCommand) -> io::Result<String> {
             })?;
             Ok(format!("Forgot workflow '{name}'.\n"))
         }
+        WorkflowCommand::Fill { .. } => Err(invalid("workflow fill reads a form".to_owned())),
     }
 }
 
@@ -536,26 +748,22 @@ fn session_output(command: SessionCommand) -> io::Result<String> {
                         .to_owned(),
                 );
             }
-            let mut out = String::new();
-            for session in &saved.sessions {
-                let _ = write!(out, "{}  {}", session.name, session.cwd);
-                if let Some(context) = &session.context {
-                    let _ = write!(out, "  ({context})");
-                }
-                out.push('\n');
-            }
-            Ok(out)
+            let (cwd, physical) = current_dirs();
+            Ok(list_sessions(&saved, cwd.as_deref(), physical.as_deref()))
         }
         SessionCommand::Show { name, json } => {
             let saved = load_saved()?;
-            let session = saved
-                .session(&name)
-                .ok_or_else(|| invalid(format!("no session named '{name}'")))?;
+            let session = find_session(&saved, &name)?;
             if json {
                 return to_json(session);
             }
-            Ok(describe_session(session))
+            Ok(format!("{}\n{}", session.name, describe_session(session)))
         }
+        command @ SessionCommand::Update { .. } => update_output(command),
+        command @ (SessionCommand::Pin { .. }
+        | SessionCommand::Unpin { .. }
+        | SessionCommand::Note { .. }
+        | SessionCommand::Unnote { .. }) => curate_output(command),
         SessionCommand::Save {
             name,
             dir,
@@ -565,13 +773,17 @@ fn session_output(command: SessionCommand) -> io::Result<String> {
             force,
         } => {
             let cwd = resolve_dir(dir.as_deref())?;
+            let now = now_secs();
             let session = SavedSession {
                 recent: recent_commands(&cwd, recent),
                 name: name.clone(),
                 cwd,
                 draft,
                 context,
-                saved_at: now_secs(),
+                saved_at: now,
+                pinned: Vec::new(),
+                notes: Vec::new(),
+                used_at: now,
             };
             session.validate().map_err(invalid)?;
             let summary = describe_session(&session);
@@ -598,6 +810,102 @@ fn session_output(command: SessionCommand) -> io::Result<String> {
     }
 }
 
+/// Changes some fields of a session, keeping pins and notes.
+fn update_output(command: SessionCommand) -> io::Result<String> {
+    let SessionCommand::Update {
+        name,
+        dir,
+        draft,
+        clear_draft,
+        context,
+        clear_context,
+        recent,
+    } = command
+    else {
+        return Err(invalid("not a session update".to_owned()));
+    };
+    let saved = load_saved()?;
+    let existing = find_session(&saved, &name)?;
+    let name = existing.name.clone();
+    let cwd = match dir {
+        Some(path) => resolve_dir(Some(&path))?,
+        None => existing.cwd.clone(),
+    };
+    let recent = recent.map(|count| recent_commands(&cwd, count));
+    let summary = store::update(&require_dir()?, |saved| {
+        let session = saved
+            .session_mut(&name)
+            .ok_or_else(|| format!("no session named '{name}'"))?;
+        let mut updated = session.clone();
+        updated.cwd = cwd;
+        if clear_draft || draft.is_some() {
+            updated.draft = draft;
+        }
+        if clear_context || context.is_some() {
+            updated.context = context;
+        }
+        if let Some(recent) = recent {
+            updated.recent = recent;
+        }
+        updated.used_at = now_secs();
+        updated.validate()?;
+        let summary = describe_session(&updated);
+        *session = updated;
+        Ok(summary)
+    })?;
+    Ok(format!("Updated session '{name}'.\n{summary}"))
+}
+
+/// Pins, unpins, notes and unnotes.
+fn curate_output(command: SessionCommand) -> io::Result<String> {
+    match command {
+        SessionCommand::Pin { name, command } => {
+            let name = edit_session(&name, |session| {
+                if session.pinned.contains(&command) {
+                    return Err("that command is already pinned".to_owned());
+                }
+                if session.pinned.len() >= MAX_PINNED {
+                    return Err(format!(
+                        "already {MAX_PINNED} pinned commands; unpin one first"
+                    ));
+                }
+                session.pinned.push(command.clone());
+                Ok(())
+            })?;
+            Ok(format!(
+                "Pinned to '{name}'. F4 offers it in that directory:\n  {command}\n"
+            ))
+        }
+        SessionCommand::Unpin { name, which } => {
+            let mut removed = String::new();
+            let name = edit_session(&name, |session| {
+                removed = remove_entry(&mut session.pinned, &which, "pinned command")?;
+                Ok(())
+            })?;
+            Ok(format!("Unpinned from '{name}':\n  {removed}\n"))
+        }
+        SessionCommand::Note { name, text } => {
+            let name = edit_session(&name, |session| {
+                if session.notes.len() >= MAX_NOTES {
+                    return Err(format!("already {MAX_NOTES} notes; remove one first"));
+                }
+                session.notes.push(text.clone());
+                Ok(())
+            })?;
+            Ok(format!("Added a note to '{name}'.\n"))
+        }
+        SessionCommand::Unnote { name, which } => {
+            let mut removed = String::new();
+            let name = edit_session(&name, |session| {
+                removed = remove_entry(&mut session.notes, &which, "note")?;
+                Ok(())
+            })?;
+            Ok(format!("Removed a note from '{name}':\n  {removed}\n"))
+        }
+        _ => Err(invalid("not a pin or note change".to_owned())),
+    }
+}
+
 fn describe_session(session: &SavedSession) -> String {
     let mut out = format!("  directory  {}\n", session.cwd);
     if let Some(context) = &session.context {
@@ -610,11 +918,143 @@ fn describe_session(session: &SavedSession) -> String {
             draft.replace('\n', "\n             ")
         );
     }
+    let numbered = |out: &mut String, label: &str, items: &[String]| {
+        for (index, item) in items.iter().enumerate() {
+            let label = if index == 0 { label } else { "" };
+            let _ = writeln!(out, "  {label:<10} {}. {item}", index.saturating_add(1));
+        }
+    };
+    numbered(&mut out, "pinned", &session.pinned);
+    numbered(&mut out, "notes", &session.notes);
     for (index, command) in session.recent.iter().enumerate() {
         let label = if index == 0 { "recent" } else { "" };
         let _ = writeln!(out, "  {label:<10} {command}");
     }
     out
+}
+
+/// Sessions, most recently used first, marking the last one and any saved
+/// for the current directory.
+fn list_sessions(saved: &Saved, cwd: Option<&str>, physical: Option<&str>) -> String {
+    let mut sessions: Vec<&SavedSession> = saved.sessions.iter().collect();
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.last_used()));
+    let mut out = String::new();
+    for (index, session) in sessions.iter().enumerate() {
+        let here = cwd == Some(session.cwd.as_str()) || physical == Some(session.cwd.as_str());
+        let mark = match (index, here) {
+            (_, true) => '.',
+            (0, false) => '-',
+            _ => ' ',
+        };
+        let _ = write!(out, "{mark} {}  {}", session.name, session.cwd);
+        if let Some(context) = &session.context {
+            let _ = write!(out, "  ({context})");
+        }
+        let mut extras = Vec::new();
+        if !session.pinned.is_empty() {
+            extras.push(format!("{} pinned", session.pinned.len()));
+        }
+        if !session.notes.is_empty() {
+            extras.push(format!("{} notes", session.notes.len()));
+        }
+        if !extras.is_empty() {
+            let _ = write!(out, "  [{}]", extras.join(", "));
+        }
+        out.push('\n');
+    }
+    out.push_str(
+        "Resume with: zdeck session resume NAME ('-' marks the last session, '.' this directory)\n",
+    );
+    out
+}
+
+/// The current directory as given and as a physical path.
+fn current_dirs() -> (Option<String>, Option<String>) {
+    let cwd = std::env::current_dir()
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok());
+    let physical = cwd
+        .as_deref()
+        .and_then(|cwd| Path::new(cwd).canonicalize().ok())
+        .and_then(|path| path.into_os_string().into_string().ok());
+    (cwd, physical)
+}
+
+/// Resolves a session name, [`LAST`] or [`HERE`].
+fn find_session<'a>(saved: &'a Saved, name: &str) -> io::Result<&'a SavedSession> {
+    let (cwd, physical) = if name == HERE {
+        current_dirs()
+    } else {
+        (None, None)
+    };
+    pick_session(saved, name, cwd.as_deref(), physical.as_deref()).map_err(invalid)
+}
+
+fn pick_session<'a>(
+    saved: &'a Saved,
+    name: &str,
+    cwd: Option<&str>,
+    physical: Option<&str>,
+) -> Result<&'a SavedSession, String> {
+    match name {
+        LAST => saved
+            .sessions
+            .iter()
+            .rev()
+            .max_by_key(|session| session.last_used())
+            .ok_or_else(|| "no saved sessions yet".to_owned()),
+        HERE => {
+            let mut here = saved.sessions.iter().filter(|session| {
+                cwd == Some(session.cwd.as_str()) || physical == Some(session.cwd.as_str())
+            });
+            match (here.next(), here.next()) {
+                (Some(session), None) => Ok(session),
+                (Some(_), Some(_)) => {
+                    Err("several sessions use this directory; name one".to_owned())
+                }
+                (None, _) => Err(
+                    "no session saved for this directory; save one with: zdeck session save NAME"
+                        .to_owned(),
+                ),
+            }
+        }
+        _ => saved
+            .session(name)
+            .ok_or_else(|| format!("no session named '{name}'")),
+    }
+}
+
+/// Applies `change` to one session under the writer lock, re-validates it and
+/// marks it used. Returns the resolved name.
+fn edit_session(
+    name: &str,
+    change: impl FnOnce(&mut SavedSession) -> Result<(), String>,
+) -> io::Result<String> {
+    let resolved = find_session(&load_saved()?, name)?.name.clone();
+    store::update(&require_dir()?, |saved| {
+        let session = saved
+            .session_mut(&resolved)
+            .ok_or_else(|| format!("no session named '{resolved}'"))?;
+        let mut updated = session.clone();
+        change(&mut updated)?;
+        updated.used_at = now_secs();
+        updated.validate()?;
+        *session = updated;
+        Ok(())
+    })?;
+    Ok(resolved)
+}
+
+/// Removes an entry by 1-based number or exact text.
+fn remove_entry(items: &mut Vec<String>, which: &str, what: &str) -> Result<String, String> {
+    let index = which
+        .parse::<usize>()
+        .ok()
+        .and_then(|number| number.checked_sub(1))
+        .filter(|index| *index < items.len())
+        .or_else(|| items.iter().position(|item| item == which))
+        .ok_or_else(|| format!("no {what} '{}'", which.escape_default()))?;
+    Ok(items.remove(index))
 }
 
 fn upsert_session(saved: &mut Saved, session: SavedSession, force: bool) -> Result<(), String> {
@@ -629,7 +1069,14 @@ fn upsert_session(saved: &mut Saved, session: SavedSession, force: bool) -> Resu
                 session.name
             ));
         }
-        *existing = session;
+        // Replacing keeps what the user curated by hand.
+        let pinned = std::mem::take(&mut existing.pinned);
+        let notes = std::mem::take(&mut existing.notes);
+        *existing = SavedSession {
+            pinned,
+            notes,
+            ..session
+        };
         return Ok(());
     }
     if saved.sessions.len() >= model::MAX_SESSIONS {
@@ -706,9 +1153,8 @@ pub struct Resume {
 /// Fails when the session is missing or its directory is gone.
 pub fn prepare_resume(name: &str) -> io::Result<Resume> {
     let saved = load_saved()?;
-    let session = saved
-        .session(name)
-        .ok_or_else(|| invalid(format!("no session named '{name}'")))?;
+    let session = find_session(&saved, name)?;
+    let name = session.name.as_str();
     let cwd = PathBuf::from(&session.cwd);
     if !cwd.is_dir() {
         return Err(io::Error::new(
@@ -726,10 +1172,24 @@ pub fn prepare_resume(name: &str) -> io::Result<Resume> {
     if session.draft.is_some() {
         notice.push_str(". The draft is in the editor; nothing has run");
     }
-    if !session.recent.is_empty() {
-        notice.push_str(". Press F4 for its recent commands");
+    if !session.recent.is_empty() || !session.pinned.is_empty() {
+        notice.push_str(". Press F4 for its pinned and recent commands");
     }
     notice.push('.');
+    for note in &session.notes {
+        let _ = write!(notice, "\n  note: {note}");
+    }
+    // Remember this as the last session. Failing to record it never blocks
+    // the resume.
+    if let Some(dir) = store::default_dir() {
+        let resolved = session.name.clone();
+        let _ = store::update(&dir, |saved| {
+            if let Some(entry) = saved.session_mut(&resolved) {
+                entry.used_at = now_secs();
+            }
+            Ok(())
+        });
+    }
     Ok(Resume {
         cwd,
         draft: session.draft.clone(),
@@ -773,37 +1233,61 @@ fn actions_for(saved: &Saved, cwd: &str, physical: Option<&str>) -> Vec<ProjectT
     for flow in &saved.workflows {
         let applies = flow.applies_in(cwd) || physical.is_some_and(|path| flow.applies_in(path));
         if let (true, Ok(command)) = (applies, flow.render(&[])) {
+            let badge = format!("workflow {}", flow.name);
+            push(badge.clone(), command, flow.description.clone());
+            // The form only prints the command; it never starts a second deck.
+            if !flow.params.is_empty()
+                && let Some(name) = quote_literal_word(&flow.name)
+            {
+                push(
+                    badge,
+                    format!("zdeck workflow fill {name}"),
+                    Some("fill in parameters, then print the command".to_owned()),
+                );
+            }
+        }
+    }
+    let mut sessions: Vec<&SavedSession> = saved.sessions.iter().collect();
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.last_used()));
+    let last = sessions.first().map(|session| session.name.clone());
+    for session in sessions.iter().filter(|session| here(&session.cwd)) {
+        let badge = format!("session {}", session.name);
+        if let Some(draft) = &session.draft {
+            let label = session.context.as_ref().map_or_else(
+                || "saved draft".to_owned(),
+                |context| format!("saved draft: {context}"),
+            );
+            push(badge.clone(), draft.clone(), Some(label));
+        }
+        for command in &session.pinned {
+            push(badge.clone(), command.clone(), Some("pinned".to_owned()));
+        }
+        for command in &session.recent {
             push(
-                format!("workflow {}", flow.name),
-                command,
-                flow.description.clone(),
+                badge.clone(),
+                command.clone(),
+                Some("recent in this session".to_owned()),
             );
         }
     }
-    for session in &saved.sessions {
-        let badge = format!("session {}", session.name);
-        if here(&session.cwd) {
-            if let Some(draft) = &session.draft {
-                let label = session.context.as_ref().map_or_else(
-                    || "saved draft".to_owned(),
-                    |context| format!("saved draft: {context}"),
-                );
-                push(badge.clone(), draft.clone(), Some(label));
-            }
-            for command in &session.recent {
-                push(
-                    badge.clone(),
-                    command.clone(),
-                    Some("recent in this session".to_owned()),
-                );
-            }
-        } else if let Some(dir) = quote_literal_word(&session.cwd) {
-            let label = session.context.as_ref().map_or_else(
-                || "go to this session's directory".to_owned(),
-                |context| format!("go to session: {context}"),
-            );
-            push(badge, format!("cd -- {dir}"), Some(label));
-        }
+    for session in sessions.iter().filter(|session| !here(&session.cwd)) {
+        let Some(dir) = quote_literal_word(&session.cwd) else {
+            continue;
+        };
+        let what = if last.as_deref() == Some(session.name.as_str()) {
+            "go to last session"
+        } else {
+            "go to session"
+        };
+        let label = session
+            .context
+            .as_ref()
+            .map_or_else(|| what.to_owned(), |context| format!("{what}: {context}"));
+        push(
+            format!("session {}", session.name),
+            format!("cd -- {dir}"),
+            Some(label),
+        );
     }
     actions
 }
@@ -1001,6 +1485,9 @@ mod tests {
             context: Some("login bug".into()),
             recent: vec!["git status".into(), "cargo run".into()],
             saved_at: 0,
+            pinned: vec!["cargo nextest run".into()],
+            notes: vec!["check the retry flag".into()],
+            used_at: 5,
         });
         saved.sessions.push(SavedSession {
             name: "far".into(),
@@ -1009,6 +1496,20 @@ mod tests {
             context: None,
             recent: Vec::new(),
             saved_at: 0,
+            pinned: Vec::new(),
+            notes: Vec::new(),
+            used_at: 0,
+        });
+        saved.sessions.push(SavedSession {
+            name: "recent".into(),
+            cwd: "/src/api".into(),
+            draft: None,
+            context: Some("auth".into()),
+            recent: Vec::new(),
+            saved_at: 9,
+            pinned: Vec::new(),
+            notes: Vec::new(),
+            used_at: 0,
         });
         saved
     }
@@ -1021,12 +1522,24 @@ mod tests {
             commands,
             [
                 "make all",
+                "zdeck workflow fill global",
                 "cargo run",
+                "cd -- /src/api",
                 "cd -- /src/app",
                 "cd -- '/src/my web'"
-            ]
+            ],
+            "other sessions come most recently used first"
         );
-        assert!(actions.iter().all(|task| !task.command.contains("zdeck")));
+        assert!(
+            actions.iter().all(|task| !task.command.starts_with("zdeck")
+                || task.command.starts_with("zdeck workflow fill ")
+                    && !task.command.contains("--shell")),
+            "F4 never starts a second deck"
+        );
+        assert_eq!(
+            actions.get(3).and_then(|task| task.description.as_deref()),
+            Some("go to last session: auth")
+        );
 
         let here = actions_for(&sample(), "/elsewhere", Some("/src/app"));
         let commands: Vec<&str> = here.iter().map(|task| task.command.as_str()).collect();
@@ -1034,16 +1547,134 @@ mod tests {
             commands,
             [
                 "make all",
+                "zdeck workflow fill global",
                 "cargo run",
                 "cargo test login",
+                "cargo nextest run",
                 "git status",
+                "cd -- /src/api",
                 "cd -- '/src/my web'"
             ],
             "the physical path matches, and duplicates are dropped"
         );
         assert_eq!(
-            here.get(2).and_then(|task| task.workspace.as_deref()),
+            here.get(3).and_then(|task| task.workspace.as_deref()),
             Some("session bug")
         );
+        assert_eq!(
+            here.get(4).and_then(|task| task.description.as_deref()),
+            Some("pinned")
+        );
+    }
+
+    #[test]
+    fn parses_fill_and_project_commands() {
+        assert_eq!(
+            workflow(&["fill", "deploy", "-p", "ns=dev"]),
+            Ok(WorkflowCommand::Fill {
+                name: "deploy".into(),
+                values: vec![("ns".into(), "dev".into())],
+                shell: None,
+            })
+        );
+        assert_eq!(
+            workflow(&["fill", "deploy", "--shell", "--", "--private"]),
+            Ok(WorkflowCommand::Fill {
+                name: "deploy".into(),
+                values: Vec::new(),
+                shell: Some(vec!["--private".into()]),
+            })
+        );
+        assert!(workflow(&["fill", "deploy", "--", "--private"]).is_err());
+        assert!(workflow(&["fill"]).is_err());
+
+        assert_eq!(
+            session(&["resume", "--last"]),
+            Ok(SessionCommand::Resume {
+                name: LAST.into(),
+                args: Vec::new(),
+            })
+        );
+        assert_eq!(
+            session(&["pin", ".", "cargo nextest run"]),
+            Ok(SessionCommand::Pin {
+                name: HERE.into(),
+                command: "cargo nextest run".into(),
+            })
+        );
+        assert!(session(&["pin", "bug", "curl https://u:p@host/"]).is_err());
+        assert!(session(&["pin", "bug", "a", "b"]).is_err());
+        assert!(session(&["note", "bug", "line\nbreak"]).is_err());
+        assert_eq!(
+            session(&["update", "bug", "--no-draft", "--recent=2"]),
+            Ok(SessionCommand::Update {
+                name: "bug".into(),
+                dir: None,
+                draft: None,
+                clear_draft: true,
+                context: None,
+                clear_context: false,
+                recent: Some(2),
+            })
+        );
+        assert!(session(&["update", "bug", "--draft", "x", "--no-draft"]).is_err());
+        assert!(session(&["update", "bug"]).is_err(), "nothing to change");
+        assert!(session(&["forget", "-"]).is_err(), "only resolvable names");
+    }
+
+    #[test]
+    fn last_and_here_resolve_sessions() {
+        let saved = sample();
+        let pick = |name: &str, cwd: Option<&str>| {
+            pick_session(&saved, name, cwd, None).map(|session| session.name.as_str())
+        };
+        assert_eq!(pick(LAST, None), Ok("recent"), "saved_at counts as use");
+        assert_eq!(pick(HERE, Some("/src/app")), Ok("bug"));
+        assert!(
+            pick(HERE, Some("/src/app/sub")).is_err(),
+            "exact directory only"
+        );
+        assert_eq!(pick("far", None), Ok("far"));
+        assert!(pick("nope", None).is_err());
+        assert!(pick_session(&Saved::default(), LAST, None, None).is_err());
+    }
+
+    #[test]
+    fn listing_puts_the_last_session_first() {
+        let listed = list_sessions(&sample(), Some("/src/app"), None);
+        let lines: Vec<&str> = listed.lines().collect();
+        assert_eq!(
+            lines.first().copied(),
+            Some("- recent  /src/api  (auth)"),
+            "{listed}"
+        );
+        assert_eq!(
+            lines.get(1).copied(),
+            Some(". bug  /src/app  (login bug)  [1 pinned, 1 notes]")
+        );
+    }
+
+    #[test]
+    fn replacing_a_session_keeps_pins_and_notes() {
+        let mut saved = sample();
+        let mut fresh = saved.session("bug").cloned().expect("bug");
+        fresh.pinned.clear();
+        fresh.notes.clear();
+        fresh.draft = Some("cargo test other".into());
+        upsert_session(&mut saved, fresh, true).expect("replace");
+        let bug = saved.session("bug").expect("bug");
+        assert_eq!(bug.draft.as_deref(), Some("cargo test other"));
+        assert_eq!(bug.pinned, ["cargo nextest run"]);
+        assert_eq!(bug.notes, ["check the retry flag"]);
+    }
+
+    #[test]
+    fn entries_are_removed_by_number_or_text() {
+        let mut items = vec!["a".to_owned(), "b".to_owned(), "3".to_owned()];
+        assert_eq!(remove_entry(&mut items, "2", "pin").as_deref(), Ok("b"));
+        assert_eq!(remove_entry(&mut items, "3", "pin").as_deref(), Ok("3"));
+        assert!(remove_entry(&mut items, "0", "pin").is_err());
+        assert!(remove_entry(&mut items, "zz", "pin").is_err());
+        assert_eq!(items, ["a"]);
     }
 }

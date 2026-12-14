@@ -26,6 +26,10 @@ pub const MAX_RECENT: usize = 10;
 pub const MAX_WORKFLOWS: usize = 128;
 /// Most sessions kept in the file.
 pub const MAX_SESSIONS: usize = 64;
+/// Most pinned commands kept with one session.
+pub const MAX_PINNED: usize = 16;
+/// Most notes kept with one session.
+pub const MAX_NOTES: usize = 16;
 
 /// One declared workflow parameter and its editable default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +78,17 @@ pub struct SavedSession {
     /// Unix seconds when the session was saved.
     #[serde(default)]
     pub saved_at: u64,
+    /// Commands the user pinned to this project, in the order pinned. They
+    /// survive `session save --force` and `session update`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<String>,
+    /// Short display-only notes about the project, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// Unix seconds when the session was last saved, updated or resumed.
+    /// `session resume -` picks the highest.
+    #[serde(default)]
+    pub used_at: u64,
 }
 
 /// Checks a workflow or session name: ASCII letters, digits, `.`, `_`, `-`.
@@ -333,8 +348,49 @@ impl SavedSession {
         if !self.recent.iter().all(|command| safe_recent(command)) {
             return Err("a recent command is unsafe to restore".to_owned());
         }
+        if self.pinned.len() > MAX_PINNED {
+            return Err(format!(
+                "a session keeps at most {MAX_PINNED} pinned commands"
+            ));
+        }
+        for command in &self.pinned {
+            check_pin(command)?;
+        }
+        if self.notes.len() > MAX_NOTES {
+            return Err(format!("a session keeps at most {MAX_NOTES} notes"));
+        }
+        for note in &self.notes {
+            check_note(note)?;
+        }
         Ok(())
     }
+
+    /// When the session was last used, falling back to when it was saved.
+    #[must_use]
+    pub fn last_used(&self) -> u64 {
+        self.used_at.max(self.saved_at)
+    }
+}
+
+/// Checks a command the user pins to a session: one line, bounded, printable
+/// and free of secrets.
+///
+/// # Errors
+///
+/// Returns a user-facing message for an unsafe command.
+pub fn check_pin(command: &str) -> Result<(), String> {
+    check_text("pinned command", command, MAX_COMMAND_BYTES, false)?;
+    check_secret_free("pinned command", command)
+}
+
+/// Checks a session note: one line, bounded, printable and free of secrets.
+///
+/// # Errors
+///
+/// Returns a user-facing message for an unsafe note.
+pub fn check_note(note: &str) -> Result<(), String> {
+    check_text("note", note, MAX_LABEL_BYTES, false)?;
+    check_secret_free("note", note)
 }
 
 /// Byte ranges of `{name}` placeholders whose `{` is not preceded by `$`.
@@ -518,8 +574,21 @@ mod tests {
             context: Some("login bug".into()),
             recent: vec!["git status".into()],
             saved_at: 0,
+            pinned: vec!["cargo nextest run".into()],
+            notes: vec!["ask about the retry flag".into()],
+            used_at: 0,
         };
         assert_eq!(base.validate(), Ok(()));
+        let mut pin = base.clone();
+        pin.pinned = vec!["curl https://u:p@host/".into()];
+        assert!(pin.validate().is_err(), "secret pin");
+        pin.pinned = vec!["make\nrm -rf ~".into()];
+        assert!(pin.validate().is_err(), "multi-line pin");
+        let mut note = base.clone();
+        note.notes = vec!["\u{202e}reversed".into()];
+        assert!(note.validate().is_err(), "invisible note");
+        note.notes = vec!["n".into(); MAX_NOTES.saturating_add(1)];
+        assert!(note.validate().is_err(), "too many notes");
         let mut escape = base.clone();
         escape.draft = Some("echo \u{1b}[2J".into());
         assert!(escape.validate().is_err());

@@ -60,10 +60,10 @@ Usage:
                               Install a registry entry after a capability preview
   zdeck plugins diagnose [<parser>] [--command <line>] [--exit-code <n>] [--json]
                               Find problems in command output piped into stdin
-  zdeck workflow <list|show|save|set|forget> [options]
+  zdeck workflow <list|show|fill|save|set|forget> [options]
                               Keep named commands with safely quoted {parameters}
-  zdeck session <list|show|save|forget|resume> [options]
-                              Save a project's directory and draft, then resume it
+  zdeck session <list|show|save|update|pin|unpin|note|unnote|forget|resume> [options]
+                              Save a project's directory, draft and pins, then resume it
   zdeck project [--json]      Show this project's setup steps, tools, Git state and tasks
   zdeck widgets check <file>  Preview a status widget with sample data
   zdeck widgets iface         Print the Morrow status widget interface
@@ -259,6 +259,11 @@ fn main() -> ExitCode {
         Ok(Command::Daily(args)) => command_result(daily::run(&args)),
         Ok(Command::Ask(question)) => ask(&question),
         Ok(Command::Project { json }) => project::run(json),
+        Ok(Command::Workflow(workflows::WorkflowCommand::Fill {
+            name,
+            values,
+            shell: Some(args),
+        })) => fill_shell(&name, &values, &args),
         Ok(Command::Workflow(command)) => workflows::run_workflow(command),
         Ok(Command::Session(workflows::SessionCommand::Resume { name, args })) => {
             resume_session(&name, &args)
@@ -273,28 +278,60 @@ fn main() -> ExitCode {
     }
 }
 
-/// Starts zdeck in a saved session's directory with its draft in the editor.
-/// `args` are the usual session options; nothing is ever submitted.
-fn resume_session(name: &str, args: &[String]) -> ExitCode {
+/// Parses the session options that follow `session resume` or
+/// `workflow fill --shell`. Prints the problem and returns the usage exit code
+/// for `--native` (no editor to hold a draft) or non-session arguments.
+fn draft_options(what: &str, args: &[String]) -> Result<Options, ExitCode> {
+    let usage = |message: &str| {
+        eprintln!("zdeck: {message}");
+        ExitCode::from(USAGE_ERROR)
+    };
     let options = match parse_args(args) {
         Ok(Command::Run(options)) if !options.native => options,
         Ok(Command::Run(_)) => {
-            eprintln!("zdeck: session resume cannot restore a draft with --native");
-            return ExitCode::from(USAGE_ERROR);
+            return Err(usage(&format!(
+                "{what} cannot restore a draft with --native"
+            )));
         }
         Ok(_) => {
-            eprintln!("zdeck: session resume takes only session options such as --private");
-            return ExitCode::from(USAGE_ERROR);
+            return Err(usage(&format!(
+                "{what} takes only session options such as --private"
+            )));
         }
-        Err(message) => {
-            eprintln!("zdeck: {message} (try `zdeck --help`)");
-            return ExitCode::from(USAGE_ERROR);
-        }
+        Err(message) => return Err(usage(&format!("{message} (try `zdeck --help`)"))),
     };
-    if let Err(message) = check_theme(options.theme.as_deref()) {
-        eprintln!("zdeck: {message}");
-        return ExitCode::from(USAGE_ERROR);
+    check_theme(options.theme.as_deref()).map_err(|message| usage(&message))?;
+    Ok(options)
+}
+
+/// Asks for a workflow's parameters, then starts zdeck with the command in
+/// the editor. Options are checked before the form asks anything; nothing is
+/// ever submitted.
+fn fill_shell(name: &str, values: &[(String, String)], args: &[String]) -> ExitCode {
+    let options = match draft_options("workflow fill --shell", args) {
+        Ok(options) => options,
+        Err(code) => return code,
+    };
+    match workflows::prepare_fill(name, values) {
+        Ok(Some(draft)) => {
+            eprintln!("zdeck: '{name}' is in the editor; nothing has run.");
+            reactor::run_with_draft(&options, Some(&draft))
+        }
+        Ok(None) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("zdeck: {error}");
+            ExitCode::FAILURE
+        }
     }
+}
+
+/// Starts zdeck in a saved session's directory with its draft in the editor.
+/// `args` are the usual session options; nothing is ever submitted.
+fn resume_session(name: &str, args: &[String]) -> ExitCode {
+    let options = match draft_options("session resume", args) {
+        Ok(options) => options,
+        Err(code) => return code,
+    };
     let resume = match workflows::prepare_resume(name) {
         Ok(resume) => resume,
         Err(error) => {
