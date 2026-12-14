@@ -411,7 +411,7 @@ impl Deck {
         }
         let mut overlay = if kind == OverlayKind::Actions {
             self.hints.actions_discovered = true;
-            OverlayState::actions(self.recovery().is_some())
+            OverlayState::actions(self.recommended_actions())
         } else if kind == OverlayKind::Suggestions {
             let mut list = OverlayState::new(kind);
             list.set_tasks(self.suggestions(), false);

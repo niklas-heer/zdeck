@@ -197,9 +197,15 @@ impl OverlayState {
                 .files
                 .get(raw)
                 .map(|entry| file_row(entry, selected, self.marked.contains(entry.path.as_str()))),
-            OverlayKind::Actions => super::ACTIONS
-                .get(raw)
-                .map(|(name, key, ..)| theme_row(name, key, selected)),
+            OverlayKind::Actions => super::ACTIONS.get(raw).map(|(name, key, ..)| {
+                if self.query.is_empty()
+                    && let Some((_, why)) = self.recommendation(raw)
+                {
+                    theme_row(name, &format!("{key} · {why}"), selected)
+                } else {
+                    theme_row(name, key, selected)
+                }
+            }),
             OverlayKind::Themes => self
                 .themes
                 .get(raw)

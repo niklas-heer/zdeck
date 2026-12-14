@@ -144,6 +144,12 @@ impl Archive {
         (rows, ids)
     }
 
+    pub fn just_repeated(&self, cwd: &str, command: &str) -> bool {
+        let mut local = self.runs.iter().filter(|r| r.cwd == cwd);
+        local.next().is_some_and(|run| run.command == command)
+            && local.any(|run| run.command == command)
+    }
+
     pub fn comparison(&self, cwd: &str) -> (Vec<ProjectTask>, String) {
         let mut local = self.runs.iter().filter(|r| r.cwd == cwd);
         let pin = self

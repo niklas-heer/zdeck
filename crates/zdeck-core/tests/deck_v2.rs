@@ -1364,3 +1364,47 @@ fn status_shortens_logical_and_physical_home_without_changing_shell_paths() {
         h.stdin(CTRL_C);
     }
 }
+
+#[test]
+fn action_priorities_stay_put_until_the_picker_reopens() {
+    let mut h = H::boot(base_config());
+    h.feed(Event::Plugins(zdeck_core::PluginStatus {
+        task_manifest_cwd: Some("/home/me".into()),
+        active: true,
+        ..Default::default()
+    }));
+    h.stdin(b"\x1bOS");
+    let first = |h: &H| h.deck.overlay().unwrap().selected_key().unwrap().to_owned();
+    assert_eq!(first(&h), "Project overview");
+    h.reply(
+        Generation(500),
+        SourceId::Git,
+        QueryData::GitStatus(Some(zdeck_core::GitStatusInfo {
+            staged: 1,
+            ..Default::default()
+        })),
+    );
+    assert_eq!(first(&h), "Project overview");
+    h.typed("files");
+    assert_eq!(first(&h), "Search files");
+    h.stdin(CTRL_U);
+    assert_eq!(first(&h), "Project overview");
+    h.stdin(CTRL_C);
+    h.stdin(b"\x1bOS");
+    assert_eq!(first(&h), "Git changes and branches");
+    assert_eq!(submits(&h.stdin(ENTER)), Vec::<String>::new());
+}
+
+#[test]
+fn the_next_command_depends_on_a_successful_local_build() {
+    let mut h = H::boot(base_config());
+    h.typed("cargo check");
+    h.stdin(ENTER);
+    h.finish(0, "2000.000000", "2000.300000", "/home/me");
+    h.stdin(b"\x1bOSnext\r");
+    assert_eq!(h.deck.overlay().unwrap().selected_key(), Some("cargo test"));
+    h.stdin(CTRL_C);
+    h.meta("/different");
+    h.stdin(b"\x1bOSnext\r");
+    assert_eq!(h.deck.overlay().unwrap().selected_key(), Some("ls -a"));
+}

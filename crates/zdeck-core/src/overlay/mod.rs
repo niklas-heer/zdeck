@@ -360,6 +360,8 @@ fn has_balanced_subshell_body(inner: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayState {
     kind: OverlayKind,
+    // Snapshot when F4 opens. Late provider replies must never move Enter.
+    recommendations: Vec<(crate::Action, &'static str)>,
     pub(crate) page: Option<crate::WorkspacePage>,
     query: String,
     history: Vec<HistoryEntry>,
@@ -417,6 +419,7 @@ impl OverlayState {
         Self {
             kind,
             page: None,
+            recommendations: Vec::new(),
             query: String::new(),
             history: Vec::new(),
             history_draft_bytes: 0,
@@ -538,20 +541,19 @@ impl OverlayState {
         overlay
     }
 
-    pub(crate) fn actions(recover: bool) -> Self {
+    pub(crate) fn actions(recommendations: Vec<(crate::Action, &'static str)>) -> Self {
         let mut overlay = Self::new(OverlayKind::Actions);
+        overlay.recommendations = recommendations;
         overlay.refresh();
-        if recover
-            && let Some(index) = overlay.visible.iter().position(|&i| {
-                matches!(
-                    ACTIONS.get(i),
-                    Some((_, _, _, crate::Action::OpenSuggestions))
-                )
-            })
-        {
-            overlay.selected = index;
-        }
         overlay
+    }
+
+    fn recommendation(&self, raw: usize) -> Option<(usize, &'static str)> {
+        let action = &ACTIONS.get(raw)?.3;
+        self.recommendations
+            .iter()
+            .enumerate()
+            .find_map(|(rank, (candidate, why))| (candidate == action).then_some((rank, *why)))
     }
 
     /// Creates a `Themes` overlay listing `(name, subtitle)` pairs with `active` preselected.
@@ -1258,9 +1260,14 @@ impl OverlayState {
                     .iter()
                     .map(|(name, keys, words, _)| format!("{name} {keys} {words}"))
                     .collect();
-                filter::rank(&mut matcher, labels.iter().map(String::as_str), |_, _| {
-                    Ordering::Equal
-                })
+                let mut ranked =
+                    filter::rank(&mut matcher, labels.iter().map(String::as_str), |_, _| {
+                        Ordering::Equal
+                    });
+                if self.query.is_empty() && !self.recommendations.is_empty() {
+                    ranked.sort_by_key(|&raw| self.recommendation(raw).map_or(usize::MAX, |r| r.0));
+                }
+                ranked
             }
             OverlayKind::Themes => filter::rank(
                 &mut matcher,

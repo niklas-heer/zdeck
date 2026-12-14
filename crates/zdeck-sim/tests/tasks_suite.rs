@@ -961,3 +961,19 @@ fn selection_settles_without_moving_rows_or_reopening_a_closed_picker() {
     assert_eq!(sim.overlay_kind(), None);
     assert_eq!(sim.checker.check_scrollback(&sim.world), Ok(()));
 }
+
+#[test]
+fn f4_after_a_failure_preserves_drafts_across_fragmented_input() {
+    for seed in 0..16 {
+        let mut sim = Sim::new(seed);
+        sim.run("compile-fail");
+        sim.type_text(DRAFT);
+        sim.world.stdin_chunked(b"\x1bOS\r");
+        sim.quiet();
+        assert_eq!(sim.overlay_kind(), Some(OverlayKind::Suggestions));
+        sim.esc();
+        sim.quiet();
+        assert_eq!(sim.editor(), DRAFT);
+        assert_eq!(sim.submits().len(), 1);
+    }
+}

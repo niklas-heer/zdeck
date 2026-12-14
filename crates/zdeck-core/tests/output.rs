@@ -978,3 +978,26 @@ fn a_failure_in_another_directory_does_not_replace_retry() {
     assert_eq!(submits(&h.stdin(b"\x1br")), Vec::<String>::new());
     assert_eq!(h.deck.editor_text(), "just test");
 }
+
+#[test]
+fn actions_prioritize_a_failure_then_a_comparison_after_the_fix() {
+    let mut h = H::new(DeckConfig::default());
+    h.stdin(b"make check\r");
+    h.pty(&marker("start;1;1001.000000"));
+    h.pty(b"src/cart.rs:42:7: wrong price\r\n");
+    h.prompt_with_status(2);
+    h.stdin(b"\x1bOS");
+    assert_eq!(
+        h.overlay().unwrap().selected_key(),
+        Some("Problems from last failure")
+    );
+    h.stdin(b"\x03");
+    h.run("make check", &[b"passed\r\n"]);
+    h.stdin(b"\x1bOS");
+    assert_eq!(
+        h.overlay().unwrap().selected_key(),
+        Some("Compare two runs")
+    );
+    assert_eq!(submits(&h.stdin(b"\r")), Vec::<String>::new());
+    assert_eq!(h.deck.editor_text(), "");
+}

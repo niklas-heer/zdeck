@@ -80,6 +80,47 @@ impl Deck {
         .filter(|(cmd, _)| *cmd != line)
     }
 
+    pub(super) fn recommended_actions(&self) -> Vec<(crate::Action, &'static str)> {
+        use crate::{Action, WorkspacePage as Page};
+        let cwd = self.last_meta.cwd.as_str();
+        let archive = &self.workspace.archive;
+        let mut actions = Vec::new();
+        let failed = archive.failed(cwd);
+        // Cargo reports 101 for build failures. Put source diagnostics first in that case.
+        if self.recovery().is_some() && self.last_exit != 101 {
+            actions.push((Action::OpenSuggestions, "Check the last command"));
+        }
+        if failed.is_some_and(|run| {
+            self.workspace
+                .resumed
+                .as_ref()
+                .is_some_and(|v| v.id == run.id)
+        }) {
+            actions.push((Action::Workspace(Page::Retry), "Back from editing"));
+        }
+        if failed.is_some_and(|r| r.command == self.submitted_text()) {
+            if self.hints.output_hint {
+                actions.push((Action::Workspace(Page::Problems), "Inspect the failure"));
+            }
+            actions.push((Action::Workspace(Page::Ask), "Explain the failure"));
+            actions.push((Action::Workspace(Page::Retry), "Failed here"));
+        }
+        if archive.just_repeated(cwd, self.submitted_text()) {
+            actions.push((Action::Workspace(Page::Compare), "You ran it again"));
+        }
+        if self.git.as_ref().is_some_and(|git| !git.is_clean()) {
+            actions.push((Action::Workspace(Page::Git), "Changes here"));
+        }
+        if self.config.task_picker_enabled && self.task_manifest_cwd.as_deref() == Some(cwd) {
+            actions.push((Action::Workspace(Page::Project), "Project detected"));
+            actions.push((Action::OpenTasksOverlay, "Tasks here"));
+        }
+        if actions.is_empty() && !self.editor.is_empty() {
+            actions.push((Action::OpenFilesOverlay, "Insert into draft"));
+        }
+        actions
+    }
+
     pub(super) fn suggestions(&self) -> Vec<ProjectTask> {
         let mut rows = Vec::new();
         if let Some(choice) = self.recovery() {
@@ -95,6 +136,13 @@ impl Deck {
             && let Some(next) = following(records, cwd, last)
         {
             add(&mut rows, (next, "Often next here this session"));
+        }
+        if let Some(last) = records.last().and_then(|r| known(r, cwd))
+            && last == self.submitted_text()
+            && self.last_exit == 0
+            && let Some(choice) = follow_up(last)
+        {
+            add(&mut rows, choice);
         }
         if let Some(git) = &self.git {
             if git.staged > 0 {
@@ -144,6 +192,22 @@ impl Deck {
         }
         rows
     }
+}
+
+// Keep follow-ups in the same fixed catalog as learned sequences.
+fn follow_up(command: &str) -> Option<Choice> {
+    Some(match command {
+        "cargo check" | "cargo build" => ("cargo test", "Build passed · run the tests"),
+        "cargo test" => ("cargo clippy", "Tests passed · check for lint warnings"),
+        "cargo clippy" => (
+            "cargo fmt --check",
+            "Check formatting without writing files",
+        ),
+        "npm run build" | "npm run lint" => ("npm test", "Check the package tests"),
+        "mise tasks" => ("mise run check", "Try the project check task if listed"),
+        "git diff" | "git diff --staged" => ("git status", "Check remaining changes"),
+        _ => return None,
+    })
 }
 
 fn add(rows: &mut Vec<ProjectTask>, (command, reason): Choice) {
