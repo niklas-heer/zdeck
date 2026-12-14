@@ -85,6 +85,8 @@ pub enum PluginLoadError {
     },
     /// Self-contained Morrow compilation error carrying diagnostics and augmented `SourceSet`.
     Compile(CompileError),
+    /// An embedded test failed in a watched source plugin.
+    SelfTest,
     /// Invalid or corrupt `.mrb` bytecode image.
     Decode(String),
     /// Static contract or capability policy failure.
@@ -110,6 +112,7 @@ impl PluginLoadError {
         match self {
             Self::Io { path, message } => format!("failed to read {}: {message}", path.display()),
             Self::Compile(err) => err.render(RenderOptions { color }).trim_end().to_owned(),
+            Self::SelfTest => "plugin self-test failed".to_owned(),
             Self::Decode(message) => format!("invalid Morrow bytecode: {message}"),
             Self::Audit(err) => err.to_string(),
             Self::Link(err) => err.to_string(),
@@ -281,6 +284,16 @@ impl LoadedPlugin {
         policy: &CapabilityPolicy,
         limits: &PluginLimits,
     ) -> Result<Self, PluginLoadError> {
+        Self::load_file(path, cache_dir, policy, limits, false)
+    }
+
+    pub(super) fn load_file(
+        path: &Path,
+        cache_dir: Option<&Path>,
+        policy: &CapabilityPolicy,
+        limits: &PluginLimits,
+        check_tests: bool,
+    ) -> Result<Self, PluginLoadError> {
         let name = plugin_module_name(path);
         let is_bytecode = path
             .extension()
@@ -298,14 +311,23 @@ impl LoadedPlugin {
                 message: err.to_string(),
             })?;
             let cache_path = cache_dir.map(|dir| dir.join(format!("{name}.mrbc")));
-            Self::from_source_cached(
-                name,
+            let plugin = Self::from_source_cached(
+                name.clone(),
                 &source,
                 Some(path),
                 cache_path.as_deref(),
                 policy,
                 limits,
-            )?
+            )?;
+            // Test exactly the bytes we audited, including on a cache hit.
+            if check_tests
+                && !test_plugin_source_with_origin(&name, &source, Some(path), limits)?
+                    .report
+                    .all_passed()
+            {
+                return Err(PluginLoadError::SelfTest);
+            }
+            plugin
         };
         loaded.path = Some(path.to_path_buf());
         Ok(loaded)

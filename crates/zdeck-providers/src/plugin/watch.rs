@@ -9,7 +9,7 @@
 //! When something changed, only the edited, added, or removed files are
 //! touched:
 //!
-//! - An edited file that compiles and audits replaces its previous plugin.
+//! - An edited source file that compiles, passes audit and passes its tests replaces its previous plugin.
 //! - An edited file that fails keeps its last-good plugin running, so a
 //!   half-saved buffer never wipes a working completer.
 //! - A deleted file drops its plugin; a new file adds one.
@@ -213,11 +213,12 @@ impl UserPluginWatcher {
                 prior => prior.and_then(|prior| prior.plugin),
             };
             let label = sanitize_name(&stamp.file_name);
-            let watched = match LoadedPlugin::from_file_cached(
+            let watched = match LoadedPlugin::load_file(
                 path,
                 config.cache_dir.as_deref(),
                 &config.policy,
                 &config.limits,
+                true,
             ) {
                 Ok(loaded) => {
                     if kept.is_some() {
@@ -299,6 +300,7 @@ impl UserPluginWatcher {
 const fn failure_reason(error: &PluginLoadError) -> &'static str {
     match error {
         PluginLoadError::Io { .. } => "read error",
+        PluginLoadError::SelfTest => "self-test failed",
         PluginLoadError::Compile(_) => "compile error",
         PluginLoadError::Decode(_) => "invalid bytecode",
         PluginLoadError::Audit(_) => "audit failed",

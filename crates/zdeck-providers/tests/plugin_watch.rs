@@ -263,3 +263,27 @@ fn notices_sanitize_control_characters_in_file_names() {
         .expect("new file is detected");
     assert_eq!(outcome.notices, ["evil?[2J.mr: compile error"]);
 }
+
+#[test]
+fn failing_self_test_never_replaces_a_live_plugin() {
+    let dir = TempDir::new().expect("temp dir");
+    let cfg = config(dir.path());
+    let path = dir.path().join("deploy.mr");
+    let mut watcher = UserPluginWatcher::new();
+    write_at(&path, &deploy_plugin(&["old"]), 1_000);
+    watcher.reload_if_changed(&cfg, &host()).unwrap();
+    let candidate = deploy_plugin(&["new"]) + "\ntest \"works\" { assert_eq(1, 2) }\n";
+    write_at(&path, &candidate, 2_000);
+    let refused = watcher.reload_if_changed(&cfg, &host()).unwrap();
+    assert_eq!(deploy_values(&refused.provider), ["old"]);
+    assert_eq!(
+        refused.notices,
+        ["deploy.mr: self-test failed (kept previous)"]
+    );
+    assert!(watcher.reload_if_changed(&cfg, &host()).is_none());
+    write_at(&path, &candidate.replace("1, 2", "2, 2"), 3_000);
+    assert_eq!(
+        deploy_values(&watcher.reload_if_changed(&cfg, &host()).unwrap().provider),
+        ["new"]
+    );
+}

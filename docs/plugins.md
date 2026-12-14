@@ -204,7 +204,9 @@ Available host functions:
 
 ### Hot reload
 
-When you save or edit a `.mr` file in your user plugin directory, `zdeck` detects the change and reloads the user layer at the next prompt boundary. Built-in completers and approved repository plugins stay untouched. If an edited file fails to compile or fails capability checks, `zdeck` keeps the previous working version loaded and reports the error in the status bar (`Alt-P` shows the message).
+Save a `.mr` file in your user plugin directory. At the next prompt, zdeck checks its capabilities and runs its embedded tests, even on a cache hit. Built-in completers and approved repository plugins stay untouched.
+
+If compilation, a capability check or a test fails, zdeck keeps the previous working version. Press `Alt-P` to see the error or run `zdeck plugins test FILE.mr` for details. Compiled `.mrb` files have no source tests to run.
 
 ## Trust-prompted repository plugins
 
