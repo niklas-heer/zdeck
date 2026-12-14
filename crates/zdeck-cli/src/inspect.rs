@@ -5,12 +5,16 @@
 //!   rejecting traversal, symlinks (in any path component), sensitive files,
 //!   FIFOs/devices, binary files, and oversized files while stripping
 //!   terminal control/bidirectional characters and redacting secret lines.
-//! - [`git`] produces editable, strictly read-only `git diff` / `git log` /
-//!   `git show` [`ProjectTask`] entries covering current-branch changes,
-//!   per-path bounded sanitized diffs, recent branches, and recent commits,
-//!   using hardened Git config overrides and bounded subprocess execution.
+//! - [`git`] runs strictly read-only, hardened Git discovery to produce
+//!   editable [`ProjectTask`] entries for F4 covering interactive hunk
+//!   staging/unstaging (`git add -p`, `git restore --staged -p`), per-path
+//!   stage/unstage/diff actions using literal pathspecs, branch switching and
+//!   safe branch management (`git switch`, `git switch -c`, `git branch -m`,
+//!   `git branch -vv`, safe `git branch -d` for merged branches), and recent
+//!   commit inspection. Every action only stages a command at the prompt for
+//!   manual review before submission.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read;
@@ -48,14 +52,20 @@ const GIT_TOTAL_BUDGET: Duration = Duration::from_millis(1800);
 const MAX_GIT_STDOUT_BYTES: usize = 256 * 1024;
 /// Maximum stdout accepted from a single `git diff` / `git show` call.
 const MAX_DIFF_STDOUT_BYTES: usize = 64 * 1024;
-/// Maximum changed paths turned into individual diff tasks.
-const MAX_CHANGED_PATHS: usize = 20;
-/// Maximum recent branches queried via `for-each-ref`.
+/// Maximum changed paths turned into per-path staging, unstaging, and diff tasks.
+const MAX_CHANGED_PATHS: usize = 12;
+/// Maximum recent local branches queried via `for-each-ref`.
 const MAX_RECENT_BRANCHES: usize = 12;
-/// Maximum individual branch inspection tasks emitted.
-const MAX_BRANCH_TASKS: usize = 5;
+/// Maximum recent remote branches queried via `for-each-ref`.
+const MAX_REMOTE_BRANCHES: usize = 8;
+/// Maximum individual local branch switch/inspection tasks emitted.
+const MAX_BRANCH_TASKS: usize = 6;
+/// Maximum merged local branches offered for safe `git branch -d`.
+const MAX_MERGED_DELETE_TASKS: usize = 5;
+/// Maximum untracked remote branches offered for `git switch --track`.
+const MAX_REMOTE_TRACK_TASKS: usize = 3;
 /// Maximum total tasks returned by [`git`].
-const MAX_GIT_TASKS: usize = 48;
+const MAX_GIT_TASKS: usize = 96;
 /// Maximum sanitized lines kept in a single [`TaskPreview::script`].
 const MAX_DIFF_LINES: usize = 60;
 /// Maximum sanitized bytes kept in a single [`TaskPreview::script`].
@@ -94,6 +104,10 @@ const SAFE_GIT_CONFIG: &[&str] = &[
     "core.quotePath=false",
     "-c",
     "diff.mnemonicPrefix=false",
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    "status.submoduleSummary=false",
 ];
 
 /// Environment overrides passed to every bounded `git` subprocess.
@@ -192,13 +206,17 @@ pub(crate) fn file(root: &str, relative: &str) -> Vec<Vec<StyledSpan>> {
     out
 }
 
-/// Produces read-only Git inspection tasks for `cwd`.
+/// Produces Git inspection and action tasks for `cwd` using read-only discovery.
 ///
-/// Includes current-branch change summaries, per-path bounded sanitized diffs
-/// using [`TaskPreview`], recent branches, and recent commit inspection tasks.
-/// Every task carries `workspace: None` and an editable, strictly read-only
-/// `git diff`, `git log`, or `git show` command. Returns an empty vector when
-/// `cwd` is outside a Git worktree or when `git` is unavailable.
+/// Includes interactive hunk staging/unstaging (`git add -p`,
+/// `git restore --staged -p`), per-path stage/unstage/diff actions using
+/// literal pathspecs, branch switching and safe branch management (`git switch`,
+/// `git switch -c `, `git branch -m `, `git branch -vv`, `git switch --track`,
+/// and safe `git branch -d` for merged non-protected branches), and recent
+/// commit inspection tasks. Every task carries `workspace: None` and only
+/// stages an editable shell command at the prompt for manual review before
+/// submission. Returns an empty vector when `cwd` is outside a Git worktree or
+/// when `git` is unavailable.
 #[must_use]
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) fn git(cwd: &str) -> Vec<ProjectTask> {
@@ -214,35 +232,20 @@ pub(crate) fn git(cwd: &str) -> Vec<ProjectTask> {
     let Some(status) = fetch_status(&repo.toplevel, started, &cancel) else {
         return Vec::new();
     };
+    let ctx = GitCtx {
+        repo: &repo,
+        status: &status,
+        started,
+        cancel: &cancel,
+    };
 
     let mut tasks = Vec::new();
     let mut seen_commands = BTreeSet::new();
 
-    push_change_summary_tasks(
-        &repo,
-        &status,
-        started,
-        &cancel,
-        &mut seen_commands,
-        &mut tasks,
-    );
-    push_path_diff_tasks(
-        &repo,
-        &status,
-        started,
-        &cancel,
-        &mut seen_commands,
-        &mut tasks,
-    );
-    push_branch_tasks(&repo, started, &cancel, &mut seen_commands, &mut tasks);
-    push_commit_tasks(
-        &repo,
-        &status,
-        started,
-        &cancel,
-        &mut seen_commands,
-        &mut tasks,
-    );
+    push_change_summary_tasks(&ctx, &mut seen_commands, &mut tasks);
+    push_path_action_tasks(&ctx, &mut seen_commands, &mut tasks);
+    push_branch_tasks(&ctx, &mut seen_commands, &mut tasks);
+    push_commit_tasks(&ctx, &mut seen_commands, &mut tasks);
 
     tasks.truncate(MAX_GIT_TASKS);
     tasks
@@ -1293,17 +1296,40 @@ impl ChangeKind {
     }
 }
 
+/// Shared read-only discovery context for one [`git`] invocation.
+struct GitCtx<'a> {
+    repo: &'a RepoInfo,
+    status: &'a RepoStatus,
+    started: Instant,
+    cancel: &'a CancelToken,
+}
+
 /// One changed path reported by `git status`.
 struct ChangedPath {
     repo_path: String,
     orig_path: Option<String>,
+    is_rename: bool,
     kind: ChangeKind,
 }
 
 /// One local branch entry from `git for-each-ref`.
 struct BranchSummary {
     is_current: bool,
+    in_other_worktree: bool,
+    safe_ref: bool,
     name: String,
+    display_name: String,
+    short_hash: String,
+    rel_date: String,
+    upstream: String,
+    track: String,
+    subject: String,
+}
+
+/// One remote-tracking branch entry from `git for-each-ref refs/remotes`.
+struct RemoteBranchSummary {
+    full_name: String,
+    short_branch: String,
     short_hash: String,
     rel_date: String,
     subject: String,
@@ -1371,11 +1397,15 @@ fn resolve_repo(cwd: &str, started: Instant, cancel: &CancelToken) -> Option<Rep
     };
     let text = String::from_utf8(bytes).ok()?;
     let mut lines = text.lines();
-    let toplevel = lines.next()?.trim().to_owned();
+    let toplevel = lines.next()?.trim_end_matches(['\r', '\n']).to_owned();
     if toplevel.is_empty() {
         return None;
     }
-    let prefix = lines.next().unwrap_or_default().trim().to_owned();
+    let prefix = lines
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(['\r', '\n'])
+        .to_owned();
     Some(RepoInfo { toplevel, prefix })
 }
 
@@ -1446,6 +1476,7 @@ fn parse_porcelain_v2_z(bytes: &[u8]) -> RepoStatus {
                 status.changes.push(ChangedPath {
                     repo_path: path.to_owned(),
                     orig_path: None,
+                    is_rename: false,
                     kind: ChangeKind::Conflict,
                 });
             }
@@ -1454,6 +1485,7 @@ fn parse_porcelain_v2_z(bytes: &[u8]) -> RepoStatus {
             status.changes.push(ChangedPath {
                 repo_path: path.to_owned(),
                 orig_path: None,
+                is_rename: false,
                 kind: ChangeKind::Untracked,
             });
         }
@@ -1519,6 +1551,7 @@ fn record_xy_change(status: &mut RepoStatus, xy: &str, path: &str, orig_path: Op
     status.changes.push(ChangedPath {
         repo_path: path.to_owned(),
         orig_path,
+        is_rename: index == 'R',
         kind,
     });
 }
@@ -1563,35 +1596,35 @@ fn push_unique_task(tasks: &mut Vec<ProjectTask>, seen: &mut BTreeSet<String>, t
     }
 }
 
+fn make_git_task(
+    command: String,
+    description: &str,
+    source: String,
+    script: String,
+) -> ProjectTask {
+    ProjectTask {
+        workspace: None,
+        command,
+        description: Some(clip_chars(description, MAX_DESCRIPTION_CHARS)),
+        preview: Some(TaskPreview {
+            source,
+            hidden_risk: None,
+            script,
+        }),
+    }
+}
+
 fn push_change_summary_tasks(
-    repo: &RepoInfo,
-    status: &RepoStatus,
-    started: Instant,
-    cancel: &CancelToken,
+    ctx: &GitCtx<'_>,
     seen: &mut BTreeSet<String>,
     tasks: &mut Vec<ProjectTask>,
 ) {
-    let summary = clip_chars(&format_changes_summary(status), MAX_DESCRIPTION_CHARS);
-    if status.unstaged_count > 0 || status.unmerged_count > 0 {
-        let overview = build_status_overview(repo, status, started, cancel);
-        push_unique_task(
-            tasks,
-            seen,
-            ProjectTask {
-                workspace: None,
-                command: String::from("git diff"),
-                description: Some(summary.clone()),
-                preview: Some(TaskPreview {
-                    source: String::from("git status"),
-                    hidden_risk: None,
-                    script: overview,
-                }),
-            },
-        );
-    }
-    if status.staged_count > 0 {
-        let staged_preview = fetch_diff_preview(
-            &repo.toplevel,
+    let summary = format_changes_summary(ctx.status);
+    let overview = (ctx.status.unstaged_count > 0 || ctx.status.unmerged_count > 0)
+        .then(|| build_status_overview(ctx));
+    let staged_preview = (ctx.status.staged_count > 0).then(|| {
+        fetch_diff_preview(
+            &ctx.repo.toplevel,
             &[
                 "diff",
                 "--no-ext-diff",
@@ -1599,52 +1632,84 @@ fn push_change_summary_tasks(
                 "--staged",
                 "--stat",
             ],
-            started,
-            cancel,
+            ctx.started,
+            ctx.cancel,
             "staged changes",
-        );
+        )
+    });
+
+    if ctx.status.unstaged_count > 0
+        && let Some(ref script) = overview
+    {
         push_unique_task(
             tasks,
             seen,
-            ProjectTask {
-                workspace: None,
-                command: String::from("git diff --staged"),
-                description: Some(clip_chars(
-                    &format!("Staged changes · {summary}"),
-                    MAX_DESCRIPTION_CHARS,
-                )),
-                preview: Some(TaskPreview {
-                    source: String::from("git diff --staged"),
-                    hidden_risk: None,
-                    script: staged_preview,
-                }),
-            },
+            make_git_task(
+                String::from("git add -p"),
+                &format!("Stage hunks interactively · {summary}"),
+                String::from("git add -p"),
+                script.clone(),
+            ),
+        );
+    }
+    if ctx.status.staged_count > 0
+        && !ctx.status.unborn
+        && let Some(ref script) = staged_preview
+    {
+        push_unique_task(
+            tasks,
+            seen,
+            make_git_task(
+                String::from("git restore --staged -p"),
+                &format!("Unstage hunks interactively · {summary}"),
+                String::from("git restore --staged -p"),
+                script.clone(),
+            ),
+        );
+    }
+    if let Some(script) = overview {
+        push_unique_task(
+            tasks,
+            seen,
+            make_git_task(
+                String::from("git diff"),
+                &summary,
+                String::from("git status"),
+                script,
+            ),
+        );
+    }
+    if let Some(script) = staged_preview {
+        push_unique_task(
+            tasks,
+            seen,
+            make_git_task(
+                String::from("git diff --staged"),
+                &format!("Staged changes · {summary}"),
+                String::from("git diff --staged"),
+                script,
+            ),
         );
     }
 }
 
-fn build_status_overview(
-    repo: &RepoInfo,
-    status: &RepoStatus,
-    started: Instant,
-    cancel: &CancelToken,
-) -> String {
+fn build_status_overview(ctx: &GitCtx<'_>) -> String {
     let mut lines = Vec::new();
-    lines.push(format!("branch: {}", format_changes_summary(status)));
-    for change in status.changes.iter().take(MAX_CHANGED_PATHS) {
-        let display = sanitize_line(&relative_to_prefix(&repo.prefix, &change.repo_path));
+    lines.push(format!("branch: {}", format_changes_summary(ctx.status)));
+    for change in ctx.status.changes.iter().take(MAX_CHANGED_PATHS) {
+        let display = sanitize_line(&relative_to_prefix(&ctx.repo.prefix, &change.repo_path));
         if !display.is_empty() {
             lines.push(format!("  {:<15} {display}", change.kind.label()));
         }
     }
-    if status.changes.len() > MAX_CHANGED_PATHS {
+    if ctx.status.changes.len() > MAX_CHANGED_PATHS {
         lines.push(String::from(PREVIEW_LIMIT_REACHED));
     } else if let GitOutput::Ok(bytes) = run_git(
-        &repo.toplevel,
+        &ctx.repo.toplevel,
         &["diff", "--no-ext-diff", "--no-textconv", "--stat"],
         MAX_DIFF_STDOUT_BYTES,
-        started,
-        cancel,
+        ctx.started,
+        ctx.cancel,
     ) {
         let stat = sanitize_bounded_text(&String::from_utf8_lossy(&bytes), 20, 1024);
         if !stat.is_empty() {
@@ -1655,105 +1720,340 @@ fn build_status_overview(
     sanitize_bounded_text(&lines.join("\n"), MAX_DIFF_LINES, MAX_DIFF_BYTES)
 }
 
-fn push_path_diff_tasks(
-    repo: &RepoInfo,
-    status: &RepoStatus,
-    started: Instant,
-    cancel: &CancelToken,
+/// Resolved path strings and sensitivity flag for one changed path.
+struct PathActionContext<'a> {
+    change: &'a ChangedPath,
+    cwd_path: String,
+    pathspec: String,
+    display_path: String,
+    repo_pathspec: String,
+    branch: &'a str,
+    sensitive: bool,
+}
+
+fn push_path_action_tasks(
+    ctx: &GitCtx<'_>,
     seen: &mut BTreeSet<String>,
     tasks: &mut Vec<ProjectTask>,
 ) {
-    let branch = format_branch_label(status);
-    for change in status.changes.iter().take(MAX_CHANGED_PATHS) {
-        let cwd_path = relative_to_prefix(&repo.prefix, &change.repo_path);
-        let Some(quoted) = quote_literal_word(&cwd_path) else {
+    let branch = format_branch_label(ctx.status);
+    for change in ctx.status.changes.iter().take(MAX_CHANGED_PATHS) {
+        let cwd_path = relative_to_prefix(&ctx.repo.prefix, &change.repo_path);
+        let Some(pathspec) = quote_literal_pathspec(&cwd_path) else {
             continue;
         };
-        let command = match change.kind {
-            ChangeKind::StagedAndUnstaged if !status.unborn => {
-                format!("git diff HEAD -- {quoted}")
-            }
-            ChangeKind::StagedOnly | ChangeKind::StagedAndUnstaged => {
-                format!("git diff --staged -- {quoted}")
-            }
-            ChangeKind::UnstagedOnly | ChangeKind::Conflict => format!("git diff -- {quoted}"),
-            ChangeKind::Untracked => format!("git diff --no-index -- /dev/null {quoted}"),
+        let display_path = sanitize_line(&cwd_path);
+        let sensitive = is_sensitive_path(&change.repo_path)
+            || change.orig_path.as_deref().is_some_and(is_sensitive_path);
+        let path_ctx = PathActionContext {
+            change,
+            cwd_path,
+            pathspec,
+            display_path,
+            repo_pathspec: format!(":(literal){}", change.repo_path),
+            branch: &branch,
+            sensitive,
         };
 
-        let script = if is_sensitive_path(&change.repo_path) {
-            String::from(HIDDEN_DIFF)
-        } else {
-            match change.kind {
-                ChangeKind::StagedAndUnstaged if !status.unborn => fetch_diff_preview(
-                    &repo.toplevel,
-                    &[
-                        "diff",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "HEAD",
-                        "--",
-                        &change.repo_path,
-                    ],
-                    started,
-                    cancel,
-                    "changed file (no text diff)",
-                ),
-                ChangeKind::StagedOnly | ChangeKind::StagedAndUnstaged => fetch_diff_preview(
-                    &repo.toplevel,
-                    &[
-                        "diff",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--staged",
-                        "--",
-                        &change.repo_path,
-                    ],
-                    started,
-                    cancel,
-                    "staged file (no text diff)",
-                ),
-                ChangeKind::UnstagedOnly | ChangeKind::Conflict => fetch_diff_preview(
-                    &repo.toplevel,
-                    &[
-                        "diff",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--",
-                        &change.repo_path,
-                    ],
-                    started,
-                    cancel,
-                    "modified file (no text diff)",
-                ),
-                ChangeKind::Untracked => build_untracked_preview(&repo.toplevel, &change.repo_path),
+        match change.kind {
+            ChangeKind::UnstagedOnly => push_unstaged_path_tasks(ctx, &path_ctx, seen, tasks),
+            ChangeKind::StagedOnly => push_staged_path_tasks(ctx, &path_ctx, seen, tasks),
+            ChangeKind::StagedAndUnstaged => {
+                push_staged_and_unstaged_path_tasks(ctx, &path_ctx, seen, tasks);
             }
-        };
+            ChangeKind::Untracked => push_untracked_path_tasks(ctx, &path_ctx, seen, tasks),
+            ChangeKind::Conflict => push_conflict_path_tasks(ctx, &path_ctx, seen, tasks),
+        }
+    }
+}
 
-        let detail = change.orig_path.as_deref().map_or_else(
-            || format!("{} · {branch}", change.kind.label()),
-            |orig| {
-                format!(
-                    "{} (from {}) · {branch}",
-                    change.kind.label(),
-                    sanitize_line(orig)
-                )
-            },
+fn path_diff_detail(change: &ChangedPath, branch: &str) -> String {
+    change.orig_path.as_deref().map_or_else(
+        || format!("{} · {branch}", change.kind.label()),
+        |orig| {
+            format!(
+                "{} (from {}) · {branch}",
+                change.kind.label(),
+                sanitize_line(orig)
+            )
+        },
+    )
+}
+
+fn unstage_path_command(ctx: &GitCtx<'_>, path_ctx: &PathActionContext<'_>) -> String {
+    if ctx.status.unborn {
+        return format!("git rm --cached -- {}", path_ctx.pathspec);
+    }
+    if path_ctx.change.is_rename
+        && let Some(orig) = path_ctx.change.orig_path.as_deref()
+        && let Some(orig_spec) = quote_literal_pathspec(&relative_to_prefix(&ctx.repo.prefix, orig))
+    {
+        return format!("git restore --staged -- {orig_spec} {}", path_ctx.pathspec);
+    }
+    format!("git restore --staged -- {}", path_ctx.pathspec)
+}
+
+fn unstage_description(path_ctx: &PathActionContext<'_>) -> String {
+    if path_ctx.change.is_rename
+        && let Some(orig) = path_ctx.change.orig_path.as_deref()
+    {
+        return format!(
+            "Unstage rename (from {}) · {} · {}",
+            sanitize_line(orig),
+            path_ctx.display_path,
+            path_ctx.branch
         );
-        let source = sanitize_line(&cwd_path);
+    }
+    format!(
+        "Unstage file · {} · {}",
+        path_ctx.display_path, path_ctx.branch
+    )
+}
 
+fn fetch_path_diff_or_hidden(
+    ctx: &GitCtx<'_>,
+    path_ctx: &PathActionContext<'_>,
+    scope_arg: Option<&str>,
+    fallback: &str,
+) -> String {
+    if path_ctx.sensitive {
+        return String::from(HIDDEN_DIFF);
+    }
+    let mut args = vec!["diff", "--no-ext-diff", "--no-textconv"];
+    if let Some(scope) = scope_arg {
+        args.push(scope);
+    }
+    args.push("--");
+    args.push(&path_ctx.repo_pathspec);
+    fetch_diff_preview(&ctx.repo.toplevel, &args, ctx.started, ctx.cancel, fallback)
+}
+
+fn push_unstaged_path_tasks(
+    ctx: &GitCtx<'_>,
+    path_ctx: &PathActionContext<'_>,
+    seen: &mut BTreeSet<String>,
+    tasks: &mut Vec<ProjectTask>,
+) {
+    let preview = fetch_path_diff_or_hidden(ctx, path_ctx, None, "modified file (no text diff)");
+    if !path_ctx.sensitive {
         push_unique_task(
             tasks,
             seen,
-            ProjectTask {
-                workspace: None,
-                command,
-                description: Some(clip_chars(&detail, MAX_DESCRIPTION_CHARS)),
-                preview: Some(TaskPreview {
-                    source,
-                    hidden_risk: None,
-                    script,
-                }),
-            },
+            make_git_task(
+                format!("git add -p -- {}", path_ctx.pathspec),
+                &format!(
+                    "Stage hunks · {} · {}",
+                    path_ctx.display_path, path_ctx.branch
+                ),
+                format!("git add -p · {}", path_ctx.display_path),
+                preview.clone(),
+            ),
+        );
+        push_unique_task(
+            tasks,
+            seen,
+            make_git_task(
+                format!("git add -- {}", path_ctx.pathspec),
+                &format!(
+                    "Stage file · {} · {}",
+                    path_ctx.display_path, path_ctx.branch
+                ),
+                format!("git add · {}", path_ctx.display_path),
+                preview.clone(),
+            ),
+        );
+    }
+    push_unique_task(
+        tasks,
+        seen,
+        make_git_task(
+            format!("git diff -- {}", path_ctx.pathspec),
+            &path_diff_detail(path_ctx.change, path_ctx.branch),
+            path_ctx.display_path.clone(),
+            preview,
+        ),
+    );
+}
+
+fn push_staged_path_tasks(
+    ctx: &GitCtx<'_>,
+    path_ctx: &PathActionContext<'_>,
+    seen: &mut BTreeSet<String>,
+    tasks: &mut Vec<ProjectTask>,
+) {
+    let preview = fetch_path_diff_or_hidden(
+        ctx,
+        path_ctx,
+        Some("--staged"),
+        "staged file (no text diff)",
+    );
+    push_unique_task(
+        tasks,
+        seen,
+        make_git_task(
+            unstage_path_command(ctx, path_ctx),
+            &unstage_description(path_ctx),
+            format!("unstage · {}", path_ctx.display_path),
+            preview.clone(),
+        ),
+    );
+    push_unique_task(
+        tasks,
+        seen,
+        make_git_task(
+            format!("git diff --staged -- {}", path_ctx.pathspec),
+            &path_diff_detail(path_ctx.change, path_ctx.branch),
+            path_ctx.display_path.clone(),
+            preview,
+        ),
+    );
+}
+
+fn push_staged_and_unstaged_path_tasks(
+    ctx: &GitCtx<'_>,
+    path_ctx: &PathActionContext<'_>,
+    seen: &mut BTreeSet<String>,
+    tasks: &mut Vec<ProjectTask>,
+) {
+    let unstaged_preview =
+        fetch_path_diff_or_hidden(ctx, path_ctx, None, "modified file (no text diff)");
+    let staged_preview = fetch_path_diff_or_hidden(
+        ctx,
+        path_ctx,
+        Some("--staged"),
+        "staged file (no text diff)",
+    );
+    let head_preview = if ctx.status.unborn {
+        staged_preview.clone()
+    } else {
+        fetch_path_diff_or_hidden(ctx, path_ctx, Some("HEAD"), "changed file (no text diff)")
+    };
+
+    if !path_ctx.sensitive {
+        push_unique_task(
+            tasks,
+            seen,
+            make_git_task(
+                format!("git add -p -- {}", path_ctx.pathspec),
+                &format!(
+                    "Stage hunks · {} · {}",
+                    path_ctx.display_path, path_ctx.branch
+                ),
+                format!("git add -p · {}", path_ctx.display_path),
+                unstaged_preview.clone(),
+            ),
+        );
+        push_unique_task(
+            tasks,
+            seen,
+            make_git_task(
+                format!("git add -- {}", path_ctx.pathspec),
+                &format!(
+                    "Stage file · {} · {}",
+                    path_ctx.display_path, path_ctx.branch
+                ),
+                format!("git add · {}", path_ctx.display_path),
+                unstaged_preview,
+            ),
+        );
+    }
+    push_unique_task(
+        tasks,
+        seen,
+        make_git_task(
+            unstage_path_command(ctx, path_ctx),
+            &unstage_description(path_ctx),
+            format!("unstage · {}", path_ctx.display_path),
+            staged_preview,
+        ),
+    );
+    let diff_cmd = if ctx.status.unborn {
+        format!("git diff --staged -- {}", path_ctx.pathspec)
+    } else {
+        format!("git diff HEAD -- {}", path_ctx.pathspec)
+    };
+    push_unique_task(
+        tasks,
+        seen,
+        make_git_task(
+            diff_cmd,
+            &path_diff_detail(path_ctx.change, path_ctx.branch),
+            path_ctx.display_path.clone(),
+            head_preview,
+        ),
+    );
+}
+
+fn push_untracked_path_tasks(
+    ctx: &GitCtx<'_>,
+    path_ctx: &PathActionContext<'_>,
+    seen: &mut BTreeSet<String>,
+    tasks: &mut Vec<ProjectTask>,
+) {
+    let preview = if path_ctx.sensitive {
+        String::from(HIDDEN_DIFF)
+    } else {
+        build_untracked_preview(&ctx.repo.toplevel, &path_ctx.change.repo_path)
+    };
+    if !path_ctx.sensitive {
+        push_unique_task(
+            tasks,
+            seen,
+            make_git_task(
+                format!("git add -- {}", path_ctx.pathspec),
+                &format!(
+                    "Stage untracked · {} · {}",
+                    path_ctx.display_path, path_ctx.branch
+                ),
+                format!("git add · {}", path_ctx.display_path),
+                preview.clone(),
+            ),
+        );
+    }
+    if let Some(plain_quoted) = quote_literal_word(&path_ctx.cwd_path) {
+        push_unique_task(
+            tasks,
+            seen,
+            make_git_task(
+                format!("git diff --no-index -- /dev/null {plain_quoted}"),
+                &path_diff_detail(path_ctx.change, path_ctx.branch),
+                path_ctx.display_path.clone(),
+                preview,
+            ),
+        );
+    }
+}
+
+fn push_conflict_path_tasks(
+    ctx: &GitCtx<'_>,
+    path_ctx: &PathActionContext<'_>,
+    seen: &mut BTreeSet<String>,
+    tasks: &mut Vec<ProjectTask>,
+) {
+    let preview = fetch_path_diff_or_hidden(ctx, path_ctx, None, "conflict file (no text diff)");
+    push_unique_task(
+        tasks,
+        seen,
+        make_git_task(
+            format!("git diff -- {}", path_ctx.pathspec),
+            &path_diff_detail(path_ctx.change, path_ctx.branch),
+            path_ctx.display_path.clone(),
+            preview.clone(),
+        ),
+    );
+    if !path_ctx.sensitive {
+        push_unique_task(
+            tasks,
+            seen,
+            make_git_task(
+                format!("git add -- {}", path_ctx.pathspec),
+                &format!(
+                    "Mark conflict resolved (stage) · {} · {}",
+                    path_ctx.display_path, path_ctx.branch
+                ),
+                format!("git add · {}", path_ctx.display_path),
+                preview,
+            ),
         );
     }
 }
@@ -1831,96 +2131,394 @@ fn build_untracked_preview(toplevel: &str, repo_path: &str) -> String {
     lines.join("\n")
 }
 
-fn push_branch_tasks(
-    repo: &RepoInfo,
-    started: Instant,
-    cancel: &CancelToken,
+fn push_branch_tasks(ctx: &GitCtx<'_>, seen: &mut BTreeSet<String>, tasks: &mut Vec<ProjectTask>) {
+    let branches = fetch_recent_branches(&ctx.repo.toplevel, ctx.started, ctx.cancel);
+    let merged = if ctx.status.unborn {
+        BTreeSet::new()
+    } else {
+        fetch_merged_branches(&ctx.repo.toplevel, ctx.started, ctx.cancel)
+    };
+    let previous = if ctx.status.unborn {
+        None
+    } else {
+        fetch_previous_branch(ctx, &branches)
+    };
+    let remotes = fetch_untracked_remote_branches(ctx, &branches);
+
+    let overview = format_branch_overview(&branches, &merged);
+    if !branches.is_empty() {
+        let names: Vec<&str> = branches
+            .iter()
+            .take(4)
+            .map(|b| b.display_name.as_str())
+            .collect();
+        let more = if branches.len() > 4 { " …" } else { "" };
+        push_unique_task(
+            tasks,
+            seen,
+            make_git_task(
+                String::from("git log --oneline --decorate --graph -n 15 --branches"),
+                &format!(
+                    "Recent branches ({}): {}{more}",
+                    branches.len(),
+                    names.join(", ")
+                ),
+                String::from("git branches"),
+                overview.clone(),
+            ),
+        );
+        push_unique_task(
+            tasks,
+            seen,
+            make_git_task(
+                String::from("git branch -vv"),
+                &format!("List local branches with upstreams ({})", branches.len()),
+                String::from("git branch -vv"),
+                overview.clone(),
+            ),
+        );
+    }
+
+    let mut log_cache: BTreeMap<String, String> = BTreeMap::new();
+    push_previous_branch_task(
+        ctx,
+        previous.as_deref(),
+        &branches,
+        &mut log_cache,
+        seen,
+        tasks,
+    );
+    push_local_branch_tasks(ctx, &branches, &merged, &mut log_cache, seen, tasks);
+    push_branch_create_rename_tasks(ctx, &overview, seen, tasks);
+    push_remote_track_tasks(ctx, &remotes, seen, tasks);
+    push_merged_delete_tasks(ctx, &branches, &merged, &mut log_cache, seen, tasks);
+}
+
+fn format_branch_overview(branches: &[BranchSummary], merged: &BTreeSet<String>) -> String {
+    let mut lines = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let marker = if branch.is_current {
+            '*'
+        } else if branch.in_other_worktree {
+            '+'
+        } else {
+            ' '
+        };
+        let mut meta = String::new();
+        if !branch.upstream.is_empty() {
+            if branch.track.is_empty() {
+                let _ = write!(meta, " [{}]", branch.upstream);
+            } else {
+                let _ = write!(meta, " [{}: {}]", branch.upstream, branch.track);
+            }
+        }
+        if !branch.is_current && merged.contains(&branch.name) {
+            meta.push_str(" [merged]");
+        }
+        if branch.in_other_worktree {
+            meta.push_str(" [worktree]");
+        }
+        let subject = safe_commit_subject(&branch.subject);
+        lines.push(format!(
+            "{marker} {}  {}  ({}){meta}  {subject}",
+            branch.display_name, branch.short_hash, branch.rel_date
+        ));
+    }
+    sanitize_bounded_text(&lines.join("\n"), MAX_DIFF_LINES, MAX_DIFF_BYTES)
+}
+
+const fn has_dirty_worktree(status: &RepoStatus) -> bool {
+    status.staged_count > 0 || status.unstaged_count > 0 || status.unmerged_count > 0
+}
+
+fn build_switch_preview(ctx: &GitCtx<'_>, header: &str, log_preview: &str) -> String {
+    let mut parts = Vec::new();
+    if !header.is_empty() {
+        parts.push(header.to_owned());
+    }
+    if has_dirty_worktree(ctx.status) {
+        parts.push(String::from(
+            "Note: working tree has uncommitted changes (git switch refuses on conflict).",
+        ));
+    }
+    if !parts.is_empty() {
+        parts.push(String::new());
+    }
+    parts.push(log_preview.to_owned());
+    sanitize_bounded_text(&parts.join("\n"), MAX_DIFF_LINES, MAX_DIFF_BYTES)
+}
+
+fn cached_local_branch_log(
+    ctx: &GitCtx<'_>,
+    branch: &BranchSummary,
+    cache: &mut BTreeMap<String, String>,
+) -> String {
+    if let Some(existing) = cache.get(&branch.name) {
+        return existing.clone();
+    }
+    let subject = safe_commit_subject(&branch.subject);
+    let fallback = format!("{} ({}) {subject}", branch.short_hash, branch.rel_date);
+    let full_ref = format!("refs/heads/{}", branch.name);
+    let log = fetch_ref_log_preview(
+        &ctx.repo.toplevel,
+        &full_ref,
+        &fallback,
+        ctx.started,
+        ctx.cancel,
+    );
+    cache.insert(branch.name.clone(), log.clone());
+    log
+}
+
+fn push_previous_branch_task(
+    ctx: &GitCtx<'_>,
+    previous: Option<&str>,
+    branches: &[BranchSummary],
+    log_cache: &mut BTreeMap<String, String>,
     seen: &mut BTreeSet<String>,
     tasks: &mut Vec<ProjectTask>,
 ) {
-    let branches = fetch_recent_branches(&repo.toplevel, started, cancel);
-    if branches.is_empty() {
+    let Some(prev_name) = previous else {
         return;
-    }
-
-    let names: Vec<&str> = branches.iter().take(4).map(|b| b.name.as_str()).collect();
-    let more = if branches.len() > 4 { " …" } else { "" };
-    let description = clip_chars(
-        &format!(
-            "Recent branches ({}): {}{more}",
-            branches.len(),
-            names.join(", ")
-        ),
-        MAX_DESCRIPTION_CHARS,
+    };
+    let log_preview = branches.iter().find(|b| b.name == prev_name).map_or_else(
+        || {
+            let full_ref = format!("refs/heads/{prev_name}");
+            fetch_ref_log_preview(
+                &ctx.repo.toplevel,
+                &full_ref,
+                prev_name,
+                ctx.started,
+                ctx.cancel,
+            )
+        },
+        |branch| cached_local_branch_log(ctx, branch, log_cache),
     );
-
-    let mut summary_lines = Vec::with_capacity(branches.len());
-    for branch in &branches {
-        let marker = if branch.is_current { '*' } else { ' ' };
-        let subject = safe_commit_subject(&branch.subject);
-        summary_lines.push(format!(
-            "{marker} {}  {}  ({})  {subject}",
-            branch.name, branch.short_hash, branch.rel_date
-        ));
-    }
-    let script = sanitize_bounded_text(&summary_lines.join("\n"), MAX_DIFF_LINES, MAX_DIFF_BYTES);
-
+    let preview = build_switch_preview(ctx, &format!("Previous branch: {prev_name}"), &log_preview);
     push_unique_task(
         tasks,
         seen,
-        ProjectTask {
-            workspace: None,
-            command: String::from("git log --oneline --decorate --graph -n 15 --branches"),
-            description: Some(description),
-            preview: Some(TaskPreview {
-                source: String::from("git branches"),
-                hidden_risk: None,
-                script,
-            }),
-        },
+        make_git_task(
+            String::from("git switch -"),
+            &format!("Switch to previous branch ({prev_name})"),
+            format!("git switch - ({prev_name})"),
+            preview,
+        ),
     );
+}
 
+fn push_local_branch_tasks(
+    ctx: &GitCtx<'_>,
+    branches: &[BranchSummary],
+    merged: &BTreeSet<String>,
+    log_cache: &mut BTreeMap<String, String>,
+    seen: &mut BTreeSet<String>,
+    tasks: &mut Vec<ProjectTask>,
+) {
     let mut emitted = 0_usize;
-    for branch in &branches {
+    for branch in branches {
         if emitted >= MAX_BRANCH_TASKS {
             break;
         }
-        if branch.is_current || !is_safe_git_ref(&branch.name) {
+        if branch.is_current || !branch.safe_ref {
             continue;
         }
         let Some(quoted) = quote_literal_word(&branch.name) else {
             continue;
         };
         let subject = safe_commit_subject(&branch.subject);
-        let desc = clip_chars(
-            &format!("Branch {} · {} · {subject}", branch.name, branch.rel_date),
-            MAX_DESCRIPTION_CHARS,
-        );
-        let log_preview = fetch_branch_log_preview(
-            &repo.toplevel,
-            &branch.name,
-            &branch.short_hash,
-            &branch.rel_date,
-            &subject,
-            started,
-            cancel,
-        );
-        let command = format!("git log --oneline -n 10 {quoted}");
+        let log_preview = cached_local_branch_log(ctx, branch, log_cache);
+
+        if !branch.in_other_worktree {
+            let mut header_bits = Vec::new();
+            if !branch.upstream.is_empty() {
+                if branch.track.is_empty() {
+                    header_bits.push(format!("tracks {}", branch.upstream));
+                } else {
+                    header_bits.push(format!("tracks {} ({})", branch.upstream, branch.track));
+                }
+            }
+            if merged.contains(&branch.name) {
+                header_bits.push(String::from("merged into HEAD"));
+            }
+            let switch_preview = build_switch_preview(ctx, &header_bits.join(" · "), &log_preview);
+            let track_note = if branch.track.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", branch.track)
+            };
+            push_unique_task(
+                tasks,
+                seen,
+                make_git_task(
+                    format!("git switch -- {quoted}"),
+                    &format!(
+                        "Switch to {} · {}{track_note} · {subject}",
+                        branch.display_name, branch.rel_date
+                    ),
+                    format!("git switch {}", branch.display_name),
+                    switch_preview,
+                ),
+            );
+        }
+
         push_unique_task(
             tasks,
             seen,
-            ProjectTask {
-                workspace: None,
-                command,
-                description: Some(desc),
-                preview: Some(TaskPreview {
-                    source: branch.name.clone(),
-                    hidden_risk: None,
-                    script: log_preview,
-                }),
-            },
+            make_git_task(
+                format!("git log --oneline -n 10 {quoted} --"),
+                &format!(
+                    "Branch {} · {} · {subject}",
+                    branch.display_name, branch.rel_date
+                ),
+                branch.display_name.clone(),
+                log_preview,
+            ),
         );
         emitted = emitted.saturating_add(1);
+    }
+}
+
+fn push_branch_create_rename_tasks(
+    ctx: &GitCtx<'_>,
+    overview: &str,
+    seen: &mut BTreeSet<String>,
+    tasks: &mut Vec<ProjectTask>,
+) {
+    let current_label = format_branch_label(ctx.status);
+
+    // Create a new branch from HEAD (trailing space so Enter places cursor ready to type).
+    let mut create_lines = vec![
+        format!("Base: {current_label}"),
+        String::from("Type a new branch name after `git switch -c ` and press Enter."),
+        String::from("Submitting without a name exits safely without creating a branch."),
+    ];
+    if !overview.is_empty() {
+        create_lines.push(String::new());
+        create_lines.push(overview.to_owned());
+    }
+    push_unique_task(
+        tasks,
+        seen,
+        make_git_task(
+            String::from("git switch -c "),
+            &format!("Create branch from {current_label} · type new name"),
+            String::from("git switch -c"),
+            sanitize_bounded_text(&create_lines.join("\n"), MAX_DIFF_LINES, MAX_DIFF_BYTES),
+        ),
+    );
+
+    // Rename the current branch when on a named branch (not detached HEAD).
+    if !ctx.status.detached && !ctx.status.branch.is_empty() {
+        let rename_script = format!(
+            "Current branch: {}\nType the new branch name after `git branch -m ` and press Enter.\nSubmitting without a name exits safely without renaming.",
+            ctx.status.branch
+        );
+        push_unique_task(
+            tasks,
+            seen,
+            make_git_task(
+                String::from("git branch -m "),
+                &format!("Rename branch {} · type new name", ctx.status.branch),
+                String::from("git branch -m"),
+                rename_script,
+            ),
+        );
+    }
+}
+
+fn push_remote_track_tasks(
+    ctx: &GitCtx<'_>,
+    remotes: &[RemoteBranchSummary],
+    seen: &mut BTreeSet<String>,
+    tasks: &mut Vec<ProjectTask>,
+) {
+    for remote in remotes.iter().take(MAX_REMOTE_TRACK_TASKS) {
+        let Some(quoted) = quote_literal_word(&remote.full_name) else {
+            continue;
+        };
+        let subject = safe_commit_subject(&remote.subject);
+        let fallback = format!("{} ({}) {subject}", remote.short_hash, remote.rel_date);
+        let full_ref = format!("refs/remotes/{}", remote.full_name);
+        let log_preview = fetch_ref_log_preview(
+            &ctx.repo.toplevel,
+            &full_ref,
+            &fallback,
+            ctx.started,
+            ctx.cancel,
+        );
+        let preview = build_switch_preview(
+            ctx,
+            &format!(
+                "Creates local branch {} tracking {}",
+                remote.short_branch, remote.full_name
+            ),
+            &log_preview,
+        );
+        push_unique_task(
+            tasks,
+            seen,
+            make_git_task(
+                format!("git switch --track -- {quoted}"),
+                &format!(
+                    "Track remote {} · {} · {subject}",
+                    remote.full_name, remote.rel_date
+                ),
+                format!("git switch --track {}", remote.full_name),
+                preview,
+            ),
+        );
+    }
+}
+
+fn push_merged_delete_tasks(
+    ctx: &GitCtx<'_>,
+    branches: &[BranchSummary],
+    merged: &BTreeSet<String>,
+    log_cache: &mut BTreeMap<String, String>,
+    seen: &mut BTreeSet<String>,
+    tasks: &mut Vec<ProjectTask>,
+) {
+    let current_label = format_branch_label(ctx.status);
+    let mut deleted_offered = 0_usize;
+    for branch in branches {
+        if deleted_offered >= MAX_MERGED_DELETE_TASKS {
+            break;
+        }
+        if branch.is_current
+            || branch.in_other_worktree
+            || !branch.safe_ref
+            || is_protected_branch(&branch.name)
+            || !merged.contains(&branch.name)
+        {
+            continue;
+        }
+        let Some(quoted) = quote_literal_word(&branch.name) else {
+            continue;
+        };
+        let log_preview = cached_local_branch_log(ctx, branch, log_cache);
+        let script = sanitize_bounded_text(
+            &format!(
+                "Safe delete (-d): {} is already merged into {current_label}.\n\n{log_preview}",
+                branch.display_name
+            ),
+            MAX_DIFF_LINES,
+            MAX_DIFF_BYTES,
+        );
+        push_unique_task(
+            tasks,
+            seen,
+            make_git_task(
+                format!("git branch -d -- {quoted}"),
+                &format!(
+                    "Delete merged branch {} · merged into {current_label}",
+                    branch.display_name
+                ),
+                format!("git branch -d {}", branch.display_name),
+                script,
+            ),
+        );
+        deleted_offered = deleted_offered.saturating_add(1);
     }
 }
 
@@ -1936,7 +2534,7 @@ fn fetch_recent_branches(
             "for-each-ref",
             "--sort=-committerdate",
             &count_arg,
-            "--format=%(HEAD)%1f%(refname:short)%1f%(objectname:short)%1f%(committerdate:relative)%1f%(contents:subject)",
+            "--format=%(HEAD)%1f%(refname:short)%1f%(objectname:short)%1f%(committerdate:relative)%1f%(upstream:short)%1f%(upstream:track,nobracket)%1f%(worktreepath)%1f%(contents:subject)",
             "refs/heads",
         ],
         MAX_GIT_STDOUT_BYTES,
@@ -1950,16 +2548,139 @@ fn fetch_recent_branches(
     for line in text.lines() {
         let mut parts = line.split('\u{1f}');
         let head = parts.next().unwrap_or_default();
-        let name = sanitize_line(parts.next().unwrap_or_default());
+        let raw_name = parts.next().unwrap_or_default();
         let short_hash = sanitize_line(parts.next().unwrap_or_default());
         let rel_date = sanitize_line(parts.next().unwrap_or_default());
+        let upstream = sanitize_line(parts.next().unwrap_or_default());
+        let track = sanitize_line(parts.next().unwrap_or_default());
+        let worktree = parts.next().unwrap_or_default().trim();
         let subject = sanitize_line(parts.next().unwrap_or_default());
-        if name.is_empty() {
+        let display_name = sanitize_line(raw_name);
+        if display_name.is_empty() {
             continue;
         }
+        let is_current = head.trim() == "*";
         out.push(BranchSummary {
-            is_current: head.trim() == "*",
-            name,
+            is_current,
+            in_other_worktree: !is_current && !worktree.is_empty(),
+            safe_ref: is_safe_git_ref(raw_name),
+            name: raw_name.to_owned(),
+            display_name,
+            short_hash,
+            rel_date,
+            upstream,
+            track,
+            subject,
+        });
+    }
+    out
+}
+
+fn fetch_merged_branches(
+    toplevel: &str,
+    started: Instant,
+    cancel: &CancelToken,
+) -> BTreeSet<String> {
+    let GitOutput::Ok(bytes) = run_git(
+        toplevel,
+        &[
+            "for-each-ref",
+            "--merged",
+            "HEAD",
+            "--format=%(refname:short)",
+            "refs/heads",
+        ],
+        MAX_GIT_STDOUT_BYTES,
+        started,
+        cancel,
+    ) else {
+        return BTreeSet::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    text.lines()
+        .map(|line| line.trim_end_matches(['\r', '\n']))
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn fetch_previous_branch(ctx: &GitCtx<'_>, branches: &[BranchSummary]) -> Option<String> {
+    let GitOutput::Ok(bytes) = run_git(
+        &ctx.repo.toplevel,
+        &[
+            "rev-parse",
+            "--verify",
+            "-q",
+            "--symbolic-full-name",
+            "@{-1}",
+        ],
+        MAX_GIT_STDOUT_BYTES,
+        ctx.started,
+        ctx.cancel,
+    ) else {
+        return None;
+    };
+    let text = String::from_utf8(bytes).ok()?;
+    let full = text.trim_end_matches(['\r', '\n']);
+    let name = full.strip_prefix("refs/heads/")?;
+    if !is_safe_git_ref(name) {
+        return None;
+    }
+    if !ctx.status.detached && name == ctx.status.branch {
+        return None;
+    }
+    if branches
+        .iter()
+        .any(|b| b.name == name && b.in_other_worktree)
+    {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+fn fetch_untracked_remote_branches(
+    ctx: &GitCtx<'_>,
+    local_branches: &[BranchSummary],
+) -> Vec<RemoteBranchSummary> {
+    let local_names: BTreeSet<&str> = local_branches.iter().map(|b| b.name.as_str()).collect();
+    let count_arg = format!("--count={MAX_REMOTE_BRANCHES}");
+    let GitOutput::Ok(bytes) = run_git(
+        &ctx.repo.toplevel,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            &count_arg,
+            "--format=%(refname:short)%1f%(refname:lstrip=3)%1f%(objectname:short)%1f%(committerdate:relative)%1f%(symref)%1f%(contents:subject)",
+            "refs/remotes",
+        ],
+        MAX_GIT_STDOUT_BYTES,
+        ctx.started,
+        ctx.cancel,
+    ) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split('\u{1f}');
+        let full_name = parts.next().unwrap_or_default();
+        let short_branch = parts.next().unwrap_or_default();
+        let short_hash = sanitize_line(parts.next().unwrap_or_default());
+        let rel_date = sanitize_line(parts.next().unwrap_or_default());
+        let symref = parts.next().unwrap_or_default();
+        let subject = sanitize_line(parts.next().unwrap_or_default());
+        if !symref.trim().is_empty()
+            || !full_name.contains('/')
+            || short_branch.is_empty()
+            || local_names.contains(short_branch)
+            || !is_safe_git_ref(full_name)
+            || !is_safe_git_ref(short_branch)
+        {
+            continue;
+        }
+        out.push(RemoteBranchSummary {
+            full_name: full_name.to_owned(),
+            short_branch: short_branch.to_owned(),
             short_hash,
             rel_date,
             subject,
@@ -1968,20 +2689,16 @@ fn fetch_recent_branches(
     out
 }
 
-fn fetch_branch_log_preview(
+fn fetch_ref_log_preview(
     toplevel: &str,
-    branch: &str,
-    short_hash: &str,
-    rel_date: &str,
-    subject: &str,
+    full_ref: &str,
+    fallback: &str,
     started: Instant,
     cancel: &CancelToken,
 ) -> String {
-    let fallback = format!("{short_hash} ({rel_date}) {subject}");
-    let ref_name = format!("refs/heads/{branch}");
     match run_git(
         toplevel,
-        &["log", "-n", "8", "--format=%h %cs %s", &ref_name],
+        &["log", "-n", "8", "--format=%h %cs %s", full_ref, "--"],
         MAX_DIFF_STDOUT_BYTES,
         started,
         cancel,
@@ -1990,33 +2707,26 @@ fn fetch_branch_log_preview(
             let text = String::from_utf8_lossy(&bytes);
             let sanitized = sanitize_bounded_text(&text, MAX_DIFF_LINES, MAX_DIFF_BYTES);
             if sanitized.is_empty() {
-                fallback
+                fallback.to_owned()
             } else {
                 sanitized
             }
         }
         GitOutput::Overflow => format!("{fallback}\n{PREVIEW_LIMIT_REACHED}"),
-        GitOutput::Failed => fallback,
+        GitOutput::Failed => fallback.to_owned(),
     }
 }
 
-fn push_commit_tasks(
-    repo: &RepoInfo,
-    status: &RepoStatus,
-    started: Instant,
-    cancel: &CancelToken,
-    seen: &mut BTreeSet<String>,
-    tasks: &mut Vec<ProjectTask>,
-) {
-    if status.unborn {
+fn push_commit_tasks(ctx: &GitCtx<'_>, seen: &mut BTreeSet<String>, tasks: &mut Vec<ProjectTask>) {
+    if ctx.status.unborn {
         return;
     }
-    let commits = fetch_recent_commits(&repo.toplevel, started, cancel);
+    let commits = fetch_recent_commits(&ctx.repo.toplevel, ctx.started, ctx.cancel);
     if commits.is_empty() {
         return;
     }
 
-    let branch_summary = format_changes_summary(status);
+    let branch_summary = format_changes_summary(ctx.status);
     let log_lines: Vec<String> = commits
         .iter()
         .map(|c| {
@@ -2033,25 +2743,18 @@ fn push_commit_tasks(
     push_unique_task(
         tasks,
         seen,
-        ProjectTask {
-            workspace: None,
-            command: String::from("git log -n 10 --oneline --decorate"),
-            description: Some(clip_chars(
-                &format!("Recent commits · {branch_summary}"),
-                MAX_DESCRIPTION_CHARS,
-            )),
-            preview: Some(TaskPreview {
-                source: String::from("git log"),
-                hidden_risk: None,
-                script: log_script,
-            }),
-        },
+        make_git_task(
+            String::from("git log -n 10 --oneline --decorate"),
+            &format!("Recent commits · {branch_summary}"),
+            String::from("git log"),
+            log_script,
+        ),
     );
 
     if let Some(head) = commits.first() {
         let head_subject = safe_commit_subject(&head.subject);
         let show_preview = fetch_diff_preview(
-            &repo.toplevel,
+            &ctx.repo.toplevel,
             &[
                 "show",
                 "--stat",
@@ -2060,26 +2763,19 @@ fn push_commit_tasks(
                 "--format=medium",
                 "HEAD",
             ],
-            started,
-            cancel,
+            ctx.started,
+            ctx.cancel,
             &format!("{} {head_subject}", head.short_hash),
         );
         push_unique_task(
             tasks,
             seen,
-            ProjectTask {
-                workspace: None,
-                command: String::from("git show --stat HEAD"),
-                description: Some(clip_chars(
-                    &format!("Latest commit {}: {head_subject}", head.short_hash),
-                    MAX_DESCRIPTION_CHARS,
-                )),
-                preview: Some(TaskPreview {
-                    source: String::from("HEAD"),
-                    hidden_risk: None,
-                    script: show_preview,
-                }),
-            },
+            make_git_task(
+                String::from("git show --stat HEAD"),
+                &format!("Latest commit {}: {head_subject}", head.short_hash),
+                String::from("HEAD"),
+                show_preview,
+            ),
         );
     }
 }
@@ -2159,14 +2855,60 @@ fn safe_commit_subject(subject: &str) -> String {
     }
 }
 
-/// Returns `true` when `branch` is safe to pass as a positional Git ref argument.
-fn is_safe_git_ref(branch: &str) -> bool {
-    !branch.is_empty()
-        && !branch.starts_with('-')
-        && !branch.contains("..")
-        && !branch.contains(':')
-        && !branch.chars().any(is_unsafe_display_char)
-        && quote_literal_word(branch).is_some()
+/// Quotes `path` as a Git literal pathspec (`:(literal)<path>`), disabling
+/// globbing and pathspec magic while keeping the word shell-literal.
+fn quote_literal_pathspec(path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    quote_literal_word(&format!(":(literal){path}"))
+}
+
+/// Returns `true` for long-lived default branches that F4 should not offer to delete.
+fn is_protected_branch(branch: &str) -> bool {
+    matches!(
+        branch,
+        "main" | "master" | "trunk" | "develop" | "dev" | "production" | "prod" | "release"
+    )
+}
+
+/// Returns `true` when `ref_name` is safe to pass as a Git branch/ref argument.
+///
+/// Enforces conservative `git check-ref-format` rules and rejects leading
+/// dashes, revision operators, control/invisible characters, and ambiguous
+/// symbolic names (`@`, `HEAD`).
+fn is_safe_git_ref(ref_name: &str) -> bool {
+    const MAX_REF_BYTES: usize = 255;
+    if ref_name.is_empty()
+        || ref_name.len() > MAX_REF_BYTES
+        || ref_name.starts_with('-')
+        || ref_name.starts_with('/')
+        || ref_name.ends_with('/')
+        || ref_name.starts_with('.')
+        || ref_name.ends_with('.')
+        || matches!(ref_name, "@" | "HEAD")
+        || ref_name.contains("..")
+        || ref_name.contains("@{")
+        || ref_name.contains("//")
+    {
+        return false;
+    }
+    if ref_name.chars().any(|ch| {
+        ch.is_whitespace()
+            || is_unsafe_display_char(ch)
+            || matches!(ch, ':' | '\\' | '~' | '^' | '?' | '*' | '[')
+    }) {
+        return false;
+    }
+    for component in ref_name.split('/') {
+        let has_lock_ext = Path::new(component)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"));
+        if component.is_empty() || component.starts_with('.') || has_lock_ext {
+            return false;
+        }
+    }
+    quote_literal_word(ref_name).is_some()
 }
 
 /// Converts a repo-root-relative path into a path relative to `prefix` (the cwd within the repo).
@@ -2429,31 +3171,112 @@ mod tests {
         assert_eq!(git(""), Vec::<ProjectTask>::new());
     }
 
-    #[test]
-    fn git_produces_safe_read_only_tasks_diffs_and_branches() {
+    fn run_git_stdout(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("LC_ALL", "C")
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn assert_safe_staged_command(command: &str) {
+        let allowed_prefixes = [
+            "git add -p",
+            "git add -- ",
+            "git restore --staged -p",
+            "git restore --staged -- ",
+            "git rm --cached -- ",
+            "git diff",
+            "git switch -",
+            "git switch -c ",
+            "git switch -- ",
+            "git switch --track -- ",
+            "git branch -vv",
+            "git branch -m ",
+            "git branch -d -- ",
+            "git log",
+            "git show",
+        ];
+        assert!(
+            allowed_prefixes
+                .iter()
+                .any(|prefix| command.starts_with(prefix)),
+            "unexpected Git command: {command}"
+        );
+        // Never offer destructive defaults or force flags.
+        for forbidden in [
+            " -D ",
+            " -f ",
+            " --force",
+            " --hard",
+            " --discard-changes",
+            "git clean",
+            "git reset",
+            "git push",
+            "git checkout",
+        ] {
+            assert!(
+                !command.contains(forbidden),
+                "destructive flag {forbidden:?} in command: {command}"
+            );
+        }
+    }
+
+    fn init_mixed_changes_repo() -> TempDir {
         let dir = init_repo();
         let root = dir.path();
-
-        // Create a second branch with a commit, then switch back to main.
         run_git_ok(root, &["checkout", "-b", "feature/inspect"]);
         fs::write(root.join("feature.txt"), "branch work\n").expect("write");
         run_git_ok(root, &["add", "feature.txt"]);
         run_git_ok(root, &["commit", "-m", "add feature note"]);
         run_git_ok(root, &["checkout", "main"]);
 
-        // Create unstaged, staged, untracked, and sensitive changes.
         fs::write(root.join("lib.rs"), "pub fn answer() -> u32 {\n    43\n}\n").expect("modify");
         fs::write(root.join("staged.rs"), "pub const VERSION: u32 = 1;\n").expect("write staged");
         run_git_ok(root, &["add", "staged.rs"]);
+        fs::write(root.join("README.md"), "# Hello\n\nstaged line\n").expect("stage readme");
+        run_git_ok(root, &["add", "README.md"]);
+        fs::write(
+            root.join("README.md"),
+            "# Hello\n\nstaged line\nunstaged line\n",
+        )
+        .expect("modify readme");
         fs::write(
             root.join("new file.txt"),
             "hello \x1b[31mworld\x1b[0m\nTOKEN=ghp_1234567890abcdefghij123456\n",
         )
         .expect("write untracked");
         fs::write(root.join(".env"), "SECRET_KEY=must_never_leak\n").expect("write env");
+        dir
+    }
+
+    #[test]
+    fn git_discovery_is_read_only_and_sanitizes_all_actions() {
+        let dir = init_mixed_changes_repo();
+        let root = dir.path();
+
+        let status_before = run_git_stdout(root, &["status", "--porcelain=v2", "--branch"]);
+        let head_before = run_git_stdout(root, &["rev-parse", "HEAD"]);
+        let branches_before = run_git_stdout(root, &["branch", "--list"]);
 
         let tasks = git(root.to_str().expect("utf8"));
         assert_ne!(tasks, Vec::<ProjectTask>::new());
+
+        assert_eq!(
+            status_before,
+            run_git_stdout(root, &["status", "--porcelain=v2", "--branch"])
+        );
+        assert_eq!(head_before, run_git_stdout(root, &["rev-parse", "HEAD"]));
+        assert_eq!(branches_before, run_git_stdout(root, &["branch", "--list"]));
 
         for task in &tasks {
             assert_eq!(task.workspace, None, "workspace must be None: {task:?}");
@@ -2461,70 +3284,19 @@ mod tests {
                 task.description.as_deref().is_some_and(|d| !d.is_empty()),
                 "expected description on {task:?}"
             );
-            assert!(
-                task.command.starts_with("git diff")
-                    || task.command.starts_with("git log")
-                    || task.command.starts_with("git show"),
-                "non-inspection command: {}",
-                task.command
-            );
+            assert_safe_staged_command(&task.command);
             let preview_text = task.preview.as_ref().map_or_default(|p| p.script.as_str());
-            assert!(
-                !preview_text.contains("must_never_leak"),
-                "leaked .env in {task:?}"
-            );
-            assert!(
-                !preview_text.contains("ghp_1234567890"),
-                "leaked token in {task:?}"
-            );
-            assert!(!preview_text.contains('\x1b'), "leaked ANSI in {task:?}");
+            assert!(!preview_text.contains("must_never_leak"));
+            assert!(!preview_text.contains("ghp_1234567890"));
+            assert!(!preview_text.contains('\x1b'));
         }
 
-        // Per-path diff for modified lib.rs.
-        let lib_task = tasks
-            .iter()
-            .find(|t| t.command == "git diff -- lib.rs")
-            .expect("lib.rs diff task");
-        let lib_preview = lib_task.preview.as_ref().expect("lib preview");
-        assert_eq!(lib_preview.source, "lib.rs");
+        // Sensitive .env diff is hidden and never offered for staging.
         assert!(
-            lib_preview.script.contains("-    42"),
-            "{}",
-            lib_preview.script
+            !tasks
+                .iter()
+                .any(|t| t.command.starts_with("git add") && t.command.contains(".env"))
         );
-        assert!(
-            lib_preview.script.contains("+    43"),
-            "{}",
-            lib_preview.script
-        );
-
-        // Per-path diff for staged file.
-        let staged_task = tasks
-            .iter()
-            .find(|t| t.command == "git diff --staged -- staged.rs")
-            .expect("staged.rs diff task");
-        assert!(
-            staged_task
-                .preview
-                .as_ref()
-                .expect("staged preview")
-                .script
-                .contains("VERSION")
-        );
-
-        // Untracked file with space is shell-quoted and sanitized.
-        let untracked_task = tasks
-            .iter()
-            .find(|t| t.command == "git diff --no-index -- /dev/null 'new file.txt'")
-            .expect("untracked task");
-        let untracked_script = &untracked_task.preview.as_ref().expect("preview").script;
-        assert!(
-            untracked_script.contains("+hello world"),
-            "{untracked_script}"
-        );
-        assert!(untracked_script.contains(HIDDEN_LINE), "{untracked_script}");
-
-        // Sensitive .env diff is hidden.
         let env_task = tasks
             .iter()
             .find(|t| t.command.contains(".env"))
@@ -2533,24 +3305,120 @@ mod tests {
             env_task.preview.as_ref().expect("env preview").script,
             HIDDEN_DIFF
         );
+    }
 
-        // Recent branches summary and feature branch inspection exist.
+    #[test]
+    fn git_emits_hunk_staging_per_path_and_branch_switch_rows() {
+        let dir = init_mixed_changes_repo();
+        let tasks = git(dir.path().to_str().expect("utf8"));
+
+        // Repo-wide interactive hunk staging and unstaging.
+        assert!(tasks.iter().any(|t| t.command == "git add -p"));
+        assert!(tasks.iter().any(|t| t.command == "git restore --staged -p"));
+
+        // Modified lib.rs: patch stage, full stage, and diff with hunk preview.
+        let lib_patch = tasks
+            .iter()
+            .find(|t| t.command == "git add -p -- ':(literal)lib.rs'")
+            .expect("lib.rs add -p task");
         assert!(
-            tasks.iter().any(|t| t.preview.as_ref().is_some_and(
-                |p| p.source == "git branches" && p.script.contains("feature/inspect")
-            )),
-            "expected recent branches summary in {tasks:?}"
+            lib_patch
+                .preview
+                .as_ref()
+                .expect("preview")
+                .script
+                .contains("+    43")
         );
         assert!(
             tasks
                 .iter()
-                .any(|t| t.command == "git log --oneline -n 10 feature/inspect"),
-            "expected branch inspection command in {tasks:?}"
+                .any(|t| t.command == "git add -- ':(literal)lib.rs'")
+        );
+        let lib_diff = tasks
+            .iter()
+            .find(|t| t.command == "git diff -- ':(literal)lib.rs'")
+            .expect("lib.rs diff task");
+        let lib_preview = lib_diff.preview.as_ref().expect("lib preview");
+        assert_eq!(lib_preview.source, "lib.rs");
+        assert!(lib_preview.script.contains("-    42"));
+        assert!(lib_preview.script.contains("+    43"));
+
+        // Staged file and staged+modified file rows.
+        assert!(
+            tasks
+                .iter()
+                .any(|t| t.command == "git restore --staged -- ':(literal)staged.rs'")
+        );
+        assert!(
+            tasks
+                .iter()
+                .any(|t| t.command == "git diff --staged -- ':(literal)staged.rs'")
+        );
+        for cmd in [
+            "git add -p -- ':(literal)README.md'",
+            "git add -- ':(literal)README.md'",
+            "git restore --staged -- ':(literal)README.md'",
+            "git diff HEAD -- ':(literal)README.md'",
+        ] {
+            assert!(tasks.iter().any(|t| t.command == cmd), "missing {cmd}");
+        }
+
+        // Untracked file with space gets literal add + sanitized no-index diff, never add -p.
+        assert!(
+            tasks
+                .iter()
+                .any(|t| t.command == "git add -- ':(literal)new file.txt'")
+        );
+        assert!(
+            !tasks
+                .iter()
+                .any(|t| t.command == "git add -p -- ':(literal)new file.txt'")
+        );
+        let untracked = tasks
+            .iter()
+            .find(|t| t.command == "git diff --no-index -- /dev/null 'new file.txt'")
+            .expect("untracked task");
+        let untracked_script = &untracked.preview.as_ref().expect("preview").script;
+        assert!(untracked_script.contains("+hello world"));
+        assert!(untracked_script.contains(HIDDEN_LINE));
+
+        // Branch overview, switch actions, create/rename, and inspection.
+        assert!(tasks.iter().any(|t| {
+            t.preview
+                .as_ref()
+                .is_some_and(|p| p.source == "git branches" && p.script.contains("feature/inspect"))
+        }));
+        for cmd in [
+            "git branch -vv",
+            "git switch -",
+            "git switch -- feature/inspect",
+            "git log --oneline -n 10 feature/inspect --",
+            "git switch -c ",
+            "git branch -m ",
+        ] {
+            assert!(tasks.iter().any(|t| t.command == cmd), "missing {cmd}");
+        }
+        let switch_feature = tasks
+            .iter()
+            .find(|t| t.command == "git switch -- feature/inspect")
+            .expect("switch feature/inspect");
+        assert!(
+            switch_feature
+                .preview
+                .as_ref()
+                .expect("preview")
+                .script
+                .contains("uncommitted changes")
+        );
+        assert!(
+            !tasks
+                .iter()
+                .any(|t| t.command == "git branch -d -- feature/inspect")
         );
     }
 
     #[test]
-    fn git_ignores_untrusted_fsmonitor_hooks_external_diff_and_textconv() {
+    fn git_ignores_untrusted_fsmonitor_hooks_external_diff_textconv_and_gpg() {
         let dir = init_repo();
         let root = dir.path();
         let marker = root.join("pwned.txt");
@@ -2559,6 +3427,8 @@ mod tests {
         run_git_ok(root, &["config", "core.fsmonitor", &cmd]);
         run_git_ok(root, &["config", "diff.external", &cmd]);
         run_git_ok(root, &["config", "diff.evil.textconv", &cmd]);
+        run_git_ok(root, &["config", "log.showSignature", "true"]);
+        run_git_ok(root, &["config", "gpg.program", &cmd]);
         fs::write(root.join(".gitattributes"), "*.rs diff=evil\n").expect("write attrs");
         fs::write(root.join("lib.rs"), "pub fn answer() -> u32 {\n    99\n}\n").expect("modify");
 
@@ -2644,7 +3514,7 @@ mod tests {
         let tasks = git(root.to_str().expect("utf8"));
         let readme = tasks
             .iter()
-            .find(|t| t.command == "git diff -- README.md")
+            .find(|t| t.command == "git diff -- ':(literal)README.md'")
             .expect("README diff task");
         let preview = readme.preview.as_ref().expect("README preview");
         assert_eq!(preview.boundary(), Some("preview limit reached"));
@@ -2660,7 +3530,7 @@ mod tests {
 
         let renamed = tasks
             .iter()
-            .find(|t| t.command == "git diff --staged -- renamed.rs")
+            .find(|t| t.command == "git diff --staged -- ':(literal)renamed.rs'")
             .expect("renamed task");
         assert!(
             renamed
@@ -2670,6 +3540,13 @@ mod tests {
             "expected rename provenance in {:?}",
             renamed.description
         );
+        // Unstaging a rename restores both old and new literal pathspecs.
+        assert!(
+            tasks.iter().any(|t| {
+                t.command == "git restore --staged -- ':(literal)lib.rs' ':(literal)renamed.rs'"
+            }),
+            "expected rename unstage command covering both paths in {tasks:?}"
+        );
     }
 
     #[test]
@@ -2678,6 +3555,8 @@ mod tests {
         let clean_tasks = git(clean.path().to_str().expect("utf8"));
         assert_ne!(clean_tasks, Vec::<ProjectTask>::new());
         assert!(clean_tasks.iter().all(|t| t.workspace.is_none()));
+        assert!(clean_tasks.iter().any(|t| t.command == "git switch -c "));
+        assert!(clean_tasks.iter().any(|t| t.command == "git branch -m "));
         assert!(
             clean_tasks
                 .iter()
@@ -2697,9 +3576,23 @@ mod tests {
         assert!(
             unborn_tasks
                 .iter()
-                .any(|t| t.command == "git diff --staged -- first.rs"),
+                .any(|t| t.command == "git diff --staged -- ':(literal)first.rs'"),
             "expected staged diff on unborn repo in {unborn_tasks:?}"
         );
+        // Unborn repo uses `git rm --cached` instead of `git restore --staged`.
+        assert!(
+            unborn_tasks
+                .iter()
+                .any(|t| t.command == "git rm --cached -- ':(literal)first.rs'"),
+            "expected git rm --cached on unborn repo in {unborn_tasks:?}"
+        );
+        assert!(
+            !unborn_tasks
+                .iter()
+                .any(|t| t.command.starts_with("git restore --staged")),
+            "must not emit git restore --staged on unborn repo"
+        );
+        assert!(unborn_tasks.iter().any(|t| t.command == "git switch -c "));
     }
 
     #[test]
@@ -2717,12 +3610,357 @@ mod tests {
 
         let tasks = git(sub.to_str().expect("utf8"));
         assert!(
-            tasks.iter().any(|t| t.command == "git diff -- inside.rs"),
-            "expected cwd-relative inside.rs in {tasks:?}"
+            tasks
+                .iter()
+                .any(|t| t.command == "git diff -- ':(literal)inside.rs'"),
+            "expected cwd-relative literal inside.rs in {tasks:?}"
         );
         assert!(
-            tasks.iter().any(|t| t.command == "git diff -- ../lib.rs"),
-            "expected cwd-relative ../lib.rs in {tasks:?}"
+            tasks
+                .iter()
+                .any(|t| t.command == "git add -p -- ':(literal)../lib.rs'"),
+            "expected cwd-relative literal add -p ../lib.rs in {tasks:?}"
         );
+        assert!(
+            tasks
+                .iter()
+                .any(|t| t.command == "git diff -- ':(literal)../lib.rs'"),
+            "expected cwd-relative literal ../lib.rs in {tasks:?}"
+        );
+    }
+
+    #[test]
+    fn git_literal_pathspecs_stage_and_unstage_tricky_filenames_in_temp_repo() {
+        let dir = init_repo();
+        let root = dir.path();
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).expect("mkdir");
+
+        for tricky in [
+            "src_[id].txt",
+            "star*.txt",
+            ":(exclude)magic.txt",
+            "-dash.txt",
+            "it's.txt",
+        ] {
+            fs::write(root.join(tricky), "v1\n").expect("write tricky");
+        }
+        run_git_ok(root, &["add", "--all"]);
+        run_git_ok(root, &["commit", "-m", "add tricky files"]);
+
+        // Modify all tricky files, then inspect from `sub/`.
+        for tricky in [
+            "src_[id].txt",
+            "star*.txt",
+            ":(exclude)magic.txt",
+            "-dash.txt",
+            "it's.txt",
+        ] {
+            fs::write(root.join(tricky), "v1\nv2\n").expect("modify tricky");
+        }
+
+        let tasks = git(sub.to_str().expect("utf8"));
+        let expected_add_cmds = [
+            "git add -- ':(literal)../src_[id].txt'",
+            "git add -- ':(literal)../star*.txt'",
+            "git add -- ':(literal)../:(exclude)magic.txt'",
+            "git add -- ':(literal)../-dash.txt'",
+            "git add -- ':(literal)../it'\\''s.txt'",
+        ];
+        for cmd in expected_add_cmds {
+            let task = tasks.iter().find(|t| t.command == cmd).unwrap_or_else(|| {
+                panic!("missing expected literal add command {cmd} in {tasks:?}")
+            });
+            assert!(
+                task.preview
+                    .as_ref()
+                    .expect("preview")
+                    .script
+                    .contains("+v2"),
+                "expected diff preview for {cmd}: {:?}",
+                task.preview
+            );
+            // Execute the staged command in the temp repo's `sub/` directory via `sh -c`.
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(&task.command)
+                .current_dir(&sub)
+                .env("LC_ALL", "C")
+                .output()
+                .expect("run staged add command");
+            assert!(
+                out.status.success(),
+                "command `{}` failed: {}",
+                task.command,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // Now all tricky files are staged; inspect again and verify unstage commands execute cleanly.
+        let staged_tasks = git(sub.to_str().expect("utf8"));
+        for cmd in [
+            "git restore --staged -- ':(literal)../src_[id].txt'",
+            "git restore --staged -- ':(literal)../:(exclude)magic.txt'",
+            "git restore --staged -- ':(literal)../-dash.txt'",
+        ] {
+            assert!(
+                staged_tasks.iter().any(|t| t.command == cmd),
+                "missing expected literal unstage command {cmd}"
+            );
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .current_dir(&sub)
+                .env("LC_ALL", "C")
+                .output()
+                .expect("run staged restore command");
+            assert!(
+                out.status.success(),
+                "command `{cmd}` failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn git_branch_management_handles_merged_worktrees_and_remotes() {
+        let dir = init_repo();
+        let root = dir.path();
+
+        let remote_dir = TempDir::new().expect("remote tempdir");
+        run_git_ok(remote_dir.path(), &["init", "--bare"]);
+        run_git_ok(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                remote_dir.path().to_str().expect("utf8"),
+            ],
+        );
+        run_git_ok(root, &["push", "-u", "origin", "main"]);
+        run_git_ok(root, &["switch", "-c", "remote/only"]);
+        fs::write(root.join("remote.txt"), "from remote\n").expect("write");
+        run_git_ok(root, &["add", "remote.txt"]);
+        run_git_ok(root, &["commit", "-m", "remote commit"]);
+        run_git_ok(root, &["push", "origin", "remote/only"]);
+        run_git_ok(root, &["switch", "main"]);
+        run_git_ok(root, &["branch", "-D", "remote/only"]);
+
+        run_git_ok(root, &["branch", "done/cleanup"]);
+        run_git_ok(root, &["switch", "-c", "wip/unmerged"]);
+        fs::write(root.join("wip.txt"), "unmerged\n").expect("write");
+        run_git_ok(root, &["add", "wip.txt"]);
+        run_git_ok(root, &["commit", "-m", "wip commit"]);
+        run_git_ok(root, &["switch", "main"]);
+
+        let wt_dir = TempDir::new().expect("worktree tempdir");
+        let wt_path = wt_dir.path().join("linked");
+        run_git_ok(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt/active",
+                wt_path.to_str().expect("utf8"),
+            ],
+        );
+
+        let tasks = git(root.to_str().expect("utf8"));
+        for task in &tasks {
+            assert_safe_staged_command(&task.command);
+        }
+
+        assert!(
+            tasks
+                .iter()
+                .any(|t| t.command == "git branch -d -- done/cleanup")
+        );
+        assert!(
+            !tasks
+                .iter()
+                .any(|t| t.command == "git branch -d -- wip/unmerged")
+        );
+        assert!(
+            tasks
+                .iter()
+                .any(|t| t.command == "git log --oneline -n 10 wt/active --")
+        );
+        assert!(!tasks.iter().any(|t| t.command == "git switch -- wt/active"));
+        assert!(
+            !tasks
+                .iter()
+                .any(|t| t.command == "git branch -d -- wt/active")
+        );
+        assert!(
+            tasks
+                .iter()
+                .any(|t| t.command == "git switch --track -- origin/remote/only")
+        );
+        assert!(
+            !tasks
+                .iter()
+                .any(|t| t.command == "git switch --track -- origin/main")
+        );
+    }
+
+    #[test]
+    fn git_branch_management_protects_defaults_detached_and_incomplete_commands() {
+        let dir = init_repo();
+        let root = dir.path();
+
+        run_git_ok(root, &["switch", "-c", "wip/unmerged"]);
+        fs::write(root.join("wip.txt"), "unmerged\n").expect("write");
+        run_git_ok(root, &["add", "wip.txt"]);
+        run_git_ok(root, &["commit", "-m", "wip commit"]);
+
+        // Protected `main` is merged into `wip/unmerged`, yet must never be offered for `-d`.
+        let wip_tasks = git(root.to_str().expect("utf8"));
+        assert!(
+            !wip_tasks
+                .iter()
+                .any(|t| t.command == "git branch -d -- main")
+        );
+        assert!(wip_tasks.iter().any(|t| t.command == "git switch -"));
+
+        // Unedited `git switch -c ` and `git branch -m ` fail safely without mutating branches.
+        let branches_before = run_git_stdout(root, &["branch", "--list"]);
+        for incomplete in ["git switch -c ", "git branch -m "] {
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(incomplete)
+                .current_dir(root)
+                .env("LC_ALL", "C")
+                .output()
+                .expect("run incomplete command");
+            assert!(!out.status.success());
+        }
+        assert_eq!(branches_before, run_git_stdout(root, &["branch", "--list"]));
+
+        // Detached HEAD hides `git branch -m ` while keeping `git switch -c ` and `git switch -- main`.
+        run_git_ok(root, &["switch", "--detach", "HEAD"]);
+        let detached_tasks = git(root.to_str().expect("utf8"));
+        assert!(!detached_tasks.iter().any(|t| t.command == "git branch -m "));
+        assert!(detached_tasks.iter().any(|t| t.command == "git switch -c "));
+        assert!(
+            detached_tasks
+                .iter()
+                .any(|t| t.command == "git switch -- main")
+        );
+    }
+
+    #[test]
+    fn git_allows_unstaging_accidentally_staged_sensitive_file_without_leaking() {
+        let dir = init_repo();
+        let root = dir.path();
+        fs::write(root.join(".env"), "API_TOKEN=super_secret_token_value\n").expect("write env");
+        run_git_ok(root, &["add", ".env"]);
+
+        let tasks = git(root.to_str().expect("utf8"));
+        let unstage_env = tasks
+            .iter()
+            .find(|t| t.command == "git restore --staged -- ':(literal).env'")
+            .expect("unstage .env task");
+        assert_eq!(
+            unstage_env.preview.as_ref().expect("preview").script,
+            HIDDEN_DIFF
+        );
+        for task in &tasks {
+            let preview_text = task.preview.as_ref().map_or_default(|p| p.script.as_str());
+            assert!(!preview_text.contains("super_secret_token_value"));
+        }
+    }
+
+    #[test]
+    fn git_conflict_offers_diff_and_stage_resolved_without_destructive_defaults() {
+        let dir = init_repo();
+        let root = dir.path();
+
+        run_git_ok(root, &["switch", "-c", "side"]);
+        fs::write(
+            root.join("lib.rs"),
+            "pub fn answer() -> u32 {\n    100\n}\n",
+        )
+        .expect("side");
+        run_git_ok(root, &["add", "lib.rs"]);
+        run_git_ok(root, &["commit", "-m", "side change"]);
+
+        run_git_ok(root, &["switch", "main"]);
+        fs::write(
+            root.join("lib.rs"),
+            "pub fn answer() -> u32 {\n    200\n}\n",
+        )
+        .expect("main");
+        run_git_ok(root, &["add", "lib.rs"]);
+        run_git_ok(root, &["commit", "-m", "main change"]);
+
+        let merge = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["merge", "side"])
+            .env("LC_ALL", "C")
+            .output()
+            .expect("merge");
+        assert!(!merge.status.success(), "expected merge conflict");
+
+        let tasks = git(root.to_str().expect("utf8"));
+        for task in &tasks {
+            assert_safe_staged_command(&task.command);
+        }
+        assert!(
+            tasks
+                .iter()
+                .any(|t| t.command == "git diff -- ':(literal)lib.rs'")
+        );
+        assert!(
+            tasks
+                .iter()
+                .any(|t| t.command == "git add -- ':(literal)lib.rs'")
+        );
+    }
+
+    #[test]
+    fn safe_git_ref_rejects_flags_operators_and_control_chars() {
+        for good in [
+            "main",
+            "feature/inspect",
+            "fix/issue-123",
+            "release/v1.2.3",
+            "origin/feature/sub",
+            "feat/it's-ok",
+        ] {
+            assert!(is_safe_git_ref(good), "expected safe ref: {good:?}");
+        }
+        for bad in [
+            "",
+            "-",
+            "-f",
+            "--force",
+            "@",
+            "HEAD",
+            "/leading",
+            "trailing/",
+            ".leading",
+            "trailing.",
+            "a..b",
+            "a@{1}",
+            "a//b",
+            "foo/.hidden",
+            "branch.lock",
+            "a:b",
+            "a b",
+            "a\\b",
+            "a~1",
+            "a^2",
+            "a?b",
+            "a*b",
+            "a[0]",
+            "bad\nline",
+            "bad\x1b[31m",
+            "bad\u{202e}bidi",
+        ] {
+            assert!(!is_safe_git_ref(bad), "expected unsafe ref: {bad:?}");
+        }
     }
 }
