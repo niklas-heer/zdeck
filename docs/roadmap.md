@@ -6,6 +6,12 @@ On a fresh machine, you should get a useful prompt, completions, history search 
 
 Optional tools should improve the same experience. For example, `Ctrl-R` should open one history search with the same filters and shortcuts whether or not you use Atuin.
 
+## Included in 0.9
+
+- [Add shortcuts and reduce distractions](accessibility.md) without displacing your current keys.
+- [Check, back up and restore your settings](recovery.md). Preview migrations before applying them.
+- [Run the compatibility lab](compatibility.md) against startup files, frameworks, terminal types and multiplexers. Check login Bash and Zsh on terminals without cursor movement.
+
 ## Included in 0.8
 
 - [Start a build in the background](jobs.md), follow the log and find the result at your next prompt.

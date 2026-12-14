@@ -31,6 +31,8 @@ On your first launch, [guided setup](docs/configuration.md#guided-setup) helps y
 
 **Let a long build run in the background.** Start it with `zdeck jobs run -- cargo build`. Press F4 and search for [jobs](docs/jobs.md) to follow its output. Search for `extensions` to see which files and permissions a bundled plugin needs.
 
+[Choose extra keys or a low-distraction layout](docs/accessibility.md). Check a configuration with `zdeck config check` and [preview a migration or restore](docs/recovery.md) before writing changes.
+
 **Try [daily startup](docs/daily.md)** with `zdeck daily preview`. Run `zdeck daily` to review the change before enabling it. Check for conflicts with `zdeck doctor`. A plain installation leaves your shell files alone.
 
 **[Work through a failing test](docs/workspace.md)** · Search for `overview` in F4 to see a project’s setup steps, tools and tasks. After a test fails, open `problems` to find the source line. Fix it, press `Alt-R` to prepare another run, then search for `compare` to see what changed.
@@ -337,6 +339,7 @@ Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](h
 | `--config <path>` | Load a specific config file instead of the default path |
 | `zdeck jobs` | List background jobs. Use `logs --follow ID` to watch one or `stop ID` to request a stop |
 | `zdeck workflow fill NAME` | Fill in a saved template and print a command for review |
+| `zdeck config check` | Check settings and review [backup, restore and migration](docs/recovery.md) options |
 | `zdeck daily` | Review automatic startup for local terminals. Use `pause`, `resume` or `disable` to change it later |
 | `zdeck tour` | Practice four shortcuts on sample data or pipe the guide as plain text |
 | `zdeck setup` | Reopen guided setup and review changes before saving |
@@ -424,6 +427,7 @@ The interactive state machine, lexer, input decoder, PTY scanner, fuzzy matcher,
 The simulation checks 15 invariants. I14 protects the draft from late provider replies. I15 checks that task and output actions prepare commands without submitting them.
 
 - **Deterministic simulation (`mise run test-sim` / `mise run soak`):** runs 2,000 seeded fault schedules on every PR and a daily 20,000-seed rotating soak campaign in CI (~3 simulated usage hours per run; verified locally across 120,000 seeds and 85.6 million invariant checks with zero failures). Any failure is automatically minimized and filed as a GitHub issue with a reproducer trace.
+- The [compatibility lab](docs/compatibility.md) exercises Bash and Zsh startup files, tmux, Zellij, shell frameworks and simulated SSH environments.
 - **Real shell tests (`mise run test-e2e`)** run zdeck in a PTY with Zsh and Bash. They cover project tasks, output actions, history recall, file picking and theme preview. They also exercise abbreviations, `Alt-.`, 100 KB pastes, `Ctrl-C`/`Ctrl-Z`/`Ctrl-D`, alt-screen recovery and disowned jobs.
 - **Release hot-path benchmarks (`mise run bench-check`):** enforces p95 latency budgets on input decoding, PTY scanning, syntax validity, 1,000-candidate ranking, 20,000-file fuzzy refiltering, history recall ranking, and full keystroke-to-ANSI frame rendering.
 
