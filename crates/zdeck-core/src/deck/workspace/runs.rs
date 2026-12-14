@@ -29,9 +29,15 @@ pub(in crate::deck) struct Run {
     pub command: String,
     pub exit: i32,
     pub capture: OutputCapture,
+    // At most one eligible failure per directory, bounded by the run ring.
+    retryable: bool,
 }
 
 impl Run {
+    pub const fn retry_id(&self) -> Option<u64> {
+        if self.retryable { Some(self.id) } else { None }
+    }
+
     pub fn snapshot(&self) -> SavedOutput {
         SavedOutput {
             cwd: self.cwd.clone(),
@@ -46,7 +52,6 @@ impl Run {
 pub(in crate::deck) struct Archive {
     runs: VecDeque<Run>,
     pub pin: Option<u64>,
-    pub failure: Option<u64>,
     next_id: u64,
 }
 
@@ -66,14 +71,16 @@ impl Archive {
             return;
         };
         let Some(exit) = entry.exit_code else { return };
-        if !acceptable(&entry.command) || output.is_suppressed() || output.len() > BYTE_LIMIT {
-            return;
+        let retryable = (1..128).contains(&exit);
+        // Even a full-screen or oversized rerun supersedes the old error.
+        let retain = !output.is_suppressed() && output.len() <= BYTE_LIMIT;
+        for run in &mut self.runs {
+            if run.cwd == cwd && (run.command == entry.command || (retain && retryable)) {
+                run.retryable = false;
+            }
         }
-        let was_failed = self
-            .failed(cwd)
-            .is_some_and(|run| run.command == entry.command);
-        if was_failed {
-            self.failure = None;
+        if !retain {
+            return;
         }
         let mut bytes = self
             .runs
@@ -90,11 +97,9 @@ impl Archive {
         }
         self.next_id = self.next_id.saturating_add(1);
         let id = self.next_id;
-        if (1..128).contains(&exit) {
-            self.failure = Some(id);
-        }
         self.runs.push_front(Run {
             id,
+            retryable,
             cwd: cwd.to_owned(),
             command: entry.command.clone(),
             exit,
@@ -107,7 +112,7 @@ impl Archive {
     }
 
     pub fn failed(&self, cwd: &str) -> Option<&Run> {
-        self.get(self.failure?).filter(|run| run.cwd == cwd)
+        self.runs.iter().find(|run| run.retryable && run.cwd == cwd)
     }
 
     pub fn rows(&self, cwd: &str) -> (Vec<ProjectTask>, Vec<u64>) {

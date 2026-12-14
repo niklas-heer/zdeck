@@ -92,13 +92,14 @@ impl Deck {
                 }
             }
             Action::PrepareOutputCommand => {
-                let location = overlay.selected_key().map(str::to_owned);
+                let location = overlay
+                    .selected_output()
+                    .filter(|token| token.kind != crate::OutputTokenKind::HexId)
+                    .map(|token| token.value.clone());
                 if let Some(command) = self.output_command() {
-                    self.workspace.prepared = self
-                        .workspace
-                        .output_id
-                        .zip(location)
-                        .map(|(id, key)| (id, key, command.clone()));
+                    if location.is_some() {
+                        self.workspace.prepare_editor(&command, location);
+                    }
                     self.close_overlay(effects, false);
                     self.editor.set_text(command);
                     self.on_buffer_changed(effects);
@@ -153,6 +154,17 @@ impl Deck {
         ) && accepted.is_none()
         {
             return;
+        }
+        if overlay.page == Some(crate::WorkspacePage::Problems)
+            && let Some(OverlayAccept::ReplaceBuffer(command)) = &accepted
+        {
+            self.workspace.prepare_problem(
+                command,
+                overlay
+                    .selected_task()
+                    .and_then(|task| task.description.as_deref()),
+                &self.config.output_editor,
+            );
         }
         if kind == OverlayKind::Tasks {
             self.xray.set_task(overlay.selected_task().cloned());
@@ -515,7 +527,7 @@ impl Deck {
                 .workspace
                 .resumed
                 .as_ref()
-                .filter(|(id, _)| failed.is_some_and(|run| run.id == *id));
+                .filter(|visit| failed.is_some_and(|run| run.id == visit.id));
             let original = failed.filter(|run| {
                 restored.is_some() || (self.last_exit != 0 && run.command == self.submitted_text())
             });
@@ -528,7 +540,7 @@ impl Deck {
             let hint = extraction.empty_hint().map(str::to_owned);
             let truncated = extraction.capture_truncated || extraction.token_limit_reached;
             let mut picker = OverlayState::output(extraction.tokens, truncated, hint);
-            if let Some((_, key)) = restored {
+            if let Some(key) = restored.and_then(|visit| visit.token.as_deref()) {
                 picker.select_value(key);
             } else if self.last_exit != 0 {
                 picker.focus_location();

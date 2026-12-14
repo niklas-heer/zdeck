@@ -10,7 +10,11 @@ Press **F4** or **Alt-K**, type a few letters and press **Enter** to open an act
 4. After closing the editor, press **Alt-O** again. The same location stays selected. Move to the next error or press **Alt-R** to put the failed command back at the prompt. Run it when ready.
 5. Search for `compare` in F4. Look for lines that disappeared, new lines and the change in exit status.
 
-The **Problems** action lists locations from the last eligible failure in this directory. It can also show messages from [installed Morrow parsers](registry.md). A successful rerun of the same command clears that failure. If you need help interpreting an error, open [Ask local AI](assistant.md) and leave the question empty.
+The **Problems** action lists locations from the last eligible failure in this directory. It can also show messages from [installed Morrow parsers](registry.md). Open a location from Problems, run the proposed editor command and return to Problems to pick up at the same command.
+
+**Alt-R remembers a separate failure in each directory.** If the frontend and backend both fail, you can switch between their directories and retry each one. A successful rerun clears that directory’s failure. Older failures expire as the in-memory list fills up.
+
+If you need help interpreting an error, open [Ask local AI](assistant.md) and leave the question empty.
 
 ## Search and compare output
 

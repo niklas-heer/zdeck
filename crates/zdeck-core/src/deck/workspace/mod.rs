@@ -41,6 +41,14 @@ pub enum InspectData {
     File(Vec<Vec<StyledSpan>>),
 }
 
+/// One staged editor command. Resume only if the submitted draft still matches.
+#[derive(Clone, Debug)]
+pub(super) struct EditorVisit {
+    pub id: u64,
+    pub token: Option<String>,
+    pub command: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Workspace {
     pub archive: runs::Archive,
@@ -50,8 +58,8 @@ pub(super) struct Workspace {
     pub root: String,
     pub private: bool,
     pub exclude: Vec<String>,
-    pub prepared: Option<(u64, String, String)>,
-    pub resumed: Option<(u64, String)>,
+    pub prepared: Option<EditorVisit>,
+    pub resumed: Option<EditorVisit>,
     pub output_id: Option<u64>,
     pub detail: Vec<String>,
     lines: Vec<u64>,
@@ -130,6 +138,7 @@ impl Deck {
             }
             Page::Problems => {
                 if let Some(run) = archive.failed(cwd) {
+                    self.workspace.output_id = Some(run.id);
                     self.workspace.problems = Some(run.snapshot());
                     picker.wait_for_rows();
                 } else {
@@ -215,7 +224,7 @@ impl Deck {
                     picker.select_value(&token.value);
                 }
                 self.workspace.detail = lines;
-                self.workspace.output_id = Some(id);
+                self.workspace.output_id = run.retry_id();
                 self.overlay = Some(picker);
                 self.bump_generation(effects);
             }
@@ -366,6 +375,12 @@ impl Deck {
                     };
                     overlay.set_tasks(rows, false);
                     overlay.set_empty_hint(Some(hint.into()));
+                    if overlay.page == Some(Page::Problems)
+                        && let Some(visit) = &self.workspace.resumed
+                        && self.workspace.output_id == Some(visit.id)
+                    {
+                        overlay.select_value(&visit.command);
+                    }
                 }
             }
         }
@@ -386,12 +401,40 @@ impl Workspace {
         self.summary = None;
     }
 
+    pub fn prepare_editor(&mut self, command: &str, token: Option<String>) {
+        self.prepared = self.output_id.and_then(|id| {
+            let run = self.archive.get(id)?;
+            // A diagnostic without a path may offer the original command.
+            // That is a retry and must be recorded like any other rerun.
+            if run.command == command {
+                return None;
+            }
+            Some(EditorVisit {
+                id,
+                token,
+                command: command.to_owned(),
+            })
+        });
+    }
+
+    pub fn prepare_problem(&mut self, command: &str, description: Option<&str>, editor: &str) {
+        let token = description.and_then(|line| {
+            crate::output::scan_output(line.as_bytes())
+                .tokens
+                .into_iter()
+                .find(|token| {
+                    crate::output::action_command(token, editor).as_deref() == Some(command)
+                })
+                .map(|token| token.value)
+        });
+        self.prepare_editor(command, token);
+    }
+
     pub fn record(&mut self, entry: &crate::HistoryEntry, output: &crate::output::OutputCapture) {
         self.resumed = self
             .prepared
             .take()
-            .filter(|(_, _, command)| command == &entry.command)
-            .map(|(id, key, _)| (id, key));
+            .filter(|visit| visit.command == entry.command);
         if self.resumed.is_some() {
             return;
         }

@@ -146,14 +146,18 @@ impl Deck {
         {
             return None;
         }
-        if let Some((id, _)) = &self.workspace.resumed
+        if let Some(visit) = &self.workspace.resumed
             && self
                 .workspace
                 .archive
                 .failed(&self.last_meta.cwd)
-                .is_some_and(|run| run.id == *id)
+                .is_some_and(|run| run.id == visit.id)
         {
-            return Some("Alt-O errors · Alt-R retry");
+            return Some(if visit.token.is_some() {
+                "Alt-O errors · Alt-R retry"
+            } else {
+                "F4 problems · Alt-R retry"
+            });
         }
         // Compiler diagnostics already have a direct path to the failing line.
         if self.last_exit != 101 && self.recovery().is_some() {

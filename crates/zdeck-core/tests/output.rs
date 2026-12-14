@@ -907,3 +907,74 @@ fn archived_lines_redact_nested_fields_and_preserve_source_locations() {
         ]
     );
 }
+
+#[test]
+fn problems_remember_the_selected_error_after_editing() {
+    use zdeck_core::deck::InspectData;
+    let mut h = H::new(DeckConfig {
+        output_editor: "nvim".into(),
+        ..DeckConfig::default()
+    });
+    h.stdin(b"make check\r");
+    h.pty(&marker("start;1;1001.000000"));
+    h.pty(b"src/cart.rs:42:7: wrong price\r\nsrc/cart.rs:71:4: bad tax\r\n");
+    h.prompt_with_status(2);
+    let problems = |h: &mut H| {
+        h.stdin(b"\x1bOSproblems\r");
+        let request = h.deck.inspection().unwrap();
+        let data = InspectData::Rows(
+            [(42, "7: wrong price"), (71, "4: bad tax")]
+                .into_iter()
+                .map(|(line, message)| zdeck_core::ProjectTask {
+                    command: format!("nvim +{line} -- src/cart.rs"),
+                    description: Some(format!("src/cart.rs:{line}:{message}")),
+                    preview: None,
+                    workspace: None,
+                })
+                .collect(),
+        );
+        h.deck.inspected(request, data, &mut Vec::new());
+    };
+    problems(&mut h);
+    assert_eq!(submits(&h.stdin(b"\x1b[B\r")), Vec::<String>::new());
+    assert_eq!(h.deck.editor_text(), "nvim +71 -- src/cart.rs");
+    h.run("", &[b"\x1b[?1049halt\x1b[?1049l"]);
+    h.stdin(b"\x0f");
+    assert_eq!(
+        h.overlay().unwrap().selected_key(),
+        Some("src/cart.rs:71:4")
+    );
+    h.stdin(b"\x03");
+    problems(&mut h);
+    assert_eq!(
+        h.overlay().unwrap().selected_key(),
+        Some("nvim +71 -- src/cart.rs")
+    );
+}
+
+#[test]
+fn a_failure_in_another_directory_does_not_replace_retry() {
+    let mut h = H::new(DeckConfig::default());
+    let change_dir = |h: &mut H, cwd: &str| {
+        h.feed(Event::Shell(ShellFrame::State(ShellMeta {
+            seq: Seq(h.seq),
+            cwd: cwd.into(),
+            ..ShellMeta::default()
+        })));
+    };
+    h.stdin(b"make check\r");
+    h.pty(&marker("start;1;1001.000000"));
+    h.pty(b"first error\r\n");
+    h.prompt_with_status(1);
+    change_dir(&mut h, "/other");
+    h.stdin(b"just test\r");
+    h.pty(&marker("start;2;1001.000000"));
+    h.pty(b"second error\r\n");
+    h.prompt_with_status(2);
+    assert_eq!(submits(&h.stdin(b"\x1br")), Vec::<String>::new());
+    assert_eq!(h.deck.editor_text(), "make check");
+    h.stdin(b"\x15");
+    change_dir(&mut h, "/other");
+    assert_eq!(submits(&h.stdin(b"\x1br")), Vec::<String>::new());
+    assert_eq!(h.deck.editor_text(), "just test");
+}
