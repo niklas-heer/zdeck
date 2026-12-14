@@ -24,12 +24,14 @@ const FULL_TAG_MENU_WIDTH: u16 = 48;
 /// Minimum remaining width for candidate name and description once tags are reserved.
 const MIN_CONTENT_WIDTH_WITH_TAGS: u16 = 16;
 
-/// Minimum box width required to display the key-hint footer on the bottom border.
-const MIN_FOOTER_WIDTH: u16 = 46;
 /// Subtle key hint shown on the bottom border while a row is highlighted.
-const FOOTER_SELECTED: &str = " ⏎ accept · ↑↓ move · F1 info · Esc close ";
+const FOOTER_SELECTED: &str = "⏎ accept · ↑↓ move · F1 info · Esc close";
 /// Subtle key hint shown on the bottom border while suggestions are passive.
-const FOOTER_PASSIVE: &str = " ⇥ select · ↑↓ move · F1 info · Esc close ";
+const FOOTER_PASSIVE: &str = "⇥ select · ↑↓ move · F1 info · Esc close";
+/// Plain ASCII key hint shown while a row is highlighted.
+const FOOTER_SELECTED_ASCII: &str = "Enter accept · Up/Down move · F1 info · Esc close";
+/// Plain ASCII key hint shown while suggestions are passive.
+const FOOTER_PASSIVE_ASCII: &str = "Tab select · Up/Down move · F1 info · Esc close";
 
 /// One line inside the completion menu.
 enum MenuLine<'a> {
@@ -64,23 +66,19 @@ pub fn render_menu(frame: &mut Frame<'_>, area: Rect, menu: &MenuView, theme: &T
         return;
     }
 
-    let title = Line::from(Span::styled(
-        menu_title(menu),
-        theme.style(Role::MenuBorder),
-    ));
+    let title_text = menu_title(menu);
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(theme.style(Role::MenuBorder))
-        .title(title);
-    if area.width >= MIN_FOOTER_WIDTH {
-        let hint = if menu.selected.is_some() {
-            FOOTER_SELECTED
-        } else {
-            FOOTER_PASSIVE
-        };
-        block = block.title_bottom(
-            Line::from(Span::styled(hint, theme.style(Role::MenuBorder))).right_aligned(),
-        );
+        .border_style(theme.style(Role::MenuBorder));
+    if text_width(&title_text).saturating_add(2) <= area.width {
+        block = block.title(Line::from(Span::styled(
+            title_text,
+            theme.style(Role::MenuBorder),
+        )));
+    }
+    let hint = menu_footer_hint(menu.selected.is_some(), theme.icon_mode());
+    if let Some(footer) = super::footer::footer_line(hint, area.width, theme) {
+        block = block.title_bottom(footer.right_aligned());
     }
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -89,8 +87,10 @@ pub fn render_menu(frame: &mut Frame<'_>, area: Rect, menu: &MenuView, theme: &T
     }
 
     let columns = Columns::new(menu, inner.width, theme);
+    let lines = menu_lines(menu);
+    let visible = window_menu_lines(&lines, usize::from(inner.height));
     let buf = frame.buffer_mut();
-    for (line, y) in menu_lines(menu).into_iter().zip(inner.y..inner.bottom()) {
+    for (line, y) in visible.iter().zip(inner.y..inner.bottom()) {
         match line {
             MenuLine::Header(group) => {
                 let x = inner.x.saturating_add(u16::from(inner.width > 2));
@@ -113,6 +113,37 @@ pub fn render_menu(frame: &mut Frame<'_>, area: Rect, menu: &MenuView, theme: &T
             }
         }
     }
+}
+
+const fn menu_footer_hint(selected: bool, mode: IconMode) -> &'static str {
+    match (selected, mode) {
+        (true, IconMode::Ascii) => FOOTER_SELECTED_ASCII,
+        (false, IconMode::Ascii) => FOOTER_PASSIVE_ASCII,
+        (true, IconMode::Unicode | IconMode::NerdFont) => FOOTER_SELECTED,
+        (false, IconMode::Unicode | IconMode::NerdFont) => FOOTER_PASSIVE,
+    }
+}
+
+/// Keeps at most `max_lines` menu lines while guaranteeing any selected
+/// candidate stays visible and avoiding a dangling group header at the bottom.
+fn window_menu_lines<'a>(lines: &'a [MenuLine<'a>], max_lines: usize) -> &'a [MenuLine<'a>] {
+    if max_lines == 0 || lines.is_empty() {
+        return &[];
+    }
+    let selected = lines
+        .iter()
+        .position(|line| matches!(line, MenuLine::Candidate(row) if row.selected));
+    let start = match selected {
+        Some(index) if index >= max_lines => index.saturating_add(1).saturating_sub(max_lines),
+        _ => 0,
+    };
+    let mut end = start.saturating_add(max_lines).min(lines.len());
+    if end > start.saturating_add(1)
+        && matches!(lines.get(end.saturating_sub(1)), Some(MenuLine::Header(_)))
+    {
+        end = end.saturating_sub(1);
+    }
+    lines.get(start..end).unwrap_or(&[])
 }
 
 /// Interleaves group headers with candidate rows.

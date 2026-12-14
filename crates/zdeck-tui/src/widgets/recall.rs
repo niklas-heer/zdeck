@@ -9,19 +9,15 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType};
-use zdeck_core::{RecallView, Role, StyledSpan};
+use zdeck_core::{OverlayRowView, RecallView, Role, StyledSpan};
 
 use super::row::{RowSpec, clean, head_fit, meta_pills, paint_row};
 use super::text::{spans_width, text_width, to_line};
 use crate::icons::Glyph;
 use crate::theme::Theme;
 
-/// Key hints, longest first; the widest one that fits is shown.
-const FOOTERS: [&str; 3] = [
-    " Enter run · Up/Down browse · Right edit · Ctrl-R search · Esc restore ",
-    " Enter run · Right edit · Esc restore ",
-    " Enter run · Esc restore ",
-];
+/// Full key hint fitted dynamically to the recall box width.
+const FOOTER_HINT: &str = "Enter run · Up/Down browse · Right edit · Ctrl-R search · Esc restore";
 /// Widest seed shown in the title's filter badge, in cells.
 const MAX_SEED_CELLS: u16 = 16;
 /// Separator between title parts.
@@ -32,17 +28,15 @@ pub fn render_recall(frame: &mut Frame<'_>, area: Rect, recall: &RecallView, the
     if area.width == 0 || area.height == 0 {
         return;
     }
+    let title = title_spans(recall, area.width, theme);
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(theme.style(Role::MenuBorder))
-        .title(to_line(&title_spans(recall, area.width, theme), theme));
-    if let Some(footer) = FOOTERS
-        .iter()
-        .find(|hint| text_width(hint).saturating_add(4) <= area.width)
-    {
-        block = block.title_bottom(
-            Line::from(Span::styled(*footer, theme.style(Role::MenuBorder))).right_aligned(),
-        );
+        .border_style(theme.style(Role::MenuBorder));
+    if !title.is_empty() {
+        block = block.title(to_line(&title, theme));
+    }
+    if let Some(footer) = super::footer::footer_line(FOOTER_HINT, area.width, theme) {
+        block = block.title_bottom(footer.right_aligned());
     }
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -64,7 +58,8 @@ pub fn render_recall(frame: &mut Frame<'_>, area: Rect, recall: &RecallView, the
         buf.set_line(inner.x.saturating_add(1), inner.y, &line, inner.width);
         return;
     }
-    for (row, y) in recall.rows.iter().zip(inner.y..inner.bottom()) {
+    let visible = window_recall_rows(&recall.rows, usize::from(inner.height));
+    for (row, y) in visible.iter().zip(inner.y..inner.bottom()) {
         let base = if row.selected {
             Role::MenuItemSelected
         } else {
@@ -80,6 +75,19 @@ pub fn render_recall(frame: &mut Frame<'_>, area: Rect, recall: &RecallView, the
         };
         paint_row(buf, inner.x, y, inner.width, &spec, theme);
     }
+}
+
+fn window_recall_rows(rows: &[OverlayRowView], max_rows: usize) -> &[OverlayRowView] {
+    if max_rows == 0 || rows.is_empty() {
+        return &[];
+    }
+    let selected = rows.iter().position(|row| row.selected);
+    let start = match selected {
+        Some(index) if index >= max_rows => index.saturating_add(1).saturating_sub(max_rows),
+        _ => 0,
+    };
+    let end = start.saturating_add(max_rows).min(rows.len());
+    rows.get(start..end).unwrap_or(&[])
 }
 
 /// Builds the title: icon and name, the filter seed, the position, and a sync badge.
@@ -106,9 +114,10 @@ fn title_spans(recall: &RecallView, width: u16, theme: &Theme) -> Vec<StyledSpan
         .then(|| StyledSpan::new("syncing…", Role::Dimmed));
     let position = Some(StyledSpan::new(position, Role::MenuDescription));
 
+    let glyph = theme.glyph(Glyph::History);
     let head = vec![
         StyledSpan::new(" ", Role::MenuBorder),
-        StyledSpan::new(theme.glyph(Glyph::History), Role::SelectionAccent),
+        StyledSpan::new(glyph, Role::SelectionAccent),
         StyledSpan::new(" History Recall", Role::MenuHeader),
     ];
     let room = width.saturating_sub(4);
@@ -116,13 +125,41 @@ fn title_spans(recall: &RecallView, width: u16, theme: &Theme) -> Vec<StyledSpan
     let candidates = [
         [filter.clone(), position.clone(), syncing],
         [filter, position.clone(), None],
-        [None, position, None],
+        [None, position.clone(), None],
+        [None, None, None],
     ];
-    candidates
+    if let Some(fitted) = candidates
         .into_iter()
         .map(|parts| with_parts(&head, parts))
         .find(|spans| spans_width(spans) <= room)
-        .unwrap_or_else(|| with_parts(&head, [None, None, None]))
+    {
+        return fitted;
+    }
+    // Narrow fallback: truncate the label or show just the position so borders never clip.
+    let prefix_cells = text_width(glyph).saturating_add(3);
+    if let Some(label_room) = room.checked_sub(prefix_cells)
+        && label_room >= 2
+    {
+        return vec![
+            StyledSpan::new(" ", Role::MenuBorder),
+            StyledSpan::new(glyph, Role::SelectionAccent),
+            StyledSpan::new(
+                format!(" {}", head_fit("History Recall", label_room)),
+                Role::MenuHeader,
+            ),
+            StyledSpan::new(" ", Role::MenuBorder),
+        ];
+    }
+    if let Some(pos) = position
+        && text_width(&pos.text).saturating_add(2) <= room
+    {
+        return vec![
+            StyledSpan::new(" ", Role::MenuBorder),
+            pos,
+            StyledSpan::new(" ", Role::MenuBorder),
+        ];
+    }
+    Vec::new()
 }
 
 /// Joins `head` and the present `parts` with separators and a closing blank.

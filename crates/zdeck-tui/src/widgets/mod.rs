@@ -5,6 +5,7 @@
 
 mod drawer;
 mod editor;
+pub(crate) mod footer;
 mod info;
 mod menu;
 mod recall;

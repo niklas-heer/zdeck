@@ -7,17 +7,33 @@ use zdeck_core::{OverlayKind, OverlayRowView, OverlayView, Role, StyledSpan};
 
 use crate::icons::Glyph;
 use crate::theme::Theme;
-use crate::widgets::row::{RowSpec, paint_row, row_pills};
+use crate::widgets::row::{Pill, RowSpec, paint_row, row_pills};
 
-/// Renders the visible rows, one per line, from the top of `area` down.
+/// Renders the visible rows, one per line, from the top of `area` down, keeping
+/// the selected row inside `area` even when the viewport is shorter than the slice.
 pub(super) fn render_rows(buf: &mut Buffer, area: Rect, overlay: &OverlayView, theme: &Theme) {
     if matches!(overlay.kind, OverlayKind::Tasks | OverlayKind::Suggestions) {
         super::tasks::render_rows(buf, area, &overlay.rows, theme);
         return;
     }
-    for (row, y) in overlay.rows.iter().zip(area.y..area.bottom()) {
+    let visible = window_rows(&overlay.rows, usize::from(area.height));
+    for (row, y) in visible.iter().zip(area.y..area.bottom()) {
         render_row(buf, area, y, overlay, row, theme);
     }
+}
+
+/// Keeps at most `max_rows` rows while guaranteeing the selected row stays visible.
+fn window_rows(rows: &[OverlayRowView], max_rows: usize) -> &[OverlayRowView] {
+    if max_rows == 0 || rows.is_empty() {
+        return &[];
+    }
+    let selected = rows.iter().position(|row| row.selected);
+    let start = match selected {
+        Some(index) if index >= max_rows => index.saturating_add(1).saturating_sub(max_rows),
+        _ => 0,
+    };
+    let end = start.saturating_add(max_rows).min(rows.len());
+    rows.get(start..end).unwrap_or(&[])
 }
 
 fn render_row(
@@ -79,14 +95,46 @@ fn render_row(
         text: &text,
         match_indices: &row.match_indices,
         base,
-        pills: if overlay.kind == OverlayKind::Trust {
-            Vec::new()
-        } else {
-            row_pills(&row.meta, row.secondary.as_deref(), theme)
+        pills: match overlay.kind {
+            OverlayKind::Trust => Vec::new(),
+            OverlayKind::Actions => action_pills(row, theme),
+            _ => row_pills(&row.meta, row.secondary.as_deref(), theme),
         },
         selected: row.selected,
     };
     paint_row(buf, area.x, y, area.width, &spec, theme);
+}
+
+/// Builds pills for an Actions row, giving keyboard shortcuts a distinct tag role
+/// so direct keybinds stand apart from descriptive labels.
+fn action_pills(row: &OverlayRowView, theme: &Theme) -> Vec<Pill> {
+    let mut pills = row_pills(&row.meta, row.secondary.as_deref(), theme);
+    for pill in &mut pills {
+        if looks_like_shortcut(&pill.text) {
+            pill.role = Role::MenuTagUser;
+        }
+    }
+    pills
+}
+
+/// Returns `true` when an action's label names a keybind such as `F2`, `Ctrl-R`,
+/// `Alt-C`, or `F3 / Alt-T`.
+fn looks_like_shortcut(label: &str) -> bool {
+    let Some(first) = label.split_whitespace().next() else {
+        return false;
+    };
+    if let Some(rest) = first.strip_prefix('F')
+        && !rest.is_empty()
+        && rest.len() <= 2
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    ["Ctrl-", "Alt-", "Shift-"].iter().any(|prefix| {
+        first
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty())
+    })
 }
 
 /// Lead and text of a file picker row: mark, then dir/file icon, then the path.

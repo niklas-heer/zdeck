@@ -38,18 +38,43 @@ const EMPTY_MESSAGE: &str = "No matches";
 const BADGE_SEPARATOR: &str = " · ";
 /// Blank cells kept between the query and the status badges on the query row.
 const QUERY_STATUS_GAP: u16 = 2;
+/// Widest box rendered for compact pickers (`Actions`, `Themes`) on ultrawide terminals.
+const MAX_COMPACT_OVERLAY_WIDTH: u16 = 104;
+/// Widest box rendered for list and preview pickers on ultrawide terminals.
+const MAX_WIDE_OVERLAY_WIDTH: u16 = 160;
+
+/// Maximum box width for `kind`, keeping ultrawide layouts scannable without
+/// shifting width when an asynchronous preview arrives.
+const fn max_overlay_width(kind: OverlayKind) -> u16 {
+    match kind {
+        OverlayKind::Actions | OverlayKind::Themes => MAX_COMPACT_OVERLAY_WIDTH,
+        OverlayKind::History
+        | OverlayKind::Directory
+        | OverlayKind::Files
+        | OverlayKind::Output
+        | OverlayKind::Suggestions
+        | OverlayKind::Tasks
+        | OverlayKind::Trust => MAX_WIDE_OVERLAY_WIDTH,
+    }
+}
 
 /// Renders an active search overlay into `area`.
 pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, overlay: &OverlayView, theme: &Theme) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    let area = Rect {
+        width: area.width.min(max_overlay_width(overlay.kind)),
+        ..area
+    };
 
     let (title, overflow) = title_spans(overlay, area.width, theme);
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(theme.picker_border(overlay.accent_steps))
-        .title(styled_line(title, theme));
+        .border_style(theme.picker_border(overlay.accent_steps));
+    if !title.is_empty() {
+        block = block.title(styled_line(title, theme));
+    }
     if let Some(footer) = footer_line(overlay, area.width, theme) {
         block = block.title_bottom(footer.right_aligned());
     }
@@ -71,8 +96,8 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, overlay: &OverlayView, 
         return;
     }
     let split = preview::split(list_area, !overlay.preview.is_empty());
-    if let Some((divider_x, pane)) = split.pane {
-        preview::render_pane(frame.buffer_mut(), divider_x, pane, &overlay.preview, theme);
+    if let Some(pane) = split.pane {
+        preview::render_pane(frame.buffer_mut(), pane, &overlay.preview, theme);
     }
     let list_area = split.list;
     if overlay.rows.is_empty() {
@@ -113,21 +138,22 @@ fn styled_line(spans: Vec<StyledSpan>, theme: &Theme) -> Line<'static> {
 
 /// Builds the border title, such as ` ↺ History 2/9 · scanning… `.
 ///
-/// The view's `title`, when set and not blank, replaces the kind's name; a name
-/// too long for the box is cut so the count still shows. Badges that do not fit
-/// in a `width`-cell box are returned separately, most important first, for the
-/// query row.
+/// The view's `title`, when set and not blank, replaces the kind's name; any
+/// name (custom or default) too long for the box is cut so the selection count
+/// still shows. Badges that do not fit in a `width`-cell box are returned
+/// separately, most important first, for the query row.
 fn title_spans(
     overlay: &OverlayView,
     width: u16,
     theme: &Theme,
 ) -> (Vec<StyledSpan>, Vec<StyledSpan>) {
     let (default_name, glyph) = kind_label(overlay.kind);
-    let custom = overlay
+    let raw_name = overlay
         .title
         .as_deref()
         .map(|title| clean(title).trim().to_owned())
-        .filter(|title| !title.is_empty());
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| default_name.to_owned());
     let position = if overlay.total_count == 0 {
         0
     } else {
@@ -135,22 +161,6 @@ fn title_spans(
     };
     let glyph = theme.glyph(glyph);
     let count = format!("{position}/{}", overlay.total_count);
-    let name = custom.map_or_else(
-        || default_name.to_owned(),
-        |title| {
-            // Border corners, the padding blanks, the glyph, and the count stay.
-            let fixed = text_width(glyph)
-                .saturating_add(text_width(&count))
-                .saturating_add(9);
-            text::fit_text(&title, width.saturating_sub(fixed).max(1))
-        },
-    );
-    let mut spans = vec![
-        StyledSpan::new(" ", Role::MenuBorder),
-        StyledSpan::new(glyph, Role::SelectionAccent),
-        StyledSpan::new(format!(" {name} "), Role::MenuHeader),
-        StyledSpan::new(count, Role::MenuDescription),
-    ];
 
     // Most important first: marks are user state, `capped` explains a short list.
     let mut badges = Vec::new();
@@ -166,7 +176,35 @@ fn title_spans(
     if overlay.loading {
         badges.push(StyledSpan::new("scanning…", Role::Dimmed));
     }
+
     let room = width.saturating_sub(4);
+    // Leading blank, glyph, surrounding name blanks, count, trailing blank.
+    let fixed = text_width(glyph)
+        .saturating_add(text_width(&count))
+        .saturating_add(4);
+    let name_room = room.saturating_sub(fixed);
+    if name_room < 2 {
+        let count_needed = text_width(&count).saturating_add(2);
+        let spans = if room >= count_needed {
+            vec![
+                StyledSpan::new(" ", Role::MenuBorder),
+                StyledSpan::new(count, Role::MenuDescription),
+                StyledSpan::new(" ", Role::MenuBorder),
+            ]
+        } else {
+            Vec::new()
+        };
+        return (spans, badges);
+    }
+
+    let name = text::fit_text(&raw_name, name_room);
+    let mut spans = vec![
+        StyledSpan::new(" ", Role::MenuBorder),
+        StyledSpan::new(glyph, Role::SelectionAccent),
+        StyledSpan::new(format!(" {name} "), Role::MenuHeader),
+        StyledSpan::new(count, Role::MenuDescription),
+    ];
+
     let mut used = spans
         .iter()
         .fold(0_u16, |acc, span| {
@@ -202,17 +240,14 @@ const fn default_hint(kind: OverlayKind) -> &'static str {
     }
 }
 
-/// The key-hint footer with a blank on each side, or `None` when it does not
-/// fit with at least two border cells left on each end.
+/// Dynamically fitted key-hint footer with legible key/action styling.
 fn footer_line(overlay: &OverlayView, width: u16, theme: &Theme) -> Option<Line<'static>> {
     let hint = overlay
         .footer_hint
         .as_deref()
         .filter(|hint| !hint.is_empty())
         .unwrap_or_else(|| default_hint(overlay.kind));
-    let text = format!(" {} ", clean(hint));
-    (text_width(&text).saturating_add(4) <= width)
-        .then(|| Line::from(Span::styled(text, theme.style(Role::MenuBorder))))
+    crate::widgets::footer::footer_line(hint, width, theme)
 }
 
 /// Draws the prompt and query on `area`'s single row and places the cursor after the query.
@@ -325,5 +360,7 @@ fn render_empty(frame: &mut Frame<'_>, area: Rect, text: &str, theme: &Theme) {
         .saturating_add(area.width.saturating_sub(text_width(&message)) / 2);
     let y = area.y.saturating_add(area.height.saturating_sub(1) / 2);
     let line = Line::from(Span::styled(message, theme.style(Role::Dimmed)));
-    frame.buffer_mut().set_line(x, y, &line, area.width);
+    frame
+        .buffer_mut()
+        .set_line(x, y, &line, area.right().saturating_sub(x));
 }

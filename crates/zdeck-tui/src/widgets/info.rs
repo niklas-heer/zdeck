@@ -13,6 +13,7 @@ use zdeck_core::{
     GlobPreview, InfoView, RiskDiagnostic, RiskSeverity, Role, VarPreview, VarStatus,
 };
 
+use super::row::{clean, head_fit};
 use crate::theme::Theme;
 
 /// Estimates how many rows `line` occupies when word-wrapped into `width` cells.
@@ -66,20 +67,25 @@ pub fn render_info(frame: &mut Frame<'_>, area: Rect, info: &InfoView, theme: &T
         return;
     }
 
-    let title = Line::from(Span::styled(
-        format!(" {} ", info.title),
-        theme.style(Role::InfoTitle),
-    ));
     let padding = if area.width >= 6 {
         Padding::horizontal(1)
     } else {
         Padding::ZERO
     };
-    let block = Block::bordered()
+    let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme.style(Role::MenuBorder))
-        .padding(padding)
-        .title(title);
+        .padding(padding);
+    let cleaned_title = clean(&info.title);
+    let trimmed_title = cleaned_title.trim();
+    if !trimmed_title.is_empty() && area.width >= 6 {
+        let title_room = area.width.saturating_sub(4);
+        let fitted = head_fit(trimmed_title, title_room);
+        block = block.title(Line::from(Span::styled(
+            format!(" {fitted} "),
+            theme.style(Role::InfoTitle),
+        )));
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
