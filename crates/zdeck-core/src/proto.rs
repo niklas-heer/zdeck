@@ -490,6 +490,10 @@ pub enum WorkspacePage {
     Project,
     /// Branches and changed files.
     Git,
+    /// Locally bundled Morrow extensions.
+    Extensions,
+    /// Managed background work for this directory.
+    Jobs,
     /// Named workflows and sessions.
     Workflows,
     /// Search captured lines.

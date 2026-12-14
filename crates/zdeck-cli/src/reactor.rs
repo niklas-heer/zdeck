@@ -311,7 +311,7 @@ fn run(options: &Options, draft: Option<&str>) -> io::Result<i32> {
         .and_then(Path::parent)
         .filter(|p| p.is_absolute() && file_cfg.plugins.enabled.unwrap_or(true))
         .map(|p| p.join("diagnostics"));
-    let inspector = inspector::Inspector::spawn(tx.clone(), parsers)?;
+    let inspector = inspector::Inspector::spawn(tx.clone(), parsers, file_cfg.plugin_config())?;
     let status = statusbar::Controller::new(&file_cfg, config_path.as_deref(), move |update| {
         tx.send(ReactorMsg::Widgets(update)).is_ok()
     });
@@ -895,6 +895,7 @@ impl Reactor {
             self.execute(effect)?;
         }
         if entered_prompt {
+            self.inspector.poll_jobs(&self.deck);
             for index in 0..self.theme.reloaders.len() {
                 let Some(reloader) = self.theme.reloaders.get_mut(index) else {
                     continue;
@@ -1086,6 +1087,7 @@ impl LoopHandler for Reactor {
                     inspector::Reply::Inspection(request, data) => {
                         self.deck.inspected(request, data, &mut effects);
                     }
+                    inspector::Reply::JobNotice(text) => self.deck.job_notice(&text, &mut effects),
                     inspector::Reply::Saved(generation, ok) => {
                         self.deck.output_saved(generation, ok, &mut effects);
                     }

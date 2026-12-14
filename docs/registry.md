@@ -1,5 +1,8 @@
 # Plugin registry
 
+Press **F4**, type `extensions` and press **Enter**. Select a bundle to preview its files and host access. Press **Enter** again to put the install command at the prompt. Run it to review the full list and confirm. Browsing works offline and leaves your config alone.
+
+
 zdeck ships a small registry of ready-made Morrow plugins inside its binary. Each entry bundles the files one workflow needs: a completer with command help, optional `Alt-T` tasks, status bar widgets, and diagnostic parsers that find problems in command output. Browsing and installing work offline. zdeck never downloads anything.
 
 ```sh

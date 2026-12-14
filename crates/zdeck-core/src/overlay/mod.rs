@@ -140,8 +140,20 @@ const ACTIONS: &[(&str, &str, &str, crate::Action)] = &[
     (
         "Git changes and branches",
         "Preview",
-        "diff branch status",
+        "diff branch status stage unstage switch checkout",
         crate::Action::Workspace(WorkspacePage::Git),
+    ),
+    (
+        "Browse extensions",
+        "Offline",
+        "registry bundles plugins install morrow",
+        crate::Action::Workspace(WorkspacePage::Extensions),
+    ),
+    (
+        "Background jobs",
+        "Logs",
+        "processes output stop running",
+        crate::Action::Workspace(WorkspacePage::Jobs),
     ),
     (
         "Saved workflows and sessions",

@@ -136,7 +136,7 @@ impl Deck {
         }
     }
 
-    fn shortcut_hint(&self) -> Option<&'static str> {
+    fn shortcut_hint(&self) -> Option<&str> {
         if self.session.mode() != Mode::Prompt
             || !self.editor.is_empty()
             || self.overlay.is_some()
@@ -145,6 +145,9 @@ impl Deck {
             || self.size.rows < view::MIN_ROWS_FOR_DRAWER
         {
             return None;
+        }
+        if let Some(notice) = self.workspace.job_notice.as_deref() {
+            return Some(notice);
         }
         if let Some(visit) = &self.workspace.resumed
             && self

@@ -7,12 +7,14 @@ use zdeck_core::deck::{InspectData, InspectKind, InspectRequest, SavedOutput};
 use zdeck_core::{Deck, Generation, WorkspacePage as Page};
 
 enum Job {
+    CheckJobs(String),
     Inspect(InspectRequest),
     Save(Generation, SavedOutput),
 }
 
 #[derive(Debug)]
 pub(super) enum Reply {
+    JobNotice(String),
     Inspection(InspectRequest, InspectData),
     Saved(Generation, bool),
 }
@@ -26,6 +28,7 @@ impl Inspector {
     pub fn spawn(
         out: SyncSender<ReactorMsg>,
         parsers: Option<std::path::PathBuf>,
+        plugins: zdeck_providers::plugin::PluginConfig,
     ) -> io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel(2);
         std::thread::Builder::new()
@@ -33,8 +36,14 @@ impl Inspector {
             .spawn(move || {
                 for work in rx {
                     let result = match work {
+                        Job::CheckJobs(cwd) => {
+                            let Some(notice) = crate::jobs::notice(&cwd) else {
+                                continue;
+                            };
+                            Reply::JobNotice(notice)
+                        }
                         Job::Inspect(request) => {
-                            let data = inspect(&request, parsers.as_deref());
+                            let data = inspect(&request, parsers.as_deref(), &plugins);
                             Reply::Inspection(request, data)
                         }
                         Job::Save(generation, snapshot) => {
@@ -47,6 +56,14 @@ impl Inspector {
                 }
             })?;
         Ok(Self { tx, sent: None })
+    }
+
+    pub fn poll_jobs(&self, deck: &Deck) {
+        if deck.job_notices_enabled() {
+            let _ = self
+                .tx
+                .try_send(Job::CheckJobs(deck.last_meta().cwd.clone()));
+        }
     }
 
     pub fn sync(&mut self, deck: &mut Deck, effects: &mut Vec<zdeck_core::Effect>) {
@@ -70,7 +87,11 @@ impl Inspector {
     }
 }
 
-fn inspect(request: &InspectRequest, parsers: Option<&std::path::Path>) -> InspectData {
+fn inspect(
+    request: &InspectRequest,
+    parsers: Option<&std::path::Path>,
+    plugins: &zdeck_providers::plugin::PluginConfig,
+) -> InspectData {
     let cwd = &request.cwd;
     let rows = match &request.kind {
         InspectKind::File { root, relative } => {
@@ -80,6 +101,8 @@ fn inspect(request: &InspectRequest, parsers: Option<&std::path::Path>) -> Inspe
         InspectKind::Page(Page::Project) => crate::project::overview(cwd),
         InspectKind::Page(Page::Workflows) => crate::workflows::saved_actions(cwd),
         InspectKind::Page(Page::Saved) => crate::snapshots::list(cwd),
+        InspectKind::Page(Page::Extensions) => extensions(plugins),
+        InspectKind::Page(Page::Jobs) => crate::jobs::actions(cwd),
         InspectKind::Page(Page::Git) => crate::inspect::git(cwd),
         InspectKind::Page(_) => Vec::new(),
         InspectKind::Ask { query, context } => {
@@ -91,4 +114,56 @@ fn inspect(request: &InspectRequest, parsers: Option<&std::path::Path>) -> Inspe
         }
     };
     InspectData::Rows(rows)
+}
+
+/// Show the files and capabilities before preparing the interactive installer.
+/// The install command does its own audit and still asks for confirmation.
+fn extensions(config: &zdeck_providers::plugin::PluginConfig) -> Vec<zdeck_core::ProjectTask> {
+    use zdeck_providers::registry::{REGISTRY, preview};
+    REGISTRY
+        .iter()
+        .filter_map(|entry| {
+            let components = preview(entry, &config.policy, &config.limits).ok()?;
+            let mut lines = vec![entry.summary.to_owned()];
+            for item in components {
+                lines.push(format!("{} · {}", item.file, item.kind.label()));
+                if !item.may_call.is_empty() {
+                    lines.push(format!("Calls {}", item.may_call.join(", ")));
+                }
+                if !item.reads.is_empty() {
+                    lines.push(format!("Reads {}", item.reads.join(", ")));
+                }
+                for cap in item.needs_opt_in {
+                    lines.push(format!("Needs permission · {}", cap.name()));
+                }
+            }
+            Some(zdeck_core::ProjectTask {
+                command: format!("zdeck plugins install {}", entry.name),
+                description: Some(entry.summary.to_owned()),
+                workspace: None,
+                preview: Some(zdeck_core::TaskPreview {
+                    source: format!("{} {}", entry.name, entry.version),
+                    script: lines.join("\n"),
+                    hidden_risk: None,
+                }),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn registry_actions_are_reviewable_and_require_confirmation() {
+        let rows = super::extensions(&crate::config::FileConfig::default().plugin_config());
+        assert_eq!(rows.len(), zdeck_providers::registry::REGISTRY.len());
+        assert!(
+            rows.iter()
+                .all(|row| row.command.starts_with("zdeck plugins install ")
+                    && !row.command.contains("--yes"))
+        );
+        assert!(rows.iter().any(|r| r.preview.as_ref().is_some_and(
+            |p| p.script.contains("compose") && p.script.contains("Needs permission")
+        )));
+    }
 }

@@ -912,6 +912,8 @@ fn workspace_pages_preserve_the_draft_and_scrollback_across_chunked_input() {
         for page in [
             "ask",
             "branches",
+            "extensions",
+            "background jobs",
             "overview",
             "problems",
             "compare",

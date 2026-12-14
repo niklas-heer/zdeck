@@ -308,6 +308,7 @@ impl Deck {
 
     /// Commits `text` to scrollback and hands it to Zsh.
     pub(super) fn submit(&mut self, text: String, effects: &mut Vec<Effect>) {
+        self.workspace.job_notice = None;
         let spans = syntax::highlight_with_names(&text, &self.names);
         let lines = view::format_committed_lines(&text, &spans, false);
         effects.push(Effect::Present(PresentOp::Commit(lines)));

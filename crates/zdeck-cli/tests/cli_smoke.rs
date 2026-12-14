@@ -14,6 +14,9 @@ mod daily;
 #[path = "../src/editor.rs"]
 mod editor;
 #[allow(dead_code)]
+#[path = "../src/jobs/mod.rs"]
+mod jobs;
+#[allow(dead_code)]
 #[path = "../src/terminal.rs"]
 mod terminal;
 

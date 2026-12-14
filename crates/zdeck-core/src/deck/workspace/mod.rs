@@ -51,6 +51,7 @@ pub(super) struct EditorVisit {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Workspace {
+    pub job_notice: Option<String>,
     pub archive: runs::Archive,
     pub quiet: bool,
     pub transitions: bool,
@@ -154,7 +155,12 @@ impl Deck {
                 picker.set_tasks(tasks, false);
                 picker.set_empty_hint(Some("No failed command to retry here".into()));
             }
-            Page::Ask | Page::Saved | Page::Git | Page::Workflows => picker.wait_for_rows(),
+            Page::Ask
+            | Page::Saved
+            | Page::Extensions
+            | Page::Jobs
+            | Page::Git
+            | Page::Workflows => picker.wait_for_rows(),
             Page::Project => return,
         }
         self.overlay = Some(picker);
@@ -288,9 +294,9 @@ impl Deck {
                 };
                 InspectKind::Ask { query, context }
             }
-            Some(page @ (Page::Git | Page::Workflows | Page::Saved)) if overlay.is_loading() => {
-                InspectKind::Page(page)
-            }
+            Some(
+                page @ (Page::Extensions | Page::Jobs | Page::Git | Page::Workflows | Page::Saved),
+            ) if overlay.is_loading() => InspectKind::Page(page),
             Some(Page::Project) if self.workspace.extras.is_empty() => {
                 InspectKind::Page(Page::Project)
             }
@@ -367,6 +373,8 @@ impl Deck {
                         Some(Page::Problems) => {
                             "No source locations found · Alt-R to retry at the prompt"
                         }
+                        Some(Page::Jobs) => "No jobs here · start one with zdeck jobs run",
+                        Some(Page::Extensions) => "No matching bundles · zdeck plugins browse",
                         Some(Page::Git) => "No Git changes or branches found here",
                         Some(Page::Workflows) => {
                             "No saved workflows here · zdeck workflow save NAME 'command'"
@@ -462,6 +470,8 @@ impl Workspace {
                     "Enter prepare command · Alt-R retry · Esc cancel",
                 ),
                 Page::Retry => ("Retry", "Enter edit · Esc cancel"),
+                Page::Extensions => ("Extensions · offline", "Enter prepare install · Esc cancel"),
+                Page::Jobs => ("Background jobs", "Enter edit · Esc cancel"),
                 Page::Git => ("Git changes and branches", "Enter edit · Esc cancel"),
                 Page::Project => ("Project overview", "Enter edit · Esc cancel"),
                 Page::Workflows => ("Workflows and sessions", "Enter edit · Esc cancel"),
@@ -479,7 +489,7 @@ impl Workspace {
         } else if let Some(task) = overlay.selected_task()
             && matches!(
                 overlay.page,
-                Some(Page::Git | Page::Saved | Page::Workflows)
+                Some(Page::Extensions | Page::Jobs | Page::Git | Page::Saved | Page::Workflows)
             )
             && let Some(preview) = &task.preview
         {
@@ -526,6 +536,27 @@ impl Workspace {
             {
                 footer.push_str(" · Alt-R retry");
             }
+        }
+    }
+}
+
+impl Deck {
+    /// Suppress background notices and their filesystem reads for private or hidden sessions.
+    #[must_use]
+    pub fn job_notices_enabled(&self) -> bool {
+        !self.workspace.private && self.config.status_bar.position != crate::StatusPosition::Hidden
+    }
+
+    /// Job IDs are global to this user. Keep a late notice for the next prompt.
+    pub fn job_notice(&mut self, text: &str, effects: &mut Vec<Effect>) {
+        if self.job_notices_enabled()
+            && !text.is_empty()
+            && !text
+                .chars()
+                .any(|c| c.is_control() || crate::output::is_invisible(c))
+        {
+            self.workspace.job_notice = Some(text.chars().take(128).collect());
+            self.redraw_if_prompt(effects);
         }
     }
 }
