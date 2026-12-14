@@ -1,0 +1,96 @@
+/// modern_rustc: a diagnostic parser using every `Diagnostic` field.
+///
+/// It routes with `COMMANDS`, uses `std.text`, and fills severity, message,
+/// file, line, column, and code from rustc-style output:
+///
+///     error[E0308]: mismatched types
+///       --> src/main.rs:3:7
+
+import zdeck
+import std.text
+
+pub const COMMANDS: List<String> = ["cargo", "rustc"]
+
+record Head {
+    severity: zdeck.Severity,
+    message: String,
+    code: String,
+}
+
+fn label(severity: zdeck.Severity) -> String {
+    match severity {
+        zdeck.Severity::Error => "error",
+        zdeck.Severity::Warning => "warning",
+        zdeck.Severity::Note => "note",
+    }
+}
+
+fn head(line: String) -> Option<Head> {
+    let severity = if line.starts_with("error") {
+        zdeck.Severity::Error
+    } else if line.starts_with("warning") {
+        zdeck.Severity::Warning
+    } else if line.starts_with("note") {
+        zdeck.Severity::Note
+    } else {
+        return None
+    }
+    let rest = line.strip_prefix(label(severity))?
+    if rest.starts_with("[") {
+        let parts = text.split_once(rest.strip_prefix("[")?, "]: ")?
+        return Some(Head(severity: severity, message: parts.after, code: parts.before))
+    }
+    let message = rest.strip_prefix(": ")?
+    Some(Head(severity: severity, message: message, code: ""))
+}
+
+fn located(found: Head, arrow: String) -> zdeck.Diagnostic {
+    let parts = arrow.split(":")
+    if parts.len() != 3 {
+        return zdeck.Diagnostic(severity: found.severity, message: found.message, code: found.code)
+    }
+    zdeck.Diagnostic(
+        severity: found.severity,
+        message: found.message,
+        file: parts[0],
+        line: parts[1].parse_int().unwrap_or(0),
+        column: parts[2].parse_int().unwrap_or(0),
+        code: found.code,
+    )
+}
+
+pub fn diagnose(out: zdeck.Output) -> List<zdeck.Diagnostic> {
+    let mut result: List<zdeck.Diagnostic> = []
+    let mut pending: Option<Head> = None
+    for line in out.lines {
+        let trimmed = line.trim()
+        if let Some(arrow) = trimmed.strip_prefix("--> ") {
+            if let Some(found) = pending {
+                result.push(located(found, arrow))
+                pending = None
+            }
+            continue
+        }
+        if let Some(found) = pending {
+            result.push(zdeck.Diagnostic(severity: found.severity, message: found.message, code: found.code))
+            pending = None
+        }
+        pending = head(trimmed)
+    }
+    if let Some(found) = pending {
+        result.push(zdeck.Diagnostic(severity: found.severity, message: found.message, code: found.code))
+    }
+    result
+}
+
+test "error with code and location" {
+    let out = zdeck.Output(
+        command: "cargo build",
+        lines: ["error[E0308]: mismatched types", "  --> src/main.rs:3:7"],
+        exit_code: 101,
+    )
+    let found = diagnose(out)
+    assert_eq(found.len(), 1)
+    assert_eq(found[0].code, "E0308")
+    assert_eq(found[0].column, 7)
+}

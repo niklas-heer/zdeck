@@ -1,0 +1,73 @@
+/// legacy_git: a completer written against the zdeck 0.4 interface.
+///
+/// It uses only what `history/zdeck-0.4.mr` offered: `Candidate` without
+/// `script`, `COMMANDS` routing, `weight`, and the `git_branches` host
+/// function. It must keep compiling and behaving the same on every 1.x host.
+
+import zdeck
+
+pub const COMMANDS: List<String> = ["git"]
+
+fn row(value: String, about: String, kind: zdeck.Kind, weight: Int) -> zdeck.Candidate {
+    zdeck.Candidate(
+        value: value,
+        description: if about.is_empty() { None } else { Some(about) },
+        kind: kind,
+        weight: weight,
+    )
+}
+
+fn subcommands() -> List<zdeck.Candidate> {
+    [
+        row("checkout", "switch branches or restore files", zdeck.Kind::Subcommand, 0),
+        row("status", "show the working tree status", zdeck.Kind::Subcommand, 10),
+        row("switch", "switch branches", zdeck.Kind::Subcommand, 5),
+    ]
+}
+
+fn flags() -> List<zdeck.Candidate> {
+    [
+        row("--detach", "detach HEAD at the commit", zdeck.Kind::Flag, 0),
+        row("--track=", "set upstream tracking mode", zdeck.Kind::Flag, 0),
+    ]
+}
+
+fn switching(ctx: zdeck.Context) -> Bool {
+    ctx.words.len() == 2 && (ctx.words.contains("switch") || ctx.words.contains("checkout"))
+}
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> uses [zdeck.git_branches] {
+    if ctx.words.len() == 1 {
+        return subcommands().filter(|c| c.value.starts_with(ctx.current))
+    }
+    if !switching(ctx) {
+        return []
+    }
+    if ctx.current.starts_with("-") {
+        return flags().filter(|c| c.value.starts_with(ctx.current))
+    }
+    zdeck.git_branches(ctx.cwd)
+        .filter(|branch| branch.starts_with(ctx.current))
+        .map(|branch| row(branch, "", zdeck.Kind::Branch, 0))
+}
+
+fn at(words: List<String>, current: String) -> zdeck.Context {
+    zdeck.Context(words: words, current: current, cwd: "/repo")
+}
+
+fn values(rows: List<zdeck.Candidate>) -> List<String> {
+    rows.map(|c| c.value)
+}
+
+test "subcommands filter by prefix" {
+    assert_eq(complete(at(["git"], "s")) |> values, ["status", "switch"])
+}
+
+test "branches after switch" {
+    mock zdeck.git_branches = |cwd| ["main", "feature/login"]
+    assert_eq(complete(at(["git", "switch"], "f")) |> values, ["feature/login"])
+}
+
+test "flags after switch" {
+    assert_eq(complete(at(["git", "switch"], "--t")) |> values, ["--track="])
+}

@@ -1,0 +1,20 @@
+pub enum Severity {
+    Error,
+    Warning,
+    Note,
+}
+pub record Diagnostic {
+    severity: Severity,
+    message: String,
+    file: String = "",
+    line: Int = 0,
+    column: Int = 0,
+    code: String = "",
+}
+pub record Output {
+    command: String,
+    lines: List<String>,
+    exit_code: Int,
+}
+expect pub fn diagnose(out: Output) -> List<Diagnostic>
+expect pub const COMMANDS?: List<String>

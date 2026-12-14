@@ -1,0 +1,24 @@
+pub record StatusContext {
+    shell: String,
+    cwd: String,
+    branch: String,
+    exit_code: Int,
+    duration_ms: Int,
+    jobs: Int,
+    venv: String,
+    is_ssh: Bool,
+    clock: String,
+    project: String,
+    languages: String,
+    kubernetes: String,
+    starship: String,
+    cpu: String,
+    memory: String,
+}
+pub record Segment {
+    text: String,
+    style: String,
+    priority: Int,
+    icon: String = "",
+}
+expect pub fn status(ctx: StatusContext) -> Segment

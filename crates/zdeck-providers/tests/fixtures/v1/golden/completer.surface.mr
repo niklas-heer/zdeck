@@ -1,0 +1,30 @@
+pub enum Kind {
+    Subcommand,
+    Flag,
+    Branch,
+    File,
+    Directory,
+    Value,
+    Host,
+}
+pub record Candidate {
+    value: String,
+    description: Option<String>,
+    kind: Kind,
+    weight: Int = 0,
+    script: Option<String> = None,
+}
+pub record Context {
+    words: List<String>,
+    current: String,
+    cwd: String,
+}
+pub extern fn git_branches(cwd: String) -> List<String>
+pub extern fn git_remotes(cwd: String) -> List<String>
+pub extern fn env(name: String) -> Option<String>
+pub extern fn read_project_file(name: String) -> Option<String>
+pub extern fn ssh_hosts() -> List<String>
+expect pub fn complete(ctx: Context) -> List<Candidate>
+expect pub const COMMANDS?: List<String>
+expect pub const READS?: List<String>
+expect pub const TASK_PREFIX?: List<String>

@@ -4,7 +4,7 @@
 
 To host Bash instead of Zsh, see [Bash](bash.md).
 
-See [config recovery](recovery.md) to check, back up, migrate or restore a file.
+Try the [tested 1.x example](config-v1.toml) with `zdeck --config docs/config-v1.toml` from the checkout. See [config recovery](recovery.md) to check, back up, migrate or restore a file.
 
 ## Guided setup
 

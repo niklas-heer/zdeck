@@ -1,0 +1,116 @@
+# legacy_git.mr
+  may_call: ["zdeck.git_branches"]
+  capabilities: [GitBranches]
+  commands: Some(["git"])
+  reads: []
+  task_prefix: None
+  $ git ""
+    "checkout" inserts "checkout" kind=Subcommand weight=None suffix=Space description=Some("switch branches or restore files")
+    "status" inserts "status" kind=Subcommand weight=Some(10) suffix=Space description=Some("show the working tree status")
+    "switch" inserts "switch" kind=Subcommand weight=Some(5) suffix=Space description=Some("switch branches")
+  $ git "s"
+    "status" inserts "status" kind=Subcommand weight=Some(10) suffix=Space description=Some("show the working tree status")
+    "switch" inserts "switch" kind=Subcommand weight=Some(5) suffix=Space description=Some("switch branches")
+  $ git switch ""
+    "main" inserts "main" kind=Branch weight=None suffix=Space description=None
+    "feature/login" inserts "feature/login" kind=Branch weight=None suffix=Space description=None
+    "fix/escape" inserts "fix/escape" kind=Branch weight=None suffix=Space description=None
+  $ git switch "--"
+    "--detach" inserts "--detach" kind=Flag weight=None suffix=Space description=Some("detach HEAD at the commit")
+    "--track=" inserts "--track=" kind=Flag weight=None suffix=None description=Some("set upstream tracking mode")
+  $ git log ""
+    (none)
+# legacy_wildcard.mr
+  may_call: []
+  capabilities: []
+  commands: None
+  reads: []
+  task_prefix: None
+  $ git ""
+    (none)
+  $ git "s"
+    (none)
+  $ git switch ""
+    (none)
+  $ git switch "--"
+    (none)
+  $ git log ""
+    (none)
+  $ ls "%"
+    "release notes.md" inserts "release\\ notes.md" kind=File weight=None suffix=Space description=Some("pinned file")
+    "build/" inserts "build/" kind=Directory weight=None suffix=None description=None
+    "deploy-box" inserts "deploy-box" kind=Value weight=None suffix=Space description=Some("ssh alias")
+  $ deploy ""
+    (none)
+  $ deploy run ""
+    (none)
+  $ deploy run "p"
+    (none)
+  $ deploy --target ""
+    (none)
+# modern_deploy.mr
+  may_call: ["zdeck.env", "zdeck.read_project_file"]
+  capabilities: [Env, ReadProjectFile]
+  commands: Some(["deploy"])
+  reads: ["deploy.tasks"]
+  task_prefix: Some(["deploy", "run"])
+  $ deploy ""
+    "run" inserts "run" kind=Subcommand weight=None suffix=Space description=Some("run a deploy task")
+    "--target" inserts "--target" kind=Flag weight=None suffix=Space description=Some("pick a target")
+  $ deploy run ""
+    "staging" inserts "staging" kind=Value weight=Some(1) suffix=Space description=Some("Deploy staging")
+    "prod" inserts "prod" kind=Value weight=Some(1) suffix=Space description=Some("Deploy prod")
+    "bare" inserts "bare" kind=Value weight=Some(1) suffix=Space description=Some("Deploy bare")
+    "-rf" inserts "-rf" kind=Value weight=Some(1) suffix=Space description=Some("Deploy -rf")
+  $ deploy run "p"
+    "prod" inserts "prod" kind=Value weight=Some(1) suffix=Space description=Some("Deploy prod")
+  $ deploy --target ""
+    "prod" inserts "prod" kind=Value weight=None suffix=Space description=None
+    "staging" inserts "staging" kind=Value weight=Some(50) suffix=Space description=None
+# provider
+  $ git ""
+    "checkout" inserts "checkout" kind=Subcommand weight=None suffix=Space description=Some("switch branches or restore files")
+    "status" inserts "status" kind=Subcommand weight=Some(10) suffix=Space description=Some("show the working tree status")
+    "switch" inserts "switch" kind=Subcommand weight=Some(5) suffix=Space description=Some("switch branches")
+  $ git "s"
+    "status" inserts "status" kind=Subcommand weight=Some(10) suffix=Space description=Some("show the working tree status")
+    "switch" inserts "switch" kind=Subcommand weight=Some(5) suffix=Space description=Some("switch branches")
+  $ git switch ""
+    "main" inserts "main" kind=Branch weight=None suffix=Space description=None
+    "feature/login" inserts "feature/login" kind=Branch weight=None suffix=Space description=None
+    "fix/escape" inserts "fix/escape" kind=Branch weight=None suffix=Space description=None
+  $ git switch "--"
+    "--detach" inserts "--detach" kind=Flag weight=None suffix=Space description=Some("detach HEAD at the commit")
+    "--track=" inserts "--track=" kind=Flag weight=None suffix=None description=Some("set upstream tracking mode")
+  $ git log ""
+    (none)
+  $ ls "%"
+    "release notes.md" inserts "release\\ notes.md" kind=File weight=None suffix=Space description=Some("pinned file")
+    "build/" inserts "build/" kind=Directory weight=None suffix=None description=None
+    "deploy-box" inserts "deploy-box" kind=Value weight=None suffix=Space description=Some("ssh alias")
+  $ deploy ""
+    "run" inserts "run" kind=Subcommand weight=None suffix=Space description=Some("run a deploy task")
+    "--target" inserts "--target" kind=Flag weight=None suffix=Space description=Some("pick a target")
+  $ deploy run ""
+    "staging" inserts "staging" kind=Value weight=Some(1) suffix=Space description=Some("Deploy staging")
+    "prod" inserts "prod" kind=Value weight=Some(1) suffix=Space description=Some("Deploy prod")
+    "bare" inserts "bare" kind=Value weight=Some(1) suffix=Space description=Some("Deploy bare")
+    "-rf" inserts "-rf" kind=Value weight=Some(1) suffix=Space description=Some("Deploy -rf")
+  $ deploy run "p"
+    "prod" inserts "prod" kind=Value weight=Some(1) suffix=Space description=Some("Deploy prod")
+  $ deploy --target ""
+    "prod" inserts "prod" kind=Value weight=None suffix=Space description=None
+    "staging" inserts "staging" kind=Value weight=Some(50) suffix=Space description=None
+  tasks:
+    "deploy run staging" workspace=None description=Some("Deploy staging")
+      x-ray source="modern_deploy" risk=None script="kubectl apply -f staging.yaml"
+    "deploy run prod" workspace=None description=Some("Deploy prod")
+      x-ray source="modern_deploy" risk=None script="./scripts/release.sh --prod"
+    "deploy run bare" workspace=None description=Some("Deploy bare")
+  preview "deploy run prod":
+    "deploy run prod" workspace=None description=Some("Deploy prod")
+      x-ray source="modern_deploy" risk=None script="./scripts/release.sh --prod"
+  preview "deploy run -rf":
+    (none)
+  preview "deploy run prod && id":
+    (none)

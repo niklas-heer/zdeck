@@ -1,0 +1,41 @@
+/// modern_summary: a status widget reading every kind of context field.
+///
+/// It reads strings, integers, and the `is_ssh` flag, sets an icon, and
+/// raises its priority when the last command failed.
+
+import zdeck
+
+fn seconds(ms: Int) -> String {
+    (ms / 1000).to_string() + "s"
+}
+
+pub fn status(ctx: zdeck.StatusContext) -> zdeck.Segment {
+    let mut parts: List<String> = []
+    if !ctx.branch.is_empty() {
+        parts.push(ctx.branch)
+    }
+    if !ctx.kubernetes.is_empty() {
+        parts.push("k8s:" + ctx.kubernetes)
+    }
+    if ctx.jobs > 0 {
+        parts.push(ctx.jobs.to_string() + " jobs")
+    }
+    parts.push(seconds(ctx.duration_ms))
+    let failed = ctx.exit_code != 0
+    zdeck.Segment(
+        text: parts.join(" "),
+        style: if failed { "error" } else { "ok" },
+        priority: if failed { 200 } else { 40 },
+        icon: if ctx.is_ssh { "@" } else { ">" },
+    )
+}
+
+test "failure raises priority" {
+    let ctx = zdeck.StatusContext(
+        shell: "zsh", cwd: "/", branch: "main", exit_code: 2, duration_ms: 1500, jobs: 0,
+        venv: "", is_ssh: false, clock: "", project: "", languages: "",
+        kubernetes: "", starship: "", cpu: "", memory: "",
+    )
+    assert_eq(status(ctx).priority, 200)
+    assert_eq(status(ctx).text, "main 1s")
+}

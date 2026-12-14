@@ -1,0 +1,79 @@
+/// modern_deploy: a completer and task provider using the full 1.0 interface.
+///
+/// It declares `COMMANDS`, `READS`, and `TASK_PREFIX`, reads a confined
+/// project file, reads an allowlisted environment variable, and sets the
+/// `script` field that only the task X-Ray shows. None of this exists in the
+/// 0.4 interface, so it must fail to compile there.
+
+import zdeck
+import std.text
+
+pub const COMMANDS: List<String> = ["deploy"]
+pub const READS: List<String> = ["deploy.tasks"]
+pub const TASK_PREFIX: List<String> = ["deploy", "run"]
+
+/// Parses `name: script` lines. A line without a script is still a task.
+fn tasks(src: String) -> List<zdeck.Candidate> {
+    let mut out: List<zdeck.Candidate> = []
+    for line in src.lines() {
+        if let Some(parts) = text.split_once(line, ":") {
+            let name = parts.before.trim()
+            let script = parts.after.trim()
+            out.push(zdeck.Candidate(
+                value: name,
+                description: Some("Deploy " + name),
+                kind: zdeck.Kind::Value,
+                weight: 1,
+                script: if script.is_empty() { None } else { Some(script) },
+            ))
+        }
+    }
+    out
+}
+
+fn targets() -> List<zdeck.Candidate> uses [zdeck.env] {
+    let preferred = zdeck.env("DEPLOY_TARGET").unwrap_or("")
+    ["prod", "staging"].map(|name| zdeck.Candidate(
+        value: name,
+        description: None,
+        kind: zdeck.Kind::Value,
+        weight: if name == preferred { 50 } else { 0 },
+    ))
+}
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> uses [zdeck.read_project_file, zdeck.env] {
+    if ctx.words == ["deploy", "run"] {
+        return match zdeck.read_project_file("deploy.tasks") {
+            Some(src) => tasks(src).filter(|c| c.value.starts_with(ctx.current)),
+            None => [],
+        }
+    }
+    if ctx.words == ["deploy", "--target"] {
+        return targets().filter(|c| c.value.starts_with(ctx.current))
+    }
+    if ctx.words == ["deploy"] {
+        return [
+            zdeck.Candidate(value: "run", description: Some("run a deploy task"), kind: zdeck.Kind::Subcommand),
+            zdeck.Candidate(value: "--target", description: Some("pick a target"), kind: zdeck.Kind::Flag),
+        ].filter(|c| c.value.starts_with(ctx.current))
+    }
+    []
+}
+
+fn at(words: List<String>, current: String) -> zdeck.Context {
+    zdeck.Context(words: words, current: current, cwd: "/repo")
+}
+
+test "tasks carry their script" {
+    mock zdeck.read_project_file = |name| Some("staging: kubectl apply -f staging.yaml\nbare:\n")
+    let rows = complete(at(["deploy", "run"], ""))
+    assert_eq(rows.len(), 2)
+    assert_eq(rows[0].script, Some("kubectl apply -f staging.yaml"))
+    assert_eq(rows[1].script, None)
+}
+
+test "preferred target sorts first" {
+    mock zdeck.env = |name| Some("staging")
+    let rows = complete(at(["deploy", "--target"], ""))
+    assert_eq(rows[1].weight, 50)
+}

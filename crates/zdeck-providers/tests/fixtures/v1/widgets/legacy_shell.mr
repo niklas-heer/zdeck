@@ -1,0 +1,20 @@
+/// legacy_shell: the smallest status widget, as documented when widgets shipped.
+///
+/// It reads one field and leaves `icon` at its default, so it pins both the
+/// `status` export and the `Segment` field defaults.
+
+import zdeck
+
+pub fn status(ctx: zdeck.StatusContext) -> zdeck.Segment {
+    zdeck.Segment(text: ctx.shell, style: "accent", priority: 100)
+}
+
+test "shows the shell name" {
+    let ctx = zdeck.StatusContext(
+        shell: "zsh", cwd: "/", branch: "", exit_code: 0, duration_ms: 0, jobs: 0,
+        venv: "", is_ssh: false, clock: "", project: "", languages: "",
+        kubernetes: "", starship: "", cpu: "", memory: "",
+    )
+    assert_eq(status(ctx).text, "zsh")
+    assert_eq(status(ctx).icon, "")
+}

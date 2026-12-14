@@ -1,0 +1,23 @@
+/// legacy_wildcard: a pure 0.4-era completer without `COMMANDS`.
+///
+/// Without `COMMANDS` the host runs it for every command line. It reaches no
+/// host function and relies on the defaults of `weight`. Its values contain
+/// shell metacharacters so the host's escaping stays pinned too.
+
+import zdeck
+
+pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {
+    if !ctx.current.starts_with("%") {
+        return []
+    }
+    [
+        zdeck.Candidate(value: "release notes.md", description: Some("pinned file"), kind: zdeck.Kind::File),
+        zdeck.Candidate(value: "build/", description: None, kind: zdeck.Kind::Directory),
+        zdeck.Candidate(value: "deploy-box", description: Some("ssh alias"), kind: zdeck.Kind::Host),
+    ]
+}
+
+test "only answers the % trigger" {
+    assert_eq(complete(zdeck.Context(words: ["ls"], current: "", cwd: "/")), [])
+    assert_eq(complete(zdeck.Context(words: ["ls"], current: "%", cwd: "/")).len(), 3)
+}

@@ -1,0 +1,6 @@
+# legacy_shell.mr
+  ok: WidgetSegment { text: "zsh", style: "accent", priority: 100, icon: "" }
+  failed-over-ssh: WidgetSegment { text: "zsh", style: "accent", priority: 100, icon: "" }
+# modern_summary.mr
+  ok: WidgetSegment { text: "main 0s", style: "ok", priority: 40, icon: ">" }
+  failed-over-ssh: WidgetSegment { text: "feature/login k8s:kind-dev 2 jobs 12s", style: "error", priority: 200, icon: "@" }

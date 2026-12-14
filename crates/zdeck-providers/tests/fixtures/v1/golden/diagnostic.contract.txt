@@ -1,0 +1,4 @@
+diagnose: (zdeck.Output) -> List<zdeck.Diagnostic>
+zdeck.Diagnostic: record { severity: zdeck.Severity, message: String, file: String, line: Int, column: Int, code: String }
+zdeck.Output: record { command: String, lines: List<String>, exit_code: Int }
+zdeck.Severity: enum { Error, Warning, Note }

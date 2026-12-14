@@ -1,0 +1,17 @@
+/// legacy_fatal: the smallest diagnostic parser.
+///
+/// It declares no `COMMANDS`, so it runs for every command, and sets only
+/// the two required `Diagnostic` fields. Every other field keeps its default.
+
+import zdeck
+
+pub fn diagnose(out: zdeck.Output) -> List<zdeck.Diagnostic> {
+    out.lines
+        .filter(|line| line.starts_with("fatal: "))
+        .map(|line| zdeck.Diagnostic(severity: zdeck.Severity::Error, message: line))
+}
+
+test "finds fatal lines" {
+    let out = zdeck.Output(command: "git push", lines: ["ok", "fatal: no upstream"], exit_code: 128)
+    assert_eq(diagnose(out).len(), 1)
+}

@@ -1,0 +1,15 @@
+# legacy_fatal.mr
+  commands: None
+  $ cargo build: dropped=0 truncated=false
+  $ GIT_TRACE=0 /usr/bin/git push: dropped=0 truncated=false
+    error "fatal: the current branch has no upstream branch" at=None code=None
+  $ ls: dropped=0 truncated=false
+# modern_rustc.mr
+  commands: Some(["cargo", "rustc"])
+  $ cargo build: dropped=0 truncated=false
+    warning "unused variable: `x`" at=Some("src/lib.rs:4:9") code=None
+    error "mismatched types" at=Some("src/main.rs:3:7") code=Some("E0308")
+    note "required by a bound in `run`" at=None code=None
+    error "could not compile `app` (bin \"app\") due to 1 previous error" at=None code=None
+  $ GIT_TRACE=0 /usr/bin/git push: not routed
+  $ ls: not routed

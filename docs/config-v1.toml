@@ -1,0 +1,55 @@
+# A working 1.x example. Try it with zdeck --config docs/config-v1.toml
+shell = "auto"
+theme = "auto"
+icons = false
+up_key_mode = "search"
+show_info_panel = true
+max_menu_rows = 10
+max_editor_lines = 6
+duration_threshold_ms = 1500
+boot_timeout_ms = 5000
+cursor_query_timeout_ms = 800
+completion_debounce_ms = 40
+
+# Keep run history in this session. Keep recent output in memory for Alt-O.
+local_history = false
+history_limit = 500
+history_exclude = ["private-build"]
+output_capture = true
+output_capture_bytes = 131072
+guardrails = true
+xray_preview = true
+command_knowledge = true
+cobra_complete = "off"
+
+[abbr]
+gst = "git status --short"
+
+[keys]
+history = "F5"
+tasks = ["F6", "Alt-1"]
+
+[accessibility]
+preset = "default"
+monochrome = false
+
+[statusbar]
+position = "bottom"
+left = ["directory", "git"]
+center = ["shell"]
+right = ["duration", "jobs", "exit"]
+separator = " · "
+icons = false
+allow_kubernetes = false
+allow_resources = false
+allow_starship = false
+
+# User completers get no host calls. Bundled providers keep their own policies.
+[plugins]
+enabled = true
+builtins = true
+allow_capabilities = []
+allow_env = []
+fuel_limit = 50000
+memory_limit_bytes = 1048576
+slice_fuel = 200

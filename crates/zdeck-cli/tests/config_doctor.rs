@@ -1359,3 +1359,43 @@ fn malformed_shortcuts_keep_other_optional_sections() {
     assert_eq!(cfg.statusbar.position, "both");
     assert_eq!(cfg.accessibility.monochrome, Some(true));
 }
+
+#[test]
+fn documented_v1_config_keeps_its_editor_settings_and_permission_boundaries() {
+    let source = include_str!("../../../docs/config-v1.toml");
+    let file = FileConfig::from_toml(source).expect("load the v1 config unchanged");
+    let deck = file.to_deck_config(false);
+    assert_eq!(file.shell.as_deref(), Some("auto"));
+    assert_eq!(file.cobra_setting(), CobraSetting::Off);
+    assert!(!file.local_history);
+    assert_eq!(file.history_exclude, ["private-build"]);
+    assert_eq!(file.history_limit, Some(500));
+    assert!(deck.output_capture && deck.guardrails && deck.xray_preview);
+    assert_eq!(deck.output_capture_bytes, 131_072);
+    assert_eq!(deck.max_menu_rows, 10);
+    assert_eq!(deck.max_editor_lines, 6);
+    assert_eq!(deck.duration_threshold_ms, 1500);
+    assert_eq!(
+        deck.abbrs.get("gst").map(String::as_str),
+        Some("git status --short")
+    );
+    assert_eq!(file.key_aliases().1, []);
+    assert_eq!(deck.key_aliases.bindings().len(), 3);
+    assert_eq!(deck.status_bar.position, zdeck_core::StatusPosition::Bottom);
+    assert_eq!(deck.status_bar.center, ["shell"]);
+    let bar = &file.statusbar;
+    assert!(!bar.allow_starship && !bar.allow_resources && !bar.allow_kubernetes);
+    let plugins = file.plugin_config();
+    assert!(plugins.enabled && plugins.builtins_enabled);
+    assert!(plugins.policy.allowed.is_empty());
+    assert!(plugins.policy.allowed_env.is_empty());
+    assert!(plugins.policy.require_declared_reads);
+    assert_eq!(plugins.limits.vm.fuel, 50_000);
+    assert_eq!(plugins.limits.vm.memory_bytes, 1_048_576);
+
+    let defaults = FileConfig::default();
+    assert!(!defaults.local_history);
+    assert!(!defaults.statusbar.allow_starship);
+    assert!(!defaults.statusbar.allow_resources);
+    assert!(!defaults.statusbar.allow_kubernetes);
+}
