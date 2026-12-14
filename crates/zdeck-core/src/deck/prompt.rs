@@ -265,12 +265,7 @@ impl Deck {
             let ctx = syntax::cursor_context(&text, self.editor.cursor());
             self.menu
                 .refilter(&ctx.current_word, &ctx.position_kind, self.max_rows());
-            self.raw_candidates = self
-                .menu
-                .items()
-                .iter()
-                .map(|ranked| ranked.candidate.clone())
-                .collect();
+            self.raw_candidates.use_menu();
             self.completion_ctx = Some(ctx);
         } else {
             self.raw_candidates.clear();

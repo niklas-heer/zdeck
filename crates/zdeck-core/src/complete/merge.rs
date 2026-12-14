@@ -8,18 +8,22 @@
 //! raw replies yields the same merged candidate. Callers accumulate raw
 //! replies and re-merge them; merging an already merged list is idempotent.
 
-use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, DefaultHasher};
 
 use crate::proto::{Candidate, CandidateKind, SourceId, Suffix};
 
-use super::rank::source_priority;
-use crate::proto::CursorPositionKind;
+use super::rank::PositionBucket;
+
+// Keep deduplication independent of process randomness. Final ranking
+// compares all distinct keys, so it never depends on map iteration order.
+pub type GroupHasher = BuildHasherDefault<DefaultHasher>;
 
 /// Rank of a provider as a metadata source (lower is richer).
 ///
 /// Carapace ships curated specs with the best descriptions, so it wins
 /// descriptions, display labels, and tags whenever it provides one.
+#[inline]
 const fn metadata_rank(source: SourceId) -> u8 {
     match source {
         SourceId::Plugin => 0,
@@ -39,6 +43,7 @@ const fn metadata_rank(source: SourceId) -> u8 {
 }
 
 /// Specificity of an acceptance suffix (higher is more specific).
+#[inline]
 const fn suffix_specificity(suffix: Suffix) -> u8 {
     match suffix {
         Suffix::None => 0,
@@ -49,46 +54,9 @@ const fn suffix_specificity(suffix: Suffix) -> u8 {
 }
 
 /// Returns the text when it is present and non-empty.
+#[inline]
 fn non_empty(text: Option<&String>) -> Option<&str> {
     text.map(String::as_str).filter(|value| !value.is_empty())
-}
-
-/// Picks the richest optional text field across a duplicate group.
-///
-/// Preference: present and non-empty, then richest metadata source, then the
-/// lexicographically smallest text as a deterministic tiebreak.
-fn pick_text<'a>(
-    group: &[&'a Candidate],
-    field: impl Fn(&'a Candidate) -> Option<&'a String>,
-) -> Option<String> {
-    group
-        .iter()
-        .filter_map(|candidate| {
-            non_empty(field(candidate)).map(|text| (metadata_rank(candidate.source), text))
-        })
-        .min()
-        .map(|(_, text)| text.to_owned())
-}
-
-/// Picks the display label across a duplicate group.
-fn pick_display(group: &[&Candidate], value: &str) -> String {
-    group
-        .iter()
-        .map(|candidate| {
-            (
-                Reverse(!candidate.display.is_empty()),
-                metadata_rank(candidate.source),
-                candidate.display.as_str(),
-            )
-        })
-        .min()
-        .map_or(
-            value,
-            |(Reverse(present), _, display)| {
-                if present { display } else { value }
-            },
-        )
-        .to_owned()
 }
 
 /// Deduplication bucket for candidate kinds.
@@ -96,7 +64,8 @@ fn pick_display(group: &[&Candidate], value: &str) -> String {
 /// `UserCommand` is a more specific `Command` (same executable, classified from
 /// its `$HOME` directory on `PATH`), so both coalesce into one bucket when a
 /// provider like Zsh reports the same executable as `Command`.
-const fn dedup_kind(kind: CandidateKind) -> CandidateKind {
+#[inline]
+pub const fn dedup_kind(kind: CandidateKind) -> CandidateKind {
     match kind {
         CandidateKind::UserCommand => CandidateKind::Command,
         other => other,
@@ -104,6 +73,7 @@ const fn dedup_kind(kind: CandidateKind) -> CandidateKind {
 }
 
 /// Specificity of a kind inside its dedup bucket (higher wins).
+#[inline]
 const fn kind_specificity(kind: CandidateKind) -> u8 {
     match kind {
         CandidateKind::UserCommand => 1,
@@ -111,45 +81,224 @@ const fn kind_specificity(kind: CandidateKind) -> u8 {
     }
 }
 
-/// Folds a non-empty duplicate group into a single merged candidate.
-fn merge_group(
-    value: &str,
-    bucket_kind: CandidateKind,
-    group: &[&Candidate],
-    position: &CursorPositionKind,
-) -> Option<Candidate> {
-    let kind = group
-        .iter()
-        .map(|candidate| (kind_specificity(candidate.kind), candidate.kind))
-        .max()
-        .map_or(bucket_kind, |(_, kind)| kind);
-    let source = group
-        .iter()
-        .map(|candidate| {
-            (
-                source_priority(position, candidate.source),
-                candidate.source,
-            )
-        })
-        .min()
-        .map(|(_, source)| source)?;
-    let weight = group.iter().filter_map(|candidate| candidate.weight).max();
-    let suffix = group
-        .iter()
-        .map(|candidate| (suffix_specificity(candidate.suffix), candidate.suffix))
-        .max()
-        .map_or(Suffix::None, |(_, suffix)| suffix);
+/// Borrowed accumulator for a duplicate group of two or more candidates.
+///
+/// Every field is maintained via a commutative, associative fold under a total
+/// order, producing the exact same result as folding the whole group at once.
+pub struct MergedFields<'a> {
+    value: &'a str,
+    best_display: Option<(u8, &'a str)>,
+    best_description: Option<(u8, &'a str)>,
+    best_tag: Option<(u8, &'a str)>,
+    kind: CandidateKind,
+    source_prio: u8,
+    source: SourceId,
+    weight: Option<u32>,
+    suffix: Suffix,
+}
 
-    Some(Candidate {
-        value: value.to_owned(),
-        display: pick_display(group, value),
-        description: pick_text(group, |candidate| candidate.description.as_ref()),
-        tag: pick_text(group, |candidate| candidate.tag.as_ref()),
-        kind,
-        source,
-        weight,
-        suffix,
-    })
+impl<'a> MergedFields<'a> {
+    fn from_single(candidate: &'a Candidate, bucket: PositionBucket) -> Self {
+        let rank = metadata_rank(candidate.source);
+        let best_display =
+            (!candidate.display.is_empty()).then_some((rank, candidate.display.as_str()));
+        let best_description = non_empty(candidate.description.as_ref()).map(|text| (rank, text));
+        let best_tag = non_empty(candidate.tag.as_ref()).map(|text| (rank, text));
+        Self {
+            value: candidate.value.as_str(),
+            best_display,
+            best_description,
+            best_tag,
+            kind: candidate.kind,
+            source_prio: bucket.source_priority(candidate.source),
+            source: candidate.source,
+            weight: candidate.weight,
+            suffix: candidate.suffix,
+        }
+    }
+
+    fn fold(&mut self, candidate: &'a Candidate, bucket: PositionBucket) {
+        if (kind_specificity(candidate.kind), candidate.kind)
+            > (kind_specificity(self.kind), self.kind)
+        {
+            self.kind = candidate.kind;
+        }
+        let prio = bucket.source_priority(candidate.source);
+        if (prio, candidate.source) < (self.source_prio, self.source) {
+            self.source_prio = prio;
+            self.source = candidate.source;
+        }
+        if candidate.weight > self.weight {
+            self.weight = candidate.weight;
+        }
+        if (suffix_specificity(candidate.suffix), candidate.suffix)
+            > (suffix_specificity(self.suffix), self.suffix)
+        {
+            self.suffix = candidate.suffix;
+        }
+        let rank = metadata_rank(candidate.source);
+        if !candidate.display.is_empty() {
+            let key = (rank, candidate.display.as_str());
+            if self.best_display.is_none_or(|cur| key < cur) {
+                self.best_display = Some(key);
+            }
+        }
+        if let Some(text) = non_empty(candidate.description.as_ref()) {
+            let key = (rank, text);
+            if self.best_description.is_none_or(|cur| key < cur) {
+                self.best_description = Some(key);
+            }
+        }
+        if let Some(text) = non_empty(candidate.tag.as_ref()) {
+            let key = (rank, text);
+            if self.best_tag.is_none_or(|cur| key < cur) {
+                self.best_tag = Some(key);
+            }
+        }
+    }
+
+    #[inline]
+    fn display(&self) -> &'a str {
+        self.best_display.map_or(self.value, |(_, text)| text)
+    }
+
+    #[inline]
+    fn description(&self) -> Option<&'a str> {
+        self.best_description.map(|(_, text)| text)
+    }
+
+    #[inline]
+    fn tag(&self) -> Option<&'a str> {
+        self.best_tag.map(|(_, text)| text)
+    }
+
+    fn into_owned(self) -> Candidate {
+        Candidate {
+            value: self.value.to_owned(),
+            display: self.display().to_owned(),
+            description: self.description().map(str::to_owned),
+            tag: self.tag().map(str::to_owned),
+            kind: self.kind,
+            source: self.source,
+            weight: self.weight,
+            suffix: self.suffix,
+        }
+    }
+}
+
+/// Zero-copy representation of a deduplicated candidate prior to materialization.
+///
+/// Unique candidates stay as a bare pointer (`Single`), avoiding metadata
+/// comparison and allocation until a duplicate actually collides on the key.
+pub enum MergedCandidate<'a> {
+    Single(&'a Candidate),
+    Merged(Box<MergedFields<'a>>),
+}
+
+impl<'a> MergedCandidate<'a> {
+    /// Folds another candidate from the same `(value, dedup_kind)` bucket.
+    #[inline]
+    pub fn fold(&mut self, candidate: &'a Candidate, bucket: PositionBucket) {
+        match self {
+            Self::Single(first) => {
+                let mut fields = MergedFields::from_single(first, bucket);
+                fields.fold(candidate, bucket);
+                *self = Self::Merged(Box::new(fields));
+            }
+            Self::Merged(fields) => fields.fold(candidate, bucket),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn value(&self) -> &'a str {
+        match self {
+            Self::Single(c) => c.value.as_str(),
+            Self::Merged(m) => m.value,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn display(&self) -> &'a str {
+        match self {
+            Self::Single(c) => {
+                if c.display.is_empty() {
+                    c.value.as_str()
+                } else {
+                    c.display.as_str()
+                }
+            }
+            Self::Merged(m) => m.display(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn kind(&self) -> CandidateKind {
+        match self {
+            Self::Single(c) => c.kind,
+            Self::Merged(m) => m.kind,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn source(&self) -> SourceId {
+        match self {
+            Self::Single(c) => c.source,
+            Self::Merged(m) => m.source,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn weight(&self) -> Option<u32> {
+        match self {
+            Self::Single(c) => c.weight,
+            Self::Merged(m) => m.weight,
+        }
+    }
+
+    /// Materializes an owned [`Candidate`], normalizing empty metadata fields.
+    #[must_use]
+    pub fn into_owned(self) -> Candidate {
+        match self {
+            Self::Single(c) => Candidate {
+                value: c.value.clone(),
+                display: if c.display.is_empty() {
+                    c.value.clone()
+                } else {
+                    c.display.clone()
+                },
+                description: non_empty(c.description.as_ref()).map(str::to_owned),
+                tag: non_empty(c.tag.as_ref()).map(str::to_owned),
+                kind: c.kind,
+                source: c.source,
+                weight: c.weight,
+                suffix: c.suffix,
+            },
+            Self::Merged(m) => m.into_owned(),
+        }
+    }
+}
+
+/// Deduplicates borrowed candidates into a zero-copy map keyed by `(value, dedup_kind)`.
+pub fn merge_borrowed<'a>(
+    candidates: impl IntoIterator<Item = &'a Candidate>,
+    capacity_hint: usize,
+    bucket: PositionBucket,
+) -> HashMap<(&'a str, CandidateKind), MergedCandidate<'a>, GroupHasher> {
+    let mut groups: HashMap<(&'a str, CandidateKind), MergedCandidate<'a>, GroupHasher> =
+        HashMap::with_capacity_and_hasher(capacity_hint, GroupHasher::default());
+    for candidate in candidates {
+        let key = (candidate.value.as_str(), dedup_kind(candidate.kind));
+        groups
+            .entry(key)
+            .and_modify(|existing| existing.fold(candidate, bucket))
+            .or_insert(MergedCandidate::Single(candidate));
+    }
+    groups
 }
 
 /// Deduplicates candidates by `(value, dedup_kind(kind))` and merges their metadata.
@@ -157,23 +306,26 @@ fn merge_group(
 /// The merged `source` is the provider with the best priority for `position`,
 /// so ranking reflects the most relevant provider that offered the candidate.
 /// The output is ordered by `(value, dedup_kind)` and is independent of input order.
-pub fn merge_candidates(candidates: &[Candidate], position: &CursorPositionKind) -> Vec<Candidate> {
-    let mut groups: BTreeMap<(&str, CandidateKind), Vec<&Candidate>> = BTreeMap::new();
-    for candidate in candidates {
-        groups
-            .entry((candidate.value.as_str(), dedup_kind(candidate.kind)))
-            .or_default()
-            .push(candidate);
-    }
-    groups
+#[cfg(test)]
+pub fn merge_candidates(
+    candidates: &[Candidate],
+    position: &crate::proto::CursorPositionKind,
+) -> Vec<Candidate> {
+    let bucket = PositionBucket::from_position(position);
+    let mut entries: Vec<_> = merge_borrowed(candidates.iter(), candidates.len(), bucket)
         .into_iter()
-        .filter_map(|((value, kind), group)| merge_group(value, kind, &group, position))
+        .collect();
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    entries
+        .into_iter()
+        .map(|(_, merged)| merged.into_owned())
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::CursorPositionKind;
 
     fn candidate(value: &str, source: SourceId) -> Candidate {
         Candidate {

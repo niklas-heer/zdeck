@@ -1,12 +1,13 @@
 //! Context-aware source priorities and the strict total-order ranking key.
 
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Reverse;
 
-use crate::proto::{Candidate, CursorPositionKind, SourceId};
+use crate::proto::{CursorPositionKind, SourceId};
 
 use super::matching::{MatchClass, MatchOutcome};
 
 /// Every provider, in `SourceId` order, used to rank sources a position does not list.
+#[cfg(test)]
 const ALL_SOURCES: [SourceId; 9] = [
     SourceId::Filesystem,
     SourceId::PathCommands,
@@ -19,130 +20,299 @@ const ALL_SOURCES: [SourceId; 9] = [
     SourceId::Plugin,
 ];
 
-/// Preferred provider order for a cursor position (earlier ranks first).
-const fn preferred_sources(position: &CursorPositionKind) -> &'static [SourceId] {
-    match position {
-        CursorPositionKind::CommandPosition | CursorPositionKind::Empty => &[
-            SourceId::Builtin,
-            SourceId::PathCommands,
-            SourceId::Plugin,
-            SourceId::Carapace,
-            SourceId::Zsh,
-            SourceId::Filesystem,
-        ],
-        CursorPositionKind::DirectoryArg => &[
-            SourceId::Zoxide,
-            SourceId::Filesystem,
-            SourceId::Plugin,
-            SourceId::Carapace,
-            SourceId::Zsh,
-        ],
-        CursorPositionKind::FlagName
-        | CursorPositionKind::SubcommandOrArg
-        | CursorPositionKind::FlagValue { .. } => &[
-            SourceId::Plugin,
-            SourceId::Carapace,
-            SourceId::Zsh,
-            SourceId::Builtin,
-            SourceId::Filesystem,
-        ],
-        CursorPositionKind::RedirectTarget => &[
-            SourceId::Filesystem,
-            SourceId::Plugin,
-            SourceId::Zsh,
-            SourceId::Carapace,
-        ],
-        CursorPositionKind::VariableName => &[
-            SourceId::Zsh,
-            SourceId::Builtin,
-            SourceId::Plugin,
-            SourceId::Carapace,
-        ],
+/// Coarse cursor-position bucket sharing an identical source priority order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PositionBucket {
+    Command,
+    Directory,
+    Arg,
+    Redirect,
+    Variable,
+}
+
+impl PositionBucket {
+    /// Maps a [`CursorPositionKind`] to its source-priority bucket.
+    #[inline]
+    #[must_use]
+    pub const fn from_position(position: &CursorPositionKind) -> Self {
+        match position {
+            CursorPositionKind::CommandPosition | CursorPositionKind::Empty => Self::Command,
+            CursorPositionKind::DirectoryArg => Self::Directory,
+            CursorPositionKind::FlagName
+            | CursorPositionKind::SubcommandOrArg
+            | CursorPositionKind::FlagValue { .. } => Self::Arg,
+            CursorPositionKind::RedirectTarget => Self::Redirect,
+            CursorPositionKind::VariableName => Self::Variable,
+        }
+    }
+
+    /// Priority of `source` in this position bucket (lower ranks first).
+    ///
+    /// Listed sources rank by their list position. Unlisted sources from the
+    /// legacy `ALL_SOURCES` list follow in `SourceId` order, and any remaining
+    /// sources receive `preferred.len() + 9` so every pair matches the
+    /// reference priority table exactly.
+    #[inline]
+    #[must_use]
+    pub const fn source_priority(self, source: SourceId) -> u8 {
+        match self {
+            Self::Command => match source {
+                SourceId::Builtin => 0,
+                SourceId::PathCommands => 1,
+                SourceId::Plugin => 2,
+                SourceId::Carapace => 3,
+                SourceId::Zsh => 4,
+                SourceId::Filesystem => 5,
+                SourceId::Atuin => 6,
+                SourceId::Zoxide => 7,
+                SourceId::Git => 8,
+                SourceId::Files | SourceId::Cobra | SourceId::XRay | SourceId::CommandKnowledge => {
+                    15
+                }
+            },
+            Self::Directory => match source {
+                SourceId::Zoxide => 0,
+                SourceId::Filesystem => 1,
+                SourceId::Plugin => 2,
+                SourceId::Carapace => 3,
+                SourceId::Zsh => 4,
+                SourceId::PathCommands => 5,
+                SourceId::Atuin => 6,
+                SourceId::Git => 7,
+                SourceId::Builtin => 8,
+                SourceId::Files | SourceId::Cobra | SourceId::XRay | SourceId::CommandKnowledge => {
+                    14
+                }
+            },
+            Self::Arg => match source {
+                SourceId::Plugin => 0,
+                SourceId::Carapace => 1,
+                SourceId::Zsh => 2,
+                SourceId::Builtin => 3,
+                SourceId::Filesystem => 4,
+                SourceId::PathCommands => 5,
+                SourceId::Atuin => 6,
+                SourceId::Zoxide => 7,
+                SourceId::Git => 8,
+                SourceId::Files | SourceId::Cobra | SourceId::XRay | SourceId::CommandKnowledge => {
+                    14
+                }
+            },
+            Self::Redirect => match source {
+                SourceId::Filesystem => 0,
+                SourceId::Plugin => 1,
+                SourceId::Zsh => 2,
+                SourceId::Carapace => 3,
+                SourceId::PathCommands => 4,
+                SourceId::Atuin => 5,
+                SourceId::Zoxide => 6,
+                SourceId::Git => 7,
+                SourceId::Builtin => 8,
+                SourceId::Files | SourceId::Cobra | SourceId::XRay | SourceId::CommandKnowledge => {
+                    13
+                }
+            },
+            Self::Variable => match source {
+                SourceId::Zsh => 0,
+                SourceId::Builtin => 1,
+                SourceId::Plugin => 2,
+                SourceId::Carapace => 3,
+                SourceId::Filesystem => 4,
+                SourceId::PathCommands => 5,
+                SourceId::Atuin => 6,
+                SourceId::Zoxide => 7,
+                SourceId::Git => 8,
+                SourceId::Files | SourceId::Cobra | SourceId::XRay | SourceId::CommandKnowledge => {
+                    13
+                }
+            },
+        }
     }
 }
 
 /// Priority of `source` at `position` (lower ranks first).
 ///
-/// Listed sources rank by their list position. Unlisted sources follow in
-/// `SourceId` order, so every source has a distinct, deterministic priority.
+/// Retains the legacy priority for unlisted sources.
+#[cfg(test)]
+#[inline]
+#[must_use]
 pub fn source_priority(position: &CursorPositionKind, source: SourceId) -> usize {
-    let preferred = preferred_sources(position);
-    if let Some(index) = preferred.iter().position(|listed| *listed == source) {
-        return index;
-    }
-    let unlisted = ALL_SOURCES
-        .iter()
-        .filter(|candidate| !preferred.contains(candidate))
-        .position(|candidate| *candidate == source)
-        .unwrap_or(ALL_SOURCES.len());
-    preferred.len().saturating_add(unlisted)
+    usize::from(PositionBucket::from_position(position).source_priority(source))
 }
 
 /// Coarse frecency bucket: the bit length of the weight (`0` when absent).
 ///
 /// Bucketing keeps small weight differences from overriding fuzzy quality
 /// while letting order-of-magnitude frecency gaps rank first.
-fn frecency_bucket(weight: Option<u32>) -> u32 {
-    weight.map_or(0, |weight| u32::BITS.saturating_sub(weight.leading_zeros()))
+#[inline]
+const fn frecency_bucket(weight: Option<u32>) -> u32 {
+    match weight {
+        Some(value) => u32::BITS.saturating_sub(value.leading_zeros()),
+        None => 0,
+    }
 }
 
-/// Total-order ranking key for a matched candidate.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct RankKey<'a> {
+/// ASCII bytes each count as one character.
+#[inline]
+fn char_len(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
+    }
+}
+
+/// Precomputed numeric prefix of the total-order ranking key.
+///
+/// Computing this once per matched candidate avoids repeating source priority
+/// lookups and UTF-8 character counting on every sort comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SortKey {
     class: MatchClass,
-    source: usize,
+    source: u8,
     frecency: Reverse<u32>,
     score: Reverse<u16>,
     display_len: usize,
-    value: &'a [u8],
-    kind: crate::proto::CandidateKind,
 }
 
-impl<'a> RankKey<'a> {
-    /// Builds the ranking key for `candidate` with its match `outcome` for `query`.
+impl SortKey {
+    /// Builds the precomputed sort key for a matched candidate.
     ///
     /// Display length only breaks ties for a non-empty query, where a shorter
     /// name is a tighter match. An empty query has nothing to match, so the
     /// list keeps `(source, frecency, value)` order instead of shortest-first.
+    #[inline]
+    #[must_use]
     pub fn new(
-        candidate: &'a Candidate,
+        display: &str,
+        source: SourceId,
+        weight: Option<u32>,
         outcome: &MatchOutcome,
-        position: &CursorPositionKind,
-        query: &str,
+        bucket: PositionBucket,
     ) -> Self {
         Self {
             class: outcome.class,
-            source: source_priority(position, candidate.source),
-            frecency: Reverse(frecency_bucket(candidate.weight)),
+            source: bucket.source_priority(source),
+            frecency: Reverse(frecency_bucket(weight)),
             score: Reverse(outcome.score),
-            display_len: if query.is_empty() {
-                0
-            } else {
-                candidate.display.chars().count()
-            },
-            value: candidate.value.as_bytes(),
-            kind: candidate.kind,
+            display_len: char_len(display),
         }
     }
-}
 
-/// Compares two candidates by every remaining field so ties never depend on input order.
-///
-/// Merged candidates are unique per `(value, kind)`, so [`RankKey`] alone is a
-/// strict order for them; this guards callers that rank unmerged input.
-pub fn full_tiebreak(a: &Candidate, b: &Candidate) -> Ordering {
-    a.display
-        .cmp(&b.display)
-        .then_with(|| a.source.cmp(&b.source))
-        .then_with(|| a.description.cmp(&b.description))
-        .then_with(|| a.tag.cmp(&b.tag))
-        .then_with(|| a.weight.cmp(&b.weight))
-        .then_with(|| a.suffix.cmp(&b.suffix))
+    /// Builds the precomputed sort key for an empty-query candidate.
+    #[inline]
+    #[must_use]
+    pub const fn for_empty_query(
+        source: SourceId,
+        weight: Option<u32>,
+        bucket: PositionBucket,
+    ) -> Self {
+        Self {
+            class: MatchClass::Prefix,
+            source: bucket.source_priority(source),
+            frecency: Reverse(frecency_bucket(weight)),
+            score: Reverse(0),
+            display_len: 0,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ALL_SOURCE_VARIANTS: [SourceId; 13] = [
+        SourceId::Filesystem,
+        SourceId::PathCommands,
+        SourceId::Carapace,
+        SourceId::Zsh,
+        SourceId::Atuin,
+        SourceId::Zoxide,
+        SourceId::Git,
+        SourceId::Builtin,
+        SourceId::Files,
+        SourceId::Cobra,
+        SourceId::Plugin,
+        SourceId::XRay,
+        SourceId::CommandKnowledge,
+    ];
+
+    const fn reference_preferred(position: &CursorPositionKind) -> &'static [SourceId] {
+        match position {
+            CursorPositionKind::CommandPosition | CursorPositionKind::Empty => &[
+                SourceId::Builtin,
+                SourceId::PathCommands,
+                SourceId::Plugin,
+                SourceId::Carapace,
+                SourceId::Zsh,
+                SourceId::Filesystem,
+            ],
+            CursorPositionKind::DirectoryArg => &[
+                SourceId::Zoxide,
+                SourceId::Filesystem,
+                SourceId::Plugin,
+                SourceId::Carapace,
+                SourceId::Zsh,
+            ],
+            CursorPositionKind::FlagName
+            | CursorPositionKind::SubcommandOrArg
+            | CursorPositionKind::FlagValue { .. } => &[
+                SourceId::Plugin,
+                SourceId::Carapace,
+                SourceId::Zsh,
+                SourceId::Builtin,
+                SourceId::Filesystem,
+            ],
+            CursorPositionKind::RedirectTarget => &[
+                SourceId::Filesystem,
+                SourceId::Plugin,
+                SourceId::Zsh,
+                SourceId::Carapace,
+            ],
+            CursorPositionKind::VariableName => &[
+                SourceId::Zsh,
+                SourceId::Builtin,
+                SourceId::Plugin,
+                SourceId::Carapace,
+            ],
+        }
+    }
+
+    fn reference_source_priority(position: &CursorPositionKind, source: SourceId) -> usize {
+        let preferred = reference_preferred(position);
+        if let Some(index) = preferred.iter().position(|listed| *listed == source) {
+            return index;
+        }
+        let unlisted = ALL_SOURCES
+            .iter()
+            .filter(|candidate| !preferred.contains(candidate))
+            .position(|candidate| *candidate == source)
+            .unwrap_or(ALL_SOURCES.len());
+        preferred.len().saturating_add(unlisted)
+    }
+
+    #[test]
+    fn priorities_match_reference_for_all_positions_and_sources() {
+        let positions = [
+            CursorPositionKind::CommandPosition,
+            CursorPositionKind::SubcommandOrArg,
+            CursorPositionKind::FlagName,
+            CursorPositionKind::FlagValue { flag: "-o".into() },
+            CursorPositionKind::RedirectTarget,
+            CursorPositionKind::DirectoryArg,
+            CursorPositionKind::VariableName,
+            CursorPositionKind::Empty,
+        ];
+        for position in positions {
+            for source in ALL_SOURCE_VARIANTS {
+                assert_eq!(
+                    source_priority(&position, source),
+                    reference_source_priority(&position, source),
+                    "mismatch for position={position:?}, source={source:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn priorities_are_distinct_per_position() {

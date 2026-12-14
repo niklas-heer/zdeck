@@ -21,11 +21,13 @@ mod merge;
 mod rank;
 
 pub use matching::MatchClass;
+pub(crate) use merge::GroupHasher;
 
 use crate::proto::{Candidate, CursorPositionKind};
 
-use matching::QueryMatcher;
-use rank::{RankKey, full_tiebreak};
+use matching::{AsciiQuery, QueryMatcher};
+use merge::MergedCandidate;
+use rank::{PositionBucket, SortKey};
 
 /// A ranked candidate paired with character match indices for highlighting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,11 +73,10 @@ pub fn merge_and_rank(
     query: &str,
     position: &CursorPositionKind,
 ) -> Vec<RankedCandidate> {
-    rank(
-        merge::merge_candidates(candidates, position),
-        query,
-        position,
-    )
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    merge_and_rank_refs(candidates.iter(), candidates.len(), query, position)
 }
 
 /// Instantly refilters and re-ranks an existing ranked list for a new query.
@@ -90,40 +91,163 @@ pub fn refilter(
     new_query: &str,
     position: &CursorPositionKind,
 ) -> Vec<RankedCandidate> {
-    let candidates: Vec<Candidate> = existing
-        .iter()
-        .map(|ranked| ranked.candidate.clone())
-        .collect();
-    merge_and_rank(&candidates, new_query, position)
+    if existing.is_empty() {
+        return Vec::new();
+    }
+    merge_and_rank_refs(
+        existing.iter().map(|ranked| &ranked.candidate),
+        existing.len(),
+        new_query,
+        position,
+    )
 }
 
-/// Matches and sorts merged candidates into a strict total order.
-fn rank(
-    candidates: Vec<Candidate>,
+/// Zero-copy merge, match, and total-order ranking over borrowed candidates.
+///
+/// For non-empty ASCII queries, performs a single pass to check whether every
+/// candidate has `display.is_empty() || display == value` while prefiltering
+/// ASCII values. When that invariant holds, merged displays are guaranteed to
+/// equal `value`, so non-matching candidates never enter the dedup table and
+/// the table is sized to the exact survivor count.
+pub(crate) fn merge_and_rank_refs<'a, I>(
+    candidates: I,
+    capacity_hint: usize,
     query: &str,
     position: &CursorPositionKind,
+) -> Vec<RankedCandidate>
+where
+    I: Iterator<Item = &'a Candidate> + Clone,
+{
+    let bucket = PositionBucket::from_position(position);
+
+    if query.is_empty() {
+        let merged = merge::merge_borrowed(candidates, capacity_hint, bucket);
+        let mut entries: Vec<(SortKey, MergedCandidate<'a>)> = merged
+            .into_values()
+            .map(|candidate| {
+                let key = SortKey::for_empty_query(candidate.source(), candidate.weight(), bucket);
+                (key, candidate)
+            })
+            .collect();
+        entries.sort_unstable_by(|(a_key, a), (b_key, b)| {
+            a_key
+                .cmp(b_key)
+                .then_with(|| a.value().as_bytes().cmp(b.value().as_bytes()))
+                .then_with(|| a.kind().cmp(&b.kind()))
+        });
+        return entries
+            .into_iter()
+            .map(|(_, candidate)| RankedCandidate {
+                candidate: candidate.into_owned(),
+                match_indices: Vec::new(),
+            })
+            .collect();
+    }
+
+    let ascii_query = AsciiQuery::from_query(query);
+    if let Some(aq) = ascii_query {
+        let mut all_display_eq_value = true;
+        let mut survivors: Vec<&'a Candidate> = Vec::with_capacity(capacity_hint.min(1024));
+        for cand in candidates.clone() {
+            if !cand.display.is_empty() && cand.display != cand.value {
+                all_display_eq_value = false;
+                break;
+            }
+            if aq.may_match_text(&cand.value) {
+                survivors.push(cand);
+            }
+        }
+        if all_display_eq_value {
+            if survivors.is_empty() {
+                return Vec::new();
+            }
+            let mut query_matcher = QueryMatcher::with_ascii(query, Some(aq));
+            if let [only] = survivors.as_slice() {
+                let merged_one = MergedCandidate::Single(only);
+                let display = merged_one.display();
+                let value = merged_one.value();
+                return query_matcher
+                    .match_pair(display, value, true)
+                    .map(|outcome| {
+                        vec![RankedCandidate {
+                            candidate: merged_one.into_owned(),
+                            match_indices: outcome.indices,
+                        }]
+                    })
+                    .unwrap_or_default();
+            }
+            let merged = merge::merge_borrowed(survivors.iter().copied(), survivors.len(), bucket);
+            return score_and_sort(merged.into_values(), &mut query_matcher, bucket, true);
+        }
+        let merged = merge::merge_borrowed(candidates, capacity_hint, bucket);
+        if merged.is_empty() {
+            return Vec::new();
+        }
+        let mut query_matcher = QueryMatcher::with_ascii(query, Some(aq));
+        return score_and_sort(merged.into_values(), &mut query_matcher, bucket, false);
+    }
+
+    let merged = merge::merge_borrowed(candidates, capacity_hint, bucket);
+    if merged.is_empty() {
+        return Vec::new();
+    }
+    let mut query_matcher = QueryMatcher::with_ascii(query, None);
+    score_and_sort(merged.into_values(), &mut query_matcher, bucket, false)
+}
+
+/// Scores merged candidates, sorts compact entries, and materializes survivors.
+fn score_and_sort<'a>(
+    merged: impl ExactSizeIterator<Item = MergedCandidate<'a>>,
+    query_matcher: &mut QueryMatcher<'_>,
+    bucket: PositionBucket,
+    pre_verified_ascii_subseq: bool,
 ) -> Vec<RankedCandidate> {
-    let mut query_matcher = QueryMatcher::new(query);
-    let mut matched: Vec<_> = candidates
-        .into_iter()
-        .filter_map(|candidate| {
-            query_matcher
-                .match_candidate(&candidate)
-                .map(|outcome| (candidate, outcome))
-        })
-        .collect();
-    matched.sort_by(|(a, a_outcome), (b, b_outcome)| {
-        RankKey::new(a, a_outcome, position, query)
-            .cmp(&RankKey::new(b, b_outcome, position, query))
-            .then_with(|| full_tiebreak(a, b))
+    let mut matched: Vec<ScoredEntry<'a>> = Vec::with_capacity(merged.len());
+    for candidate in merged {
+        let display = candidate.display();
+        let value = candidate.value();
+        if let Some(outcome) = query_matcher.match_pair(display, value, pre_verified_ascii_subseq) {
+            let key = SortKey::new(
+                display,
+                candidate.source(),
+                candidate.weight(),
+                &outcome,
+                bucket,
+            );
+            matched.push(ScoredEntry {
+                key,
+                candidate,
+                indices: outcome.indices,
+            });
+        }
+    }
+
+    matched.sort_unstable_by(|a, b| {
+        a.key
+            .cmp(&b.key)
+            .then_with(|| {
+                a.candidate
+                    .value()
+                    .as_bytes()
+                    .cmp(b.candidate.value().as_bytes())
+            })
+            .then_with(|| a.candidate.kind().cmp(&b.candidate.kind()))
     });
+
     matched
         .into_iter()
-        .map(|(candidate, outcome)| RankedCandidate {
-            candidate,
-            match_indices: outcome.indices,
+        .map(|entry| RankedCandidate {
+            candidate: entry.candidate.into_owned(),
+            match_indices: entry.indices,
         })
         .collect()
+}
+
+/// Compact pre-materialized entry sorted before cloning surviving candidates.
+struct ScoredEntry<'a> {
+    key: SortKey,
+    candidate: MergedCandidate<'a>,
+    indices: Vec<usize>,
 }
 
 /// Computes the longest common prefix across candidate values.

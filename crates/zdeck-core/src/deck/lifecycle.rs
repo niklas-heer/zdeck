@@ -530,6 +530,7 @@ impl Deck {
                         .is_some_and(|ctx| ctx.position_kind == CursorPositionKind::CommandPosition)
                 {
                     self.raw_candidates
+                        .materialize(&self.menu)
                         .retain(|candidate| candidate.source != SourceId::Builtin);
                     let items = self.name_candidates();
                     self.merge_candidates(items, effects);

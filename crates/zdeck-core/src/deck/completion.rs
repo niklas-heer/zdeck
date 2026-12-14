@@ -1,8 +1,7 @@
 //! Completion menu: triggering providers, merging candidates, Tab
 //! behavior, acceptance with quoting, and the info panel query.
 
-use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 
 use super::{Deck, InfoKey};
 use crate::complete;
@@ -11,6 +10,30 @@ use crate::proto::{
     QueryRequest, QuoteState, ShellRequest, SourceId, Suffix, TimerId,
 };
 use crate::{info, syntax};
+
+/// After an edit, the menu already owns the surviving candidates. Only copy
+/// them if a reply actually arrives before the next debounced request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CandidateBatch(Option<Vec<Candidate>>);
+
+impl CandidateBatch {
+    pub(super) const fn new() -> Self {
+        Self(Some(Vec::new()))
+    }
+
+    pub(super) fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    pub(super) fn use_menu(&mut self) {
+        self.0 = None;
+    }
+
+    pub(super) fn materialize(&mut self, menu: &crate::menu::MenuState) -> &mut Vec<Candidate> {
+        self.0
+            .get_or_insert_with(|| menu.items().iter().map(|r| r.candidate.clone()).collect())
+    }
+}
 
 impl Deck {
     /// Merges a provider batch for the current generation into the menu.
@@ -32,13 +55,17 @@ impl Deck {
             }
             _ => {}
         }
-        self.raw_candidates.extend(items);
-        let effective = if ctx.position_kind == CursorPositionKind::FlagName {
-            dedupe_flag_equals(&self.raw_candidates)
+        let raw = self.raw_candidates.materialize(&self.menu);
+        if raw.is_empty() {
+            *raw = items;
         } else {
-            Cow::Borrowed(self.raw_candidates.as_slice())
+            raw.extend(items);
+        }
+        let ranked = if ctx.position_kind == CursorPositionKind::FlagName {
+            rank_flag_candidates(raw, &ctx.current_word, &ctx.position_kind)
+        } else {
+            complete::merge_and_rank(raw, &ctx.current_word, &ctx.position_kind)
         };
-        let ranked = complete::merge_and_rank(&effective, &ctx.current_word, &ctx.position_kind);
         if self.menu.is_open() {
             self.menu.update_candidates(ranked, self.max_rows());
         } else {
@@ -330,28 +357,44 @@ fn enrich_command_candidates(items: &mut [Candidate]) {
     }
 }
 
-/// Drops a built-in `--flag` candidate when a real provider already supplied
-/// `--flag=` (trailing `=` baked into `value`), keeping deduplication
-/// order-independent across providers.
-fn dedupe_flag_equals(raw: &[Candidate]) -> Cow<'_, [Candidate]> {
-    let real_with_eq: BTreeSet<&str> = raw
+/// Ranks flag candidates while dropping a built-in `--flag` when a real
+/// provider already supplied `--flag=` (trailing `=` baked into `value`),
+/// keeping deduplication order-independent across providers without cloning
+/// the raw candidate list.
+fn rank_flag_candidates(
+    raw: &[Candidate],
+    query: &str,
+    position: &CursorPositionKind,
+) -> Vec<complete::RankedCandidate> {
+    let has_builtin_flag = raw
         .iter()
-        .filter(|cand| cand.source != SourceId::Builtin && cand.kind == CandidateKind::Flag)
-        .filter_map(|cand| cand.value.strip_suffix('='))
-        .collect();
-    if real_with_eq.is_empty() {
-        return Cow::Borrowed(raw);
+        .any(|cand| cand.source == SourceId::Builtin && cand.kind == CandidateKind::Flag);
+    if !has_builtin_flag {
+        return complete::merge_and_rank(raw, query, position);
     }
-    let filtered = raw
-        .iter()
-        .filter(|cand| {
+    let mut real_with_eq: HashSet<&str, complete::GroupHasher> = HashSet::default();
+    for cand in raw {
+        if cand.source != SourceId::Builtin
+            && cand.kind == CandidateKind::Flag
+            && let Some(stem) = cand.value.strip_suffix('=')
+        {
+            real_with_eq.insert(stem);
+        }
+    }
+    if real_with_eq.is_empty() {
+        return complete::merge_and_rank(raw, query, position);
+    }
+    let real_with_eq_ref = &real_with_eq;
+    complete::merge_and_rank_refs(
+        raw.iter().filter(move |cand| {
             !(cand.source == SourceId::Builtin
                 && cand.kind == CandidateKind::Flag
-                && real_with_eq.contains(cand.value.as_str()))
-        })
-        .cloned()
-        .collect();
-    Cow::Owned(filtered)
+                && real_with_eq_ref.contains(cand.value.as_str()))
+        }),
+        raw.len(),
+        query,
+        position,
+    )
 }
 
 /// Builds the text inserted for a completion `value` plus `suffix`.

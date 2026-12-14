@@ -45,7 +45,7 @@ use crate::menu::{GhostState, MenuState};
 use crate::output::OutputCapture;
 use crate::overlay::OverlayState;
 use crate::proto::{
-    Candidate, CommandInfoData, CursorContext, CursorPos, DeckConfig, Effect, Event, Generation,
+    CommandInfoData, CursorContext, CursorPos, DeckConfig, Effect, Event, Generation,
     GitStatusInfo, InputEvent, Mode, PendingTrustPlugin, Seq, ShellMeta, ShellNames, Size,
     StyledLine, TerminalModes, TimerId, ViewModel,
 };
@@ -108,7 +108,7 @@ pub struct Deck {
     completed_history: Option<crate::HistoryEntry>,
     generation: Generation,
     completion_ctx: Option<CursorContext>,
-    raw_candidates: Vec<Candidate>,
+    raw_candidates: completion::CandidateBatch,
     carapace_info: Option<(InfoKey, CommandInfoData)>,
     knowledge_info: Option<(InfoKey, CommandInfoData)>,
     info_query: Option<(Generation, InfoKey)>,
@@ -175,7 +175,7 @@ impl Deck {
             completed_history: None,
             generation: Generation::default(),
             completion_ctx: None,
-            raw_candidates: Vec::new(),
+            raw_candidates: completion::CandidateBatch::new(),
             carapace_info: None,
             knowledge_info: None,
             info_query: None,

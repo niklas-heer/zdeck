@@ -4,6 +4,20 @@ use unicode_segmentation::UnicodeSegmentation;
 
 /// Byte length of the longest common grapheme prefix of `a` and `b`.
 fn common_prefix_len(a: &str, b: &str) -> usize {
+    if a.is_ascii() && b.is_ascii() {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        let mut len = ab.iter().zip(bb.iter()).take_while(|(x, y)| x == y).count();
+        // In UAX #29, CRLF ("\r\n") is the only multi-byte ASCII grapheme
+        // cluster; never split between '\r' and '\n'.
+        if len > 0
+            && ab.get(len.saturating_sub(1)) == Some(&b'\r')
+            && (ab.get(len) == Some(&b'\n') || bb.get(len) == Some(&b'\n'))
+        {
+            len = len.saturating_sub(1);
+        }
+        return len;
+    }
     a.graphemes(true)
         .zip(b.graphemes(true))
         .take_while(|(x, y)| x == y)
