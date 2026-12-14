@@ -121,6 +121,7 @@ impl Deck {
     fn settle_selection(&mut self, moved_from: Option<usize>, effects: &mut Vec<Effect>) {
         if self.workspace.transitions
             && !self.workspace.quiet
+            && !self.config.low_distraction
             && let Some(previous) = moved_from
             && self
                 .overlay
@@ -411,7 +412,7 @@ impl Deck {
         }
         let mut overlay = if kind == OverlayKind::Actions {
             self.hints.actions_discovered = true;
-            OverlayState::actions(self.recommended_actions())
+            OverlayState::actions(self.recommended_actions(), &self.config.key_aliases)
         } else if kind == OverlayKind::Suggestions {
             let mut list = OverlayState::new(kind);
             list.set_tasks(self.suggestions(), false);

@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use zdeck_tui::icons::IconMode;
 use zdeck_tui::theme::default_omarchy_colors_path;
 
-use crate::config::{ThemeEnv, no_color_requested, truecolor_from, utf8_locale};
+use crate::config::{FileConfig, ThemeEnv, no_color_requested, truecolor_from, utf8_locale};
 
 /// Detected terminal multiplexer wrapping the session, if any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,6 +286,13 @@ pub fn theme_env(icons_pref: Option<bool>) -> ThemeEnv {
         base.icons = IconMode::Ascii;
     }
     base
+}
+
+/// Builds the session [`ThemeEnv`] for `config`: [`theme_env`] plus the
+/// `[accessibility]` preferences (monochrome and ASCII glyphs).
+#[must_use]
+pub fn session_theme_env(config: &FileConfig) -> ThemeEnv {
+    config.accessibility.apply_env(theme_env(config.icons))
 }
 
 /// Pure version of [`theme_env`] for tests and `zdeck doctor`.

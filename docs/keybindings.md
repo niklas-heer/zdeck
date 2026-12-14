@@ -8,6 +8,8 @@ The keymap is a pure function in `zdeck-core` (`keymap::resolve`). Notation:
 - `Alt-x` means Alt (Meta) with `x`.
 - `Esc` means Escape.
 
+You can give pickers extra keys with the `[keys]` config table. Extra keys never replace the keys on this page. See [Keyboard customization and accessibility](accessibility.md).
+
 ## The Enter, Tab, and Esc contract
 
 `Enter` never drops silently, and `Esc` never edits your buffer.

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use zdeck_core::DeckConfig;
+use zdeck_core::keymap::key_label;
 use zdeck_providers::knowledge::CommandKnowledgeIndex;
 use zdeck_providers::plugin::PluginProvider;
 use zdeck_shell::{
@@ -971,7 +972,9 @@ fn config_checks(
     caps: &TerminalCapabilities,
 ) -> Vec<Check> {
     let path = FileConfig::default_path();
-    let env = theme_env_for(config.icons, caps);
+    let env = config
+        .accessibility
+        .apply_env(theme_env_for(config.icons, caps));
     let icon_res = resolve_icons(config.icons, caps);
 
     let file = match (warning, path) {
@@ -1019,6 +1022,8 @@ fn config_checks(
         advisory("cobra_complete", Status::Ok, cobra_detail(config)),
         plugins_check(config),
         advisory("abbr", Status::Ok, abbr_detail(config.abbr.len())),
+        keys_check(config),
+        advisory("accessibility", Status::Ok, config.accessibility.summary()),
         settings,
     ]
 }
@@ -1089,6 +1094,30 @@ pub fn daily_checks(env: &crate::daily::DailyEnv, kind: ShellKind) -> Vec<Check>
         );
     }
     checks
+}
+
+/// Reports the effective `[keys]` aliases and every entry that was refused.
+#[must_use]
+pub fn keys_check(config: &FileConfig) -> Check {
+    let (aliases, issues) = config.key_aliases();
+    let accepted = aliases
+        .bindings()
+        .iter()
+        .map(|(key, shortcut)| format!("{} -> {shortcut}", key_label(key)))
+        .collect::<Vec<_>>();
+    let mut detail = if accepted.is_empty() {
+        "no aliases; built-in keys only".to_owned()
+    } else {
+        accepted.join(", ")
+    };
+    if issues.is_empty() {
+        return advisory("keys", Status::Ok, detail);
+    }
+    for issue in &issues {
+        detail.push_str("; skipped ");
+        detail.push_str(&issue.to_string());
+    }
+    advisory("keys", Status::Warn, detail)
 }
 
 /// Builds an advisory (not required) check.

@@ -422,6 +422,9 @@ pub struct OverlayState {
     /// Search text and filters of the last provider request, to skip
     /// re-queries when only a pending `@` word changed.
     history_sent: Option<(String, HistoryPlace, HistoryExit)>,
+    /// `Actions` key column per catalog row, with user aliases appended.
+    /// Empty means the built-in column.
+    action_keys: Vec<String>,
 }
 
 impl OverlayState {
@@ -464,6 +467,7 @@ impl OverlayState {
             },
             history_unknown: 0,
             history_sent: None,
+            action_keys: Vec::new(),
         }
     }
 
@@ -553,9 +557,25 @@ impl OverlayState {
         overlay
     }
 
-    pub(crate) fn actions(recommendations: Vec<(crate::Action, &'static str)>) -> Self {
+    pub(crate) fn actions(
+        recommendations: Vec<(crate::Action, &'static str)>,
+        aliases: &crate::keymap::KeyAliases,
+    ) -> Self {
         let mut overlay = Self::new(OverlayKind::Actions);
         overlay.recommendations = recommendations;
+        if !aliases.is_empty() {
+            overlay.action_keys = ACTIONS
+                .iter()
+                .map(|(_, keys, _, action)| {
+                    let extra = aliases.labels_for(action);
+                    if extra.is_empty() {
+                        (*keys).to_owned()
+                    } else {
+                        format!("{keys} / {}", extra.join(" / "))
+                    }
+                })
+                .collect();
+        }
         overlay.refresh();
         overlay
     }
@@ -566,6 +586,24 @@ impl OverlayState {
             .iter()
             .enumerate()
             .find_map(|(rank, (candidate, why))| (candidate == action).then_some((rank, *why)))
+    }
+
+    /// Returns the effective key column of `Actions` row `raw`.
+    pub(crate) fn action_keys(&self, raw: usize) -> &str {
+        self.action_keys
+            .get(raw)
+            .map(String::as_str)
+            .or_else(|| ACTIONS.get(raw).map(|(_, keys, ..)| *keys))
+            .unwrap_or_default()
+    }
+
+    /// Returns whether `action` is offered by the `F4` action list.
+    ///
+    /// The list holds only navigation and display actions, so membership is
+    /// the safety contract for user key aliases.
+    #[must_use]
+    pub fn is_catalog_action(action: &crate::Action) -> bool {
+        ACTIONS.iter().any(|(_, _, _, listed)| listed == action)
     }
 
     /// Creates a `Themes` overlay listing `(name, subtitle)` pairs with `active` preselected.
@@ -1270,7 +1308,10 @@ impl OverlayState {
             OverlayKind::Actions => {
                 let labels: Vec<_> = ACTIONS
                     .iter()
-                    .map(|(name, keys, words, _)| format!("{name} {keys} {words}"))
+                    .enumerate()
+                    .map(|(raw, (name, _, words, _))| {
+                        format!("{name} {} {words}", self.action_keys(raw))
+                    })
                     .collect();
                 let mut ranked =
                     filter::rank(&mut matcher, labels.iter().map(String::as_str), |_, _| {

@@ -222,6 +222,21 @@ fn session_config(file_cfg: &FileConfig, kind: ShellKind, nonce: &str) -> zdeck_
     deck_config
 }
 
+/// Prints config warnings, including skipped `[keys]` aliases, before the UI starts.
+fn report_config_warnings(file_cfg: &FileConfig, warnings: [Option<String>; 2]) {
+    for warning in warnings.into_iter().flatten() {
+        eprintln!("zdeck: config: {warning}");
+    }
+    for issue in file_cfg.key_aliases().1 {
+        eprintln!("zdeck: config: {issue}");
+    }
+}
+
+/// Picker settle frames need truecolor accents and are off in low-distraction mode.
+const fn picker_transitions(env: crate::config::ThemeEnv, low_distraction: bool) -> bool {
+    env.truecolor && !env.no_color && !low_distraction
+}
+
 fn select_shell(
     options: &Options,
     file_cfg: &FileConfig,
@@ -262,12 +277,10 @@ fn run(options: &Options, draft: Option<&str>) -> io::Result<i32> {
     if let Some(theme) = &options.theme {
         file_cfg.theme = Some(theme.clone());
     }
-    for warning in [warning, shell_warning].into_iter().flatten() {
-        eprintln!("zdeck: config: {warning}");
-    }
+    report_config_warnings(&file_cfg, [warning, shell_warning]);
     let (journal, runs) = crate::history::Journal::start(&file_cfg, options.private);
     let mut deck_config = session_config(&file_cfg, shell.kind, &nonce);
-    let env = crate::terminal::theme_env(file_cfg.icons);
+    let env = crate::terminal::session_theme_env(&file_cfg);
     let spec = file_cfg.theme_spec().to_owned();
     // Take the reload baseline before loading, so a switch in between is not missed.
     let reloaders =
@@ -316,11 +329,12 @@ fn run(options: &Options, draft: Option<&str>) -> io::Result<i32> {
         tx.send(ReactorMsg::Widgets(update)).is_ok()
     });
     let position = deck_config.status_bar.position;
+    let transitions = picker_transitions(env, deck_config.low_distraction);
 
     let size = session.size;
     let mut deck = Deck::new(deck_config, size);
     deck.restore_history(runs);
-    deck.set_picker_transitions(env.truecolor && !env.no_color);
+    deck.set_picker_transitions(transitions);
     deck.configure_workspace(options.private, file_cfg.history_exclude);
     if let Some(draft) = draft {
         deck.restore_draft(draft);

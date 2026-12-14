@@ -22,7 +22,7 @@ impl Deck {
             overlay_open: self.overlay.is_some(),
             menu_open: self.menu.is_open(),
             menu_has_selection: self.menu.selected().is_some(),
-            has_ghost_at_eol: !self.workspace.quiet
+            has_ghost_at_eol: !self.ghost_hidden()
                 && self.editor.is_at_end()
                 && self.ghost.suffix_for(text).is_some(),
             buffer_empty: self.editor.is_empty(),
@@ -30,8 +30,13 @@ impl Deck {
         }
     }
 
+    /// Ghost text is hidden in quiet focus mode and in low-distraction mode.
+    pub(super) const fn ghost_hidden(&self) -> bool {
+        self.workspace.quiet || self.config.low_distraction
+    }
+
     pub(super) fn on_input_event(&mut self, event: &InputEvent, effects: &mut Vec<Effect>) {
-        let action = keymap::resolve(event, self.keymap_context());
+        let action = keymap::resolve_with(event, self.keymap_context(), &self.config.key_aliases);
         if self.overlay.is_some() {
             self.on_overlay_action(action, effects);
         } else {

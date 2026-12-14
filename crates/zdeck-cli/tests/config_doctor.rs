@@ -1205,3 +1205,157 @@ fn doctor_reports_daily_state_frameworks_and_conflicts() {
     let broken = doctor::daily_checks(&env, ShellKind::Zsh);
     assert_eq!(broken[0].status, Status::Warn);
 }
+
+// ---------------------------------------------------------------------------
+// [keys] aliases and [accessibility]
+// ---------------------------------------------------------------------------
+
+const KEYS_CONFIG: &str = r#"
+[keys]
+history = "F5"
+tasks = ["Ctrl-G", "alt-1"]
+files = "ctrl-c"
+explode = "F6"
+"#;
+
+#[test]
+fn keys_table_accepts_one_key_or_a_list_and_reports_refusals() {
+    let config = FileConfig::from_toml(KEYS_CONFIG).expect("parses");
+    let (aliases, issues) = config.key_aliases();
+    let accepted: Vec<String> = aliases
+        .bindings()
+        .iter()
+        .map(|(key, shortcut)| format!("{}={shortcut}", zdeck_core::keymap::key_label(key)))
+        .collect();
+    assert_eq!(accepted, ["F5=history", "Ctrl-G=tasks", "Alt-1=tasks"]);
+    let issues: Vec<String> = issues.iter().map(ToString::to_string).collect();
+    assert_eq!(issues.len(), 2, "{issues:?}");
+    assert!(issues.iter().any(|text| text.contains("unknown shortcut")));
+    assert!(
+        issues
+            .iter()
+            .any(|text| text.contains("Ctrl-C is reserved for interrupt"))
+    );
+
+    let mut deck = DeckConfig::default();
+    config.apply_to(&mut deck);
+    assert_eq!(deck.key_aliases, aliases);
+    assert!(!deck.low_distraction);
+}
+
+#[test]
+fn doctor_lists_effective_aliases_and_warns_about_skipped_ones() {
+    let config = FileConfig::from_toml(KEYS_CONFIG).expect("parses");
+    let check = doctor::keys_check(&config);
+    assert_eq!(check.status, Status::Warn);
+    assert!(
+        check
+            .detail
+            .starts_with("F5 -> history, Ctrl-G -> tasks, Alt-1 -> tasks"),
+        "{}",
+        check.detail
+    );
+    assert!(check.detail.contains("skipped keys.files"));
+
+    let clean = doctor::keys_check(&FileConfig::default());
+    assert_eq!(clean.status, Status::Ok);
+    assert_eq!(clean.detail, "no aliases; built-in keys only");
+}
+
+#[test]
+fn a_broken_keys_table_keeps_the_rest_of_the_config() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "shell = \"bash\"\n[keys]\nhistory = 5\n").expect("write");
+    let (config, warning) = FileConfig::load_from(&path);
+    assert!(warning.is_some());
+    assert_eq!(config.shell.as_deref(), Some("bash"));
+    assert!(config.keys.is_empty());
+}
+
+#[test]
+fn low_distraction_preset_drops_motion_ghosts_icons_and_color() {
+    let config =
+        FileConfig::from_toml("[accessibility]\npreset = \"low-distraction\"\n").expect("parses");
+    assert!(config.accessibility.low_distraction());
+    assert!(config.accessibility.monochrome());
+
+    let mut deck = DeckConfig::default();
+    config.apply_to(&mut deck);
+    assert!(deck.low_distraction);
+    assert!(!deck.status_bar.icons);
+
+    let env = ThemeEnv {
+        no_color: false,
+        truecolor: true,
+        icons: IconMode::NerdFont,
+    };
+    let accessible = config.accessibility.apply_env(env);
+    assert!(accessible.no_color, "monochrome reuses the NO_COLOR theme");
+    assert_eq!(accessible.icons, IconMode::Ascii);
+    assert_eq!(
+        build_theme("tokyo-night", accessible).expect("theme"),
+        build_theme(
+            "tokyo-night",
+            ThemeEnv {
+                no_color: true,
+                ..accessible
+            }
+        )
+        .expect("theme"),
+    );
+    assert!(
+        config
+            .accessibility
+            .summary()
+            .starts_with("low-distraction")
+    );
+}
+
+#[test]
+fn accessibility_options_are_independent_and_validated() {
+    let colorful = FileConfig::from_toml(
+        "[accessibility]\npreset = \"low-distraction\"\nmonochrome = false\n",
+    )
+    .expect("parses");
+    let env = ThemeEnv {
+        no_color: false,
+        truecolor: true,
+        icons: IconMode::Unicode,
+    };
+    assert!(!colorful.accessibility.apply_env(env).no_color);
+    assert_eq!(colorful.accessibility.apply_env(env).icons, IconMode::Ascii);
+
+    let mono = FileConfig::from_toml("[accessibility]\nmonochrome = true\n").expect("parses");
+    assert!(!mono.accessibility.low_distraction());
+    let mono_env = mono.accessibility.apply_env(env);
+    assert!(mono_env.no_color);
+    assert_eq!(mono_env.icons, IconMode::Unicode);
+
+    // NO_COLOR from the environment always wins over `monochrome = false`.
+    let forced = colorful.accessibility.apply_env(ThemeEnv {
+        no_color: true,
+        ..env
+    });
+    assert!(forced.no_color);
+
+    assert!(FileConfig::from_toml("[accessibility]\npreset = \"loud\"\n").is_err());
+    assert!(FileConfig::from_toml("[accessibility]\nblink = true\n").is_err());
+    assert_eq!(FileConfig::default().accessibility.summary(), "default");
+}
+
+#[test]
+fn malformed_shortcuts_keep_other_optional_sections() {
+    let dir = tempfile::tempdir().expect("home");
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[keys]\ntasks = 45\n[statusbar]\nposition='both'\n[accessibility]\nmonochrome=true\n",
+    )
+    .expect("fixture");
+    let (cfg, warning) = FileConfig::load_from(&path);
+    assert!(warning.is_some());
+    assert!(cfg.keys.is_empty());
+    assert_eq!(cfg.statusbar.position, "both");
+    assert_eq!(cfg.accessibility.monochrome, Some(true));
+}

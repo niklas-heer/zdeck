@@ -197,7 +197,8 @@ impl OverlayState {
                 .files
                 .get(raw)
                 .map(|entry| file_row(entry, selected, self.marked.contains(entry.path.as_str()))),
-            OverlayKind::Actions => super::ACTIONS.get(raw).map(|(name, key, ..)| {
+            OverlayKind::Actions => super::ACTIONS.get(raw).map(|(name, ..)| {
+                let key = self.action_keys(raw);
                 if self.query.is_empty()
                     && let Some((_, why)) = self.recommendation(raw)
                 {

@@ -27,6 +27,16 @@
 //! let highlighted = KeymapContext { menu_has_selection: true, ..speculative };
 //! assert_eq!(resolve(&enter, highlighted), Action::MenuAccept);
 //! ```
+//!
+//! [`resolve_with`] adds the user's validated [`KeyAliases`] on top. An alias is
+//! consulted only at the prompt and only when the built-in result is
+//! [`Action::Noop`], so it can never shadow `Enter`, paste, or any other binding.
+
+mod aliases;
+
+pub use aliases::{
+    KeyAliasIssue, KeyAliasProblem, KeyAliases, MAX_KEY_ALIASES, Shortcut, key_label, parse_key,
+};
 
 use crate::proto::{Action, InputEvent, Key, KeyCode, Modifiers};
 
@@ -128,6 +138,23 @@ pub fn resolve(event: &InputEvent, ctx: KeymapContext) -> Action {
         | InputEvent::FocusGained
         | InputEvent::FocusLost
         | InputEvent::Raw(_) => Action::Noop,
+    }
+}
+
+/// Resolves an input event, then falls back to the user's key aliases.
+///
+/// Aliases apply only while the prompt owns the keyboard and only to keys the
+/// built-in keymap leaves unbound, so `resolve_with` agrees with [`resolve`]
+/// for every event that [`resolve`] maps to something other than
+/// [`Action::Noop`].
+#[must_use]
+pub fn resolve_with(event: &InputEvent, ctx: KeymapContext, aliases: &KeyAliases) -> Action {
+    let action = resolve(event, ctx);
+    match event {
+        InputEvent::Key(key) if !ctx.overlay_open && action == Action::Noop => aliases
+            .lookup(key)
+            .map_or(Action::Noop, aliases::Shortcut::action),
+        _ => action,
     }
 }
 

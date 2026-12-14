@@ -2051,6 +2051,12 @@ pub struct DeckConfig {
     pub xray_preview: bool,
     /// Whether local command knowledge (`whatis`/man, local `tldr`, path provenance) is enabled.
     pub command_knowledge: bool,
+    /// Validated user aliases for picker shortcuts (`[keys]`). They only add
+    /// keys the built-in keymap leaves unbound.
+    pub key_aliases: crate::keymap::KeyAliases,
+    /// Low-distraction mode: no ghost text and no picker settle transitions.
+    /// Icons and colors are reduced by the host when it builds the theme.
+    pub low_distraction: bool,
 }
 
 impl DeckConfig {
@@ -2100,6 +2106,8 @@ impl Default for DeckConfig {
             guardrails: true,
             xray_preview: true,
             command_knowledge: true,
+            key_aliases: crate::keymap::KeyAliases::default(),
+            low_distraction: false,
         }
     }
 }

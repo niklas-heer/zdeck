@@ -12,6 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use zdeck_core::keymap::{KeyAliasIssue, KeyAliases};
 use zdeck_core::{DeckConfig, Micros, UpKeyMode};
 use zdeck_providers::cobra::CobraMode;
 use zdeck_providers::plugin::{
@@ -188,6 +189,108 @@ pub struct FileConfig {
     pub command_knowledge: Option<bool>,
     /// Sandboxed Morrow completer plugin settings (`[plugins]`).
     pub plugins: PluginsSetting,
+    /// Extra keys for picker shortcuts (`[keys]`), such as `history = "F5"` or
+    /// `tasks = ["Ctrl-G", "Alt-1"]`. Keys with a built-in meaning are refused.
+    pub keys: BTreeMap<String, KeySpecs>,
+    /// Accessibility preferences (`[accessibility]`).
+    pub accessibility: AccessibilitySetting,
+}
+
+/// One key or a list of keys in the `[keys]` table.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum KeySpecs {
+    /// A single key, such as `"F5"`.
+    One(String),
+    /// Several keys for the same shortcut.
+    Many(Vec<String>),
+}
+
+impl KeySpecs {
+    /// Returns the key spellings in order.
+    #[must_use]
+    pub fn as_slice(&self) -> &[String] {
+        match self {
+            Self::One(spec) => std::slice::from_ref(spec),
+            Self::Many(specs) => specs,
+        }
+    }
+}
+
+/// `[accessibility]` table accepted in `config.toml`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AccessibilitySetting {
+    /// `default` or `low-distraction`.
+    pub preset: Option<AccessibilityPreset>,
+    /// Use the monochrome `NO_COLOR` theme. Defaults to on with `low-distraction`.
+    pub monochrome: Option<bool>,
+}
+
+/// Accessibility presets accepted in `[accessibility] preset`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccessibilityPreset {
+    /// Regular zdeck behavior.
+    #[default]
+    Default,
+    /// No ghost text, no picker transitions, ASCII glyphs and, unless
+    /// `monochrome = false`, the monochrome theme.
+    LowDistraction,
+}
+
+impl AccessibilityPreset {
+    /// Returns the spelling used in `config.toml`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::LowDistraction => "low-distraction",
+        }
+    }
+}
+
+impl AccessibilitySetting {
+    /// Returns whether the low-distraction preset is active.
+    #[must_use]
+    pub fn low_distraction(self) -> bool {
+        self.preset == Some(AccessibilityPreset::LowDistraction)
+    }
+
+    /// Returns whether the monochrome theme is requested.
+    #[must_use]
+    pub fn monochrome(self) -> bool {
+        self.monochrome.unwrap_or_else(|| self.low_distraction())
+    }
+
+    /// Applies these preferences to a theme environment: monochrome reuses the
+    /// `NO_COLOR` path, and low-distraction drops icons to ASCII glyphs.
+    #[must_use]
+    pub fn apply_env(self, env: ThemeEnv) -> ThemeEnv {
+        ThemeEnv {
+            no_color: env.no_color || self.monochrome(),
+            icons: if self.low_distraction() {
+                IconMode::Ascii
+            } else {
+                env.icons
+            },
+            ..env
+        }
+    }
+
+    /// One-line summary of the effective preferences for `zdeck doctor`.
+    #[must_use]
+    pub fn summary(self) -> String {
+        let preset = self.preset.unwrap_or_default().as_str();
+        let mut parts = vec![preset.to_owned()];
+        if self.low_distraction() {
+            parts.push("no ghost text, no transitions, ASCII glyphs".to_owned());
+        }
+        if self.monochrome() {
+            parts.push("monochrome theme (as with NO_COLOR)".to_owned());
+        }
+        parts.join("; ")
+    }
 }
 
 /// `[plugins]` table accepted in `config.toml`.
@@ -369,12 +472,23 @@ impl FileConfig {
                 match parsed {
                     Ok(config) => (config, None),
                     Err(err) => {
-                        // A typo in the bar must not reset the hosted shell,
-                        // abbreviations or plugin permissions.
+                        // A typo in the bar, keys or accessibility tables must not
+                        // reset the hosted shell, abbreviations or plugin permissions.
                         let restored = (!is_morrow)
                             .then(|| {
                                 let mut table = toml::from_str::<toml::Table>(&source).ok()?;
-                                table.remove("statusbar")?;
+                                // Check each section independently so a bad key binding cannot
+                                // discard a working status bar or accessibility preference.
+                                for name in ["statusbar", "keys", "accessibility"] {
+                                    let Some(value) = table.get(name) else {
+                                        continue;
+                                    };
+                                    let mut probe = toml::Table::new();
+                                    probe.insert(name.to_owned(), value.clone());
+                                    if toml::Value::Table(probe).try_into::<Self>().is_err() {
+                                        table.remove(name);
+                                    }
+                                }
                                 toml::Value::Table(table)
                                     .try_into::<Self>()
                                     .ok()
@@ -439,6 +553,17 @@ impl FileConfig {
     #[must_use]
     pub fn allowlist(&self) -> &[String] {
         self.cobra_allowlist.as_deref().unwrap_or_default()
+    }
+
+    /// Validates the `[keys]` table into aliases plus one issue per skipped entry.
+    #[must_use]
+    pub fn key_aliases(&self) -> (KeyAliases, Vec<KeyAliasIssue>) {
+        KeyAliases::build(self.keys.iter().flat_map(|(name, specs)| {
+            specs
+                .as_slice()
+                .iter()
+                .map(move |spec| (name.as_str(), spec.as_str()))
+        }))
     }
 
     /// Returns whether Nerd Font icons were requested.
@@ -596,6 +721,13 @@ impl FileConfig {
         }
         if let Some(command_knowledge) = self.command_knowledge {
             target.command_knowledge = command_knowledge;
+        }
+        if !self.keys.is_empty() {
+            target.key_aliases = self.key_aliases().0;
+        }
+        if self.accessibility.low_distraction() {
+            target.low_distraction = true;
+            target.status_bar.icons = false;
         }
     }
 

@@ -73,7 +73,7 @@ impl Deck {
         let status = self.status_view();
         let text = self.editor.text();
         let spans = syntax::highlight_with_names_at(text, self.editor.cursor(), &self.names);
-        let ghost = if self.workspace.quiet {
+        let ghost = if self.ghost_hidden() {
             None
         } else {
             self.ghost.suffix_for(text).map(str::to_owned)
