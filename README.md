@@ -29,6 +29,8 @@ On your first launch, [guided setup](docs/configuration.md#guided-setup) helps y
 
 **Press `F4` or `Alt-K` to find an action.** Try `tasks`, `failed` or `status bar`. Type [`next`](docs/keybindings.md#suggested-commands) to see what you can do in this directory. Run `zdeck tour` to practice on sample data.
 
+**Let a long build run in the background.** Start it with `zdeck jobs run -- cargo build`. Press F4 and search for [jobs](docs/jobs.md) to follow its output. Search for `extensions` to see which files and permissions a bundled plugin needs.
+
 **Try [daily startup](docs/daily.md)** with `zdeck daily preview`. Run `zdeck daily` to review the change before enabling it. Check for conflicts with `zdeck doctor`. A plain installation leaves your shell files alone.
 
 **[Work through a failing test](docs/workspace.md)** · Search for `overview` in F4 to see a project’s setup steps, tools and tasks. After a test fails, open `problems` to find the source line. Fix it, press `Alt-R` to prepare another run, then search for `compare` to see what changed.
@@ -333,6 +335,8 @@ Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](h
 | `zdeck history` | Check local history settings. Use `clear` to delete saved runs or `forget 'make test'` to remove one command |
 | `--native` | Run the resolved shell with no `zdeck` hooks (raw passthrough) |
 | `--config <path>` | Load a specific config file instead of the default path |
+| `zdeck jobs` | List background jobs. Use `logs --follow ID` to watch one or `stop ID` to request a stop |
+| `zdeck workflow fill NAME` | Fill in a saved template and print a command for review |
 | `zdeck daily` | Review automatic startup for local terminals. Use `pause`, `resume` or `disable` to change it later |
 | `zdeck tour` | Practice four shortcuts on sample data or pipe the guide as plain text |
 | `zdeck setup` | Reopen guided setup and review changes before saving |

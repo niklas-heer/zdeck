@@ -6,6 +6,13 @@ On a fresh machine, you should get a useful prompt, completions, history search 
 
 Optional tools should improve the same experience. For example, `Ctrl-R` should open one history search with the same filters and shortcuts whether or not you use Atuin.
 
+## Included in 0.8
+
+- [Start a build in the background](jobs.md), follow the log and find the result at your next prompt.
+- Use F4 to inspect changes, [prepare Git commands](git.md) and [browse bundled extensions](registry.md).
+- [Fill a workflow](workflows.md) and pin commands or notes to a project session.
+- Try [offline completion](completions.md) for 68 tools, including uv, npm, Go and Terraform.
+
 ## Included in 0.7
 
 - Open F4 after a failure, an edit or a second test run. The picker puts relevant actions first and explains why. Type to search all actions in the usual order.
