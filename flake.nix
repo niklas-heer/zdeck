@@ -1,5 +1,5 @@
 {
-  description = "A flight deck for Zsh: inline Ratatui IDE interface over a persistent Zsh PTY";
+  description = "An interactive prompt with completions, task discovery and searchable output for Bash and Zsh";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 

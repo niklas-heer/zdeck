@@ -1,6 +1,6 @@
 # Plugins
 
-`zdeck` embeds the [Morrow](https://github.com/morrow-lang/morrow) bytecode VM (`v1.0.0`) to run typed completion plugins and optional pure config files. Every plugin is typechecked and statically capability-audited before a single instruction runs, and executes in fuel-bounded slices so new keystrokes interrupt it immediately.
+`zdeck` embeds the [Morrow](https://github.com/morrow-lang/morrow) bytecode VM (`v1.2.0`) to run typed completion plugins and optional pure config files. Every plugin is typechecked and statically capability-audited before a single instruction runs, and executes in fuel-bounded slices so new keystrokes interrupt it immediately.
 
 For the prompt, [write a Morrow status widget](status-bar.md#write-a-morrow-widget). Widgets use a separate interface with no host calls. Place them in `widgets/` next to your config file. The three layers below apply to completers.
 

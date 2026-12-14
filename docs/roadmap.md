@@ -6,7 +6,7 @@ On a fresh machine, you should get a useful prompt, completions, history search 
 
 Optional tools should improve the same experience. For example, `Ctrl-R` should open one history search with the same filters and shortcuts whether or not you use Atuin.
 
-## On the main branch
+## Included in 0.6
 
 1. [Find your way around a project](project.md). Press F4 and search for `overview` or `branches`.
 2. [Fix a failing test](workspace.md). Open the source, retry the command and compare output. Check that your draft survives closing each picker.

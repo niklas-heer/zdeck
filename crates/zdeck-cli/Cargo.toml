@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "A flight deck for Zsh"
+description = "An interactive prompt with completions, task discovery and searchable output for Bash and Zsh"
 
 [[bin]]
 name = "zdeck"

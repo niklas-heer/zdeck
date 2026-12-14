@@ -23,13 +23,13 @@
   <img src="docs/assets/demo.gif" alt="In Zsh, Alt-T reveals a cleanup warning and a build task. After make check fails, Alt-O and Ctrl-E prepare nvim at the Rust error. Ctrl-R finds the failed command again." width="90%">
 </p>
 
-**[Install zdeck](#install-and-quickstart)** and run `zdeck`. zdeck 0.5 follows your Bash or Zsh login shell. It also works when only one of them is installed. On older releases, use `zdeck --shell auto`.
+**[Install zdeck](#install-and-quickstart)** and run `zdeck`. zdeck follows your Bash or Zsh login shell. It also works when only one of them is installed.
 
 On your first launch, [guided setup](docs/configuration.md#guided-setup) helps you choose a shell, theme, status bar and history preferences. **Press P to try your prompt before saving.** Pick a sample task, see a test fail and find the line that broke. Practice commands never run. Press **F5** to return to setup or **Esc** from setup to start with defaults. Run **`zdeck setup`** to revisit your choices.
 
 **Press `F4` or `Alt-K` to find an action.** Try `tasks`, `failed` or `status bar`. Type [`next`](docs/keybindings.md#suggested-commands) to see what you can do in this directory. Run `zdeck tour` to practice on sample data.
 
-**On the main branch**, try [the new workspace actions](docs/workspace.md). Search for `overview` in F4 to explore a project. Fix a failing test, press `Alt-R` to prepare another run, then search for `compare` to see what changed. `Alt-H` searches recent output.
+**[New in 0.6](docs/workspace.md)** · Search for `overview` in F4 to see a project’s setup steps, tools and tasks. After a test fails, open `problems` to find the source line. Fix it, press `Alt-R` to prepare another run, then search for `compare` to see what changed.
 
 You can also [ask a question offline](docs/assistant.md), [save a workflow or resume a draft](docs/workflows.md), or [browse bundled Morrow extensions](docs/registry.md).
 
@@ -52,20 +52,17 @@ When you run a command, your shell takes over. Pipelines, job control and full-s
 
 ## Measured performance
 
-These measurements come from the v0.4 release binary on Linux `x86_64` with Morrow 0.8. zdeck 0.5 uses Morrow 1.0.
+While zdeck scanned a generated workspace of 2,000 packages, typed characters appeared in the task picker in under **0.4 ms** at the 95th percentile in both Bash and Zsh. The test measured 30 keystrokes per shell in a real PTY, up to the point where a terminal emulator could read the updated filter.
 
-| Metric | zdeck v0.4 | Notes |
-| --- | ---: | --- |
-| Cold boot to first prompt (Zsh) | **6.5 ms** | Median of 10 runs (6.1 ms min) with clean `.zshrc` |
-| Cold boot to first prompt (Bash 5.3) | **20.4 ms** | Median of 10 runs (19.8 ms min) with `--shell bash` |
-| Stripped binary size | **5.04 MiB** | Measured with Morrow v0.8.0 and 7 built-in completers |
-| Idle memory (RSS) | **6.30 MiB** | Measured after first Zsh prompt settles |
-| Keystroke to ANSI frame | **66.7 µs** | 86.0 µs p95 (~15,000 FPS) |
-| Live command-validity highlight | **15.1 µs** | 16.1 µs p95 across 5,000 commands in `$PATH` |
-| History recall ranking (500 rows) | **86.3 µs** | 101.2 µs p95 (`Up` history mode) |
-| Fuzzy file search (20,000 files) | **1.99 ms** | 2.31 ms p95 multi-token `nucleo-matcher` refilter |
+| zdeck 0.6.0 on Linux x86-64 | Median | 95th percentile |
+| --- | ---: | ---: |
+| Type in the task picker during discovery, Bash | 186 µs | 239 µs |
+| Type in the task picker during discovery, Zsh | 185 µs | 379 µs |
+| Produce an ANSI frame after a keystroke | 76 µs | 118 µs |
+| Rank 500 history entries | 97 µs | 104 µs |
+| Filter 20,000 files | 2.21 ms | 2.30 ms |
 
-Run `mise run bench-check` to reproduce the microbenchmarks locally with automatic p95 budget checks.
+These are local measurements on a Ryzen 7 PRO 7840U with Morrow 1.2.0. Run `mise run bench-input` for the first two rows and `mise run bench-check` for the remaining benchmarks and latency budgets.
 
 ## What you get
 
@@ -136,9 +133,9 @@ In a monorepo, search for `web build` to narrow the list to a package and task. 
 
 ### Embedded Morrow plugins
 
-**Upgrading to 0.5?** zdeck recompiles `.mr` plugins automatically. [Rebuild precompiled `.mrb` plugins](docs/task-providers.md) against the new interface.
+**Upgrading from 0.4 or earlier?** zdeck recompiles `.mr` plugins automatically. [Rebuild precompiled `.mrb` plugins](docs/task-providers.md) against the new interface.
 
-`zdeck` embeds [Morrow](https://github.com/morrow-lang/morrow) (`v1.0.0`), a tiny zero-dependency bytecode VM, and ships seven built-in project completers that compile lazily on first use with zero startup overhead:
+`zdeck` embeds [Morrow](https://github.com/morrow-lang/morrow) (`v1.2.0`). Its seven built-in completers compile on first use.
 
 - **`mise`**: completes tasks from `mise.toml` / `.mise.toml` with descriptions
 - **`just`** and **`make`**: completes recipes and targets from `justfile` / `Makefile`
@@ -325,7 +322,12 @@ Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](h
 | `--shell <auto\|zsh\|bash\|path>` | Select Zsh, Bash, `auto` (from `$SHELL`), or a specific shell path |
 | `--zsh <path>` / `--bash <path>` | Explicitly select a `zsh` or `bash` executable path |
 | `--theme <name\|path>` | Pick `auto`, `omarchy`, any built-in preset, or a TOML theme file |
-| `--private` | Skip reading and writing zdeck’s [local history](docs/configuration.md#local-history) for one session |
+| `--private` | Skip [local history](docs/configuration.md#local-history) and [past output](docs/workspace.md) for one session. The last command’s token picker still works |
+| `zdeck project [--json]` | Show [setup steps, pinned tools, Git changes and project tasks](docs/project.md) |
+| `zdeck ask "list hidden files"` | Find a command in the [offline catalog](docs/assistant.md) |
+| `zdeck workflow list` | List [saved commands and parameters](docs/workflows.md) |
+| `zdeck session resume <name>` | Restore a directory and an editable draft |
+| `zdeck output clear` | Delete saved output snapshots across directories |
 | `zdeck history` | Check local history settings. Use `clear` to delete saved runs or `forget 'make test'` to remove one command |
 | `--native` | Run the resolved shell with no `zdeck` hooks (raw passthrough) |
 | `--config <path>` | Load a specific config file instead of the default path |
@@ -334,6 +336,9 @@ Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](h
 | `zdeck settings` | Open the interactive terminal settings UI with live preview |
 | `zdeck themes` | List built-in color themes (with swatches on color TTYs, plain names when piped) |
 | `zdeck doctor [--shell ...] [--json]` | Check active shell, Bash version/tier, optional tools, Omarchy theme, and config health |
+| `zdeck plugins browse [name]` | Review [bundled extensions](docs/registry.md), files and permissions |
+| `zdeck plugins install <name>` | Install a bundle after reviewing the preview |
+| `zdeck plugins diagnose [parser]` | Parse command output from standard input |
 | `zdeck plugins new <name> [--commands a,b]` | Scaffold a typed Morrow `.mr` completer with built-in mocked tests |
 | `zdeck plugins try <file> --line <text> [--json]` | Preview completions, insertion and mock host calls |
 | `zdeck plugins check <file> [--json]` | Typecheck and statically audit a `.mr` plugin's capabilities |
@@ -358,6 +363,8 @@ Prebuilt tarballs and `SHA256SUMS` are also attached to every [GitHub Release](h
 | `Ctrl-T` | Open streaming fuzzy file picker (`Tab` marks multiple paths, `Enter` inserts quoted) |
 | `Alt-T`, `F3` | Search project tasks and press `Enter` to edit the selected command |
 | `Alt-O`, `Ctrl-O` | Pick from the last output. `Enter` inserts quoted tokens. `Ctrl-E` prepares an editor or Git command |
+| `Alt-H` | Search recent output here. Use `Alt-P` to pin a run or `Alt-S` to save a filtered snapshot |
+| `Alt-R` | Bring this directory’s last eligible failed command back to the prompt for editing |
 | `Alt-P` | Open non-modal repository plugin trust review (or view plugin notices) |
 | `Alt-C` | Jump to a recent directory and keep your draft |
 | `Alt-.` | Insert the last argument from recent history (press repeatedly to cycle older commands) |
@@ -421,7 +428,7 @@ The simulation checks 15 invariants. I14 protects the draft from late provider r
 | `zdeck-shell` | Zsh `ZDOTDIR` and tiered Bash `--rcfile` bootstraps, close-on-exec FIFO RPC (`vars`, live `$PATH`), and wire codec |
 | `zdeck-pty` | Unix PTY host, idempotent raw-mode `TerminalGuard`, FIFOs, and OS signals |
 | `zdeck-tui` | Custom `DeckBackend`, inline presenter, 17 presets, Omarchy parser, contrast derivation, icons, and widgets |
-| `zdeck-providers` | Bounded worker pool, Morrow `v1.0.0` plugins, local command knowledge (`whatis`/`tldr`/provenance), X-Ray glob preview, Carapace, Cobra, Atuin, Zoxide, and Git |
+| `zdeck-providers` | Bounded worker pool, Morrow `v1.2.0` plugins, local command knowledge (`whatis`/`tldr`/provenance), X-Ray glob preview, Carapace, Cobra, Atuin, Zoxide, and Git |
 | `zdeck-sim` | Deterministic simulation harness (I1–I15), virtual terminal oracle, delta minimizer, soak, and benchmarks |
 | `zdeck-e2e` | Real-Zsh and real-Bash outer-PTY integration suite driving the compiled `zdeck` binary |
 | `zdeck-cli` | The `zdeck` binary: CLI flags, config loader, `toml_edit` writer, Omarchy & plugin watchers, `zdeck settings`, `zdeck plugins`, `zdeck doctor`, and reactor |
