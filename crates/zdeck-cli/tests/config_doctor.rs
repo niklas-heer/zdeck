@@ -15,6 +15,10 @@ mod config;
 mod doctor;
 
 #[allow(dead_code)]
+#[path = "../src/daily.rs"]
+mod daily;
+
+#[allow(dead_code)]
 #[path = "../src/editor.rs"]
 mod editor;
 
@@ -1154,4 +1158,50 @@ fn doctor_binary_resolves_omarchy_editor_to_installed_nvim_when_vim_absent() {
         json.contains(r#""name":"editor","status":"missing""#),
         "expected missing editor check: {json}"
     );
+}
+
+fn daily_env(home: &Path) -> daily::DailyEnv {
+    daily::DailyEnv {
+        home: home.to_path_buf(),
+        zdotdir: None,
+        config_dir: home.join(".config/zdeck"),
+        zdeck_bin: PathBuf::from("/opt/zdeck/bin/zdeck"),
+    }
+}
+
+#[test]
+fn doctor_reports_daily_state_frameworks_and_conflicts() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let env = daily_env(home.path());
+    let off = doctor::daily_checks(&env, ShellKind::Zsh);
+    assert_eq!(off.len(), 1);
+    assert!(off[0].detail.starts_with("off;"), "{off:?}");
+
+    std::fs::write(
+        home.path().join(".zshrc"),
+        "source $ZSH/oh-my-zsh.sh\n[[ -z $TMUX ]] && exec tmux\n",
+    )
+    .expect("write rc");
+    daily::enable(&env, ShellKind::Zsh).expect("enable");
+    let checks = doctor::daily_checks(&env, ShellKind::Zsh);
+    assert!(checks[0].detail.starts_with("on in"), "{checks:?}");
+    assert!(
+        checks
+            .iter()
+            .any(|c| c.name == "shell framework" && c.detail.contains("oh-my-zsh"))
+    );
+    let conflict = checks
+        .iter()
+        .find(|c| c.name == "rc conflict")
+        .expect("tmux conflict");
+    assert_eq!(conflict.status, Status::Warn);
+    assert!(conflict.detail.contains(".zshrc:2"), "{}", conflict.detail);
+
+    std::fs::write(
+        home.path().join(".zshrc"),
+        format!("{}\n", daily::BEGIN_MARKER),
+    )
+    .expect("write rc");
+    let broken = doctor::daily_checks(&env, ShellKind::Zsh);
+    assert_eq!(broken[0].status, Status::Warn);
 }

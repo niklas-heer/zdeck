@@ -2,6 +2,7 @@
 
 mod config;
 mod config_write;
+mod daily;
 // `doctor::run_doctor` scans `std::env::args` itself; the CLI parses arguments up front
 // and calls `run_doctor_with_args`, leaving that wrapper unused in this binary.
 #[allow(dead_code)]
@@ -39,6 +40,8 @@ zdeck - one install for Bash and Zsh
 
 Usage:
   zdeck [options]             Start an interactive Bash or Zsh session
+  zdeck daily [status|preview|enable|disable|pause|resume|restore] [--shell bash|zsh]
+                              Guide or manage automatic startup in local terminals
   zdeck ask <question>        Match a request to commands with the offline model
   zdeck output clear          Delete saved output snapshots
   zdeck history [status|clear|forget <command>]
@@ -107,6 +110,8 @@ enum Command {
     Run(Options),
     /// Manage saved runs.
     History(history::Command),
+    Daily(Vec<String>),
+    DailyStart(ShellFlag),
     Ask(String),
     ClearOutput,
     /// Environment diagnostics.
@@ -162,6 +167,16 @@ fn ask(question: &str) -> ExitCode {
         );
     }
     report::write(&out)
+}
+
+fn command_result(result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("zdeck: {message}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -237,6 +252,11 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Ok(Command::DailyStart(shell)) => reactor::run_daily(&Options {
+            shell: Some(shell),
+            ..Options::default()
+        }),
+        Ok(Command::Daily(args)) => command_result(daily::run(&args)),
         Ok(Command::Ask(question)) => ask(&question),
         Ok(Command::Project { json }) => project::run(json),
         Ok(Command::Workflow(command)) => workflows::run_workflow(command),
@@ -345,6 +365,16 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     while let Some(arg) = iter.next() {
         let at_start = std::mem::replace(&mut first, false);
         match arg {
+            "--daily-start" if at_start => {
+                let Some(shell @ ("zsh" | "bash")) = iter.next() else {
+                    return Err("expected bash or zsh".into());
+                };
+                return no_more(
+                    iter,
+                    Command::DailyStart(ShellFlag::Select(parse_shell_value(Some(shell))?)),
+                );
+            }
+            "daily" if at_start => return Ok(Command::Daily(iter.map(str::to_owned).collect())),
             "ask" if at_start => {
                 let text = iter.collect::<Vec<_>>().join(" ");
                 if text.trim().is_empty() || text.len() > 4096 {

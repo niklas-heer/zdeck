@@ -94,6 +94,9 @@ impl DoctorReport {
         let (config, config_warning) = FileConfig::load_default();
 
         let mut checks = shell_checks(shell, home.as_deref());
+        if let Ok(daily_env) = crate::daily::DailyEnv::from_env() {
+            checks.extend(daily_checks(&daily_env, shell.kind));
+        }
         checks.push(editor_check(&editor));
 
         let carapace = probe_tool("carapace", first_line_version);
@@ -1018,6 +1021,74 @@ fn config_checks(
         advisory("abbr", Status::Ok, abbr_detail(config.abbr.len())),
         settings,
     ]
+}
+
+/// Reports `zdeck daily` startup integration for `kind`, plus each framework
+/// and conflict found in the rc file with concrete guidance.
+#[must_use]
+pub fn daily_checks(env: &crate::daily::DailyEnv, kind: ShellKind) -> Vec<Check> {
+    use crate::daily::{BlockState, FindingKind, block_state, scan_rc};
+    let rc = env.rc(kind);
+    let text = crate::daily::read_startup(&rc).unwrap_or_default();
+    let state = block_state(&text);
+    let main = match (state, env.paused()) {
+        (BlockState::Absent, _) => advisory(
+            "daily",
+            Status::Ok,
+            format!("off; `zdeck daily` sets up startup in {}", rc.display()),
+        ),
+        (BlockState::Present, false) => advisory(
+            "daily",
+            Status::Ok,
+            format!("on in {}; `zdeck daily disable` removes it", rc.display()),
+        ),
+        (BlockState::Present, true) => advisory(
+            "daily",
+            Status::Ok,
+            format!("on in {} but paused; `zdeck daily resume`", rc.display()),
+        ),
+        (BlockState::Malformed, _) => advisory(
+            "daily",
+            Status::Warn,
+            format!(
+                "{} has broken zdeck daily markers; remove the leftover lines",
+                rc.display()
+            ),
+        ),
+    };
+    let mut checks = vec![main];
+    let findings = scan_rc(kind, &text);
+    let frameworks: Vec<&str> = findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::Framework)
+        .map(|f| f.name)
+        .collect();
+    if !frameworks.is_empty() {
+        checks.push(advisory(
+            "shell framework",
+            Status::Ok,
+            format!("{} (works with zdeck)", frameworks.join(", ")),
+        ));
+    }
+    checks.extend(
+        findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::Conflict)
+            .map(|f| {
+                advisory(
+                    "rc conflict",
+                    Status::Warn,
+                    format!("{} at {}:{}: {}", f.name, rc.display(), f.line, f.guidance),
+                )
+            }),
+    );
+    if kind == ShellKind::Bash && state == BlockState::Present {
+        checks.extend(
+            crate::daily::bash_profile_note(&env.home)
+                .map(|note| advisory("bash_profile", Status::Warn, note)),
+        );
+    }
+    checks
 }
 
 /// Builds an advisory (not required) check.

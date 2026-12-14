@@ -170,6 +170,17 @@ pub fn run_interactive(options: &Options) -> ExitCode {
     run_with_draft(options, None)
 }
 
+/// Daily startup must distinguish an ordinary nonzero shell exit from a launcher failure.
+pub fn run_daily(options: &Options) -> ExitCode {
+    match run(options, None) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("zdeck: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Runs an interactive session with `draft` placed in the editor for review.
 /// The draft is never submitted on its own.
 pub fn run_with_draft(options: &Options, draft: Option<&str>) -> ExitCode {
@@ -557,7 +568,7 @@ fn spawn_config(
     size: Size,
 ) -> SpawnConfig {
     let cwd = std::env::current_dir().ok();
-    match shell.kind {
+    let mut spawn = match shell.kind {
         ShellKind::Zsh => SpawnConfig {
             zsh_path: shell.path.clone(),
             size,
@@ -574,7 +585,12 @@ fn spawn_config(
             size,
             cwd,
         ),
-    }
+    };
+    // Explicit launches, including --native, source the same startup files.
+    spawn
+        .extra_env
+        .push((crate::daily::ACTIVE_ENV.into(), "1".into()));
+    spawn
 }
 
 /// Writes `bytes` to the outer terminal and flushes. The main thread is the only writer.

@@ -8,6 +8,9 @@
 #[path = "../src/config.rs"]
 mod config;
 #[allow(dead_code)]
+#[path = "../src/daily.rs"]
+mod daily;
+#[allow(dead_code)]
 #[path = "../src/editor.rs"]
 mod editor;
 #[allow(dead_code)]
