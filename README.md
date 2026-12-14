@@ -7,6 +7,7 @@
 </p>
 
 <p align="center">
+  <a href="https://zdeck.nheer.com/">Try the interactive demo</a> ·
   <a href="#install-and-quickstart">Quickstart</a> ·
   <a href="#measured-performance">Performance</a> ·
   <a href="#what-you-get">Features</a> ·

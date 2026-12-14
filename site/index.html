@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>zdeck · One install for a better Bash or Zsh</title>
+    <meta
+      name="description"
+      content="Search project tasks, find failed commands and jump from a build error to your editor. Keep your Bash or Zsh setup. Try zdeck in your browser."
+    />
+    <meta name="theme-color" content="#080c16" />
+    <link rel="canonical" href="https://zdeck.nheer.com/" />
+    <meta property="og:url" content="https://zdeck.nheer.com/" />
+    <meta property="og:title" content="zdeck · Your shell, fully loaded." />
+    <meta
+      property="og:description"
+      content="One install for Bash or Zsh. Try the interactive prompt and see what happens when a build fails."
+    />
+    <meta property="og:image" content="https://zdeck.nheer.com/social.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="/mark.svg" />
+    <link
+      rel="preload"
+      href="/fonts/bricolage-grotesque.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link
+      rel="preload"
+      href="/fonts/jetbrains-mono.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link rel="stylesheet" href="/style.css" />
+    <script src="/demo.js" defer></script>
+  </head>
+  <body>
+    <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+      <symbol id="branch" viewBox="0 0 24 24">
+        <circle cx="6" cy="5" r="3" />
+        <circle cx="18" cy="6" r="3" />
+        <circle cx="6" cy="19" r="3" />
+        <path d="M6 8v8m12-7q0 5-6 5t-6 3" />
+      </symbol>
+      <symbol id="copy" viewBox="0 0 24 24">
+        <rect x="8" y="8" width="13" height="13" rx="3" />
+        <path d="M15 5a2 2 0 0 0-2-2H5q-2 0-2 2v8a2 2 0 0 0 2 2" />
+      </symbol>
+      <symbol id="check" viewBox="0 0 24 24">
+        <path d="m4 12 5 5L20 6" />
+      </symbol>
+      <symbol id="git" viewBox="0 0 24 24">
+        <path
+          d="M9 22v-3q0-2 1-2.5c-4-.4-7-2-7-7q0-2 2-4-.7-1.6 0-4 2 .3 4 2 3-.8 6 0 2-1.7 4-2 .7 2.4 0 4 2 2 2 4c0 5-3 6.6-7 7q1 .6 1 2.5v3M9 20c-5 1-4-3-7-3"
+        />
+      </symbol>
+      <symbol id="arrow" viewBox="0 0 24 24">
+        <path d="M4 12h16m-7-7 7 7-7 7" />
+      </symbol>
+      <symbol id="task" viewBox="0 0 24 24">
+        <path d="M3 6l2 2 4-5M3 16l2 2 4-5M13 6h8m-8 10h8" />
+      </symbol>
+      <symbol id="history" viewBox="0 0 24 24">
+        <path d="M3 5v5h5m-5 0a9 9 0 1 1 2 8M12 7v5l3 2" />
+      </symbol>
+      <symbol id="error" viewBox="0 0 24 24">
+        <path d="M3 4h18v16H3zM7 9l3 3-3 3m6 0h4" />
+      </symbol>
+      <symbol id="keys" viewBox="0 0 24 24">
+        <rect x="1" y="5" width="22" height="14" rx="3" />
+        <path
+          d="M5 9h.1m3.4 0h.1m3.4 0h.1m3.4 0h.1m3.4 0h.1M5 12h.1m3.4 0h.1m3.4 0h.1m3.4 0h.1m3.4 0h.1M8 15h8"
+        />
+      </symbol>
+      <symbol id="layers" viewBox="0 0 24 24">
+        <path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5" />
+      </symbol>
+      <symbol id="shield" viewBox="0 0 24 24">
+        <path d="m12 2 9 4c0 10-3 13-9 16-6-3-9-6-9-16zM8 12l3 3 5-6" />
+      </symbol>
+      <symbol id="gear" viewBox="0 0 24 24">
+        <path d="M3 7h3m5 0h10M3 17h10m5 0h3" />
+        <circle cx="8.5" cy="7" r="2.5" />
+        <circle cx="15.5" cy="17" r="2.5" />
+      </symbol>
+    </svg>
+    <header class="wrap">
+      <a href="/" class="brand"
+        ><img alt="" src="/mark.svg" width="34" height="34" />zdeck</a
+      >
+      <nav aria-label="Main">
+        <a href="#features">Features</a><a href="#performance">Performance</a
+        ><a href="https://github.com/niklas-heer/zdeck#readme">Docs ↗</a>
+      </nav>
+      <a class="github" href="https://github.com/niklas-heer/zdeck"
+        ><svg><use href="#git" /></svg>GitHub</a
+      >
+    </header>
+    <main>
+      <section class="hero">
+        <div class="wrap intro">
+          <div class="lead">
+            <a
+              class="release"
+              href="https://github.com/niklas-heer/zdeck/releases/tag/v{{version}}"
+              ><i></i>v{{version}}<span>What's new ↗</span></a
+            >
+            <h1>Your shell,<br /><em>fully loaded.</em></h1>
+            <p>
+              Find the right command, run project tasks and jump from a build
+              error straight to your editor. One install for
+              <strong>Bash</strong> or <strong>Zsh</strong>.
+            </p>
+            <div class="quick">
+              <a href="#install" class="button"
+                >Install zdeck <svg><use href="#arrow" /></svg></a
+              ><a class="quiet" href="#walkthrough"
+                ><span class="play">▶</span>Watch a real session</a
+              >
+            </div>
+          </div>
+          <div class="stage" aria-label="Interactive shell example">
+            <div class="terminal">
+              <div class="chrome">
+                <span class="lights"><i></i><i></i><i></i></span
+                ><span>zdeck &nbsp;·&nbsp; ~/shop</span
+                ><button
+                  id="restart"
+                  aria-label="Reset demo"
+                  title="Reset demo"
+                >
+                  ↻
+                </button>
+              </div>
+              <div class="screen">
+                <div class="status">
+                  <span>~/shop</span><svg><use href="#branch" /></svg>main
+                  <small>zsh</small>
+                </div>
+                <div class="prompt">
+                  <b>❯</b> <span id="draft"></span><i></i>
+                </div>
+                <div class="picker">
+                  <div class="pickhead">
+                    <strong id="picktitle">Project tasks</strong
+                    ><span id="count"></span>
+                  </div>
+                  <label class="filter"
+                    ><span>›</span
+                    ><input
+                      id="query"
+                      type="text"
+                      spellcheck="false"
+                      autocomplete="off"
+                      maxlength="64"
+                      aria-label="Filter demo results"
+                      placeholder="Type to filter"
+                  /></label>
+                  <div id="items"></div>
+                  <div id="help">Enter edit · ↑ ↓ navigate · Esc reset</div>
+                </div>
+                <noscript
+                  ><p>
+                    Press F3 to pick a project task, Ctrl-R to search history or
+                    Alt-O to inspect an error. Run zdeck tour to try them.
+                  </p></noscript
+                >
+              </div>
+            </div>
+            <div id="tabs" role="group" aria-label="Choose a demo">
+              <button aria-pressed="true" data-page="tasks">
+                <svg><use href="#task" /></svg>Tasks
+              </button>
+              <button aria-pressed="false" data-page="history">
+                <svg><use href="#history" /></svg>History
+              </button>
+              <button aria-pressed="false" data-page="errors">
+                <svg><use href="#error" /></svg>Build errors
+              </button>
+            </div>
+            <div class="hint" id="hint" aria-live="polite">
+              Try it here. Pick a task to put it at the prompt.
+            </div>
+          </div>
+        </div>
+      </section>
+      <section class="wrap strip" aria-label="At a glance">
+        <div>
+          <svg><use href="#layers" /></svg>
+          <div>
+            <h3>Keep your setup</h3>
+            <p>
+              Your shell still loads your aliases, functions and startup files.
+            </p>
+          </div>
+        </div>
+        <div>
+          <svg><use href="#keys" /></svg>
+          <div>
+            <h3>Learn as you type</h3>
+            <p>
+              Get completions for 68 tools and check flag descriptions offline.
+            </p>
+          </div>
+        </div>
+        <div>
+          <svg><use href="#shield" /></svg>
+          <div>
+            <h3>Stay in control</h3>
+            <p>
+              Review suggested commands before running them. Local history
+              starts off.
+            </p>
+          </div>
+        </div>
+      </section>
+      <section id="features" class="wrap section">
+        <span class="label">Everyday shortcuts</span>
+        <h2>Get back to what you were doing.</h2>
+        <div class="cards">
+          <article>
+            <div><kbd>F3</kbd></div>
+            <h3>New repo? See what runs.</h3>
+            <p>
+              Search tasks from mise, Just, Make, package.json, Taskfile and
+              Markdown. Read the script preview before you run anything.
+            </p>
+            <a
+              href="https://github.com/niklas-heer/zdeck#project-tasks-and-completions"
+              >Explore task runners ↗</a
+            >
+          </article>
+          <article>
+            <div><kbd>Ctrl</kbd> <kbd>R</kbd></div>
+            <h3>Find that slow test.</h3>
+            <p>
+              Type <code>test @failed @here @&gt;2s</code> to find failed tests
+              that took over two seconds in this directory. Search this session
+              or turn on saved history.
+            </p>
+            <a
+              href="https://github.com/niklas-heer/zdeck/blob/main/docs/keybindings.md"
+              >See history filters ↗</a
+            >
+          </article>
+          <article>
+            <div><kbd>Alt</kbd> <kbd>C</kbd></div>
+            <h3>Jump with your draft.</h3>
+            <p>
+              Halfway through a command in the wrong directory? Jump to a recent
+              project. Your draft comes with you.
+            </p>
+            <a
+              href="https://github.com/niklas-heer/zdeck/blob/main/docs/first-minute.md"
+              >Try the first minute ↗</a
+            >
+          </article>
+          <article>
+            <div><kbd>Alt</kbd> <kbd>X</kbd></div>
+            <h3>Skip the flag guessing.</h3>
+            <p>
+              Type <code>tar -c</code> and choose an example. Tab through the
+              archive name and folder. Press Enter to review the finished
+              command.
+            </p>
+            <a
+              href="https://github.com/niklas-heer/zdeck/blob/main/docs/completions.md"
+              >Browse built-in tools ↗</a
+            >
+          </article>
+          <article>
+            <div><kbd>F4</kbd></div>
+            <h3>Keep long builds in view.</h3>
+            <p>
+              Start <code>zdeck jobs run -- cargo build</code>, then keep
+              working. Find Jobs in F4 to follow the log or stop the build.
+            </p>
+            <a
+              href="https://github.com/niklas-heer/zdeck/blob/main/docs/jobs.md"
+              >Manage background jobs ↗</a
+            >
+          </article>
+          <article>
+            <div><kbd>F2</kbd></div>
+            <h3>Make the prompt yours.</h3>
+            <p>
+              Preview themes and build a status bar with your shell, branch and
+              last exit code. Add Starship or write a widget in Morrow.
+            </p>
+            <a
+              href="https://github.com/niklas-heer/zdeck/blob/main/docs/configuration.md"
+              >Customize zdeck ↗</a
+            >
+          </article>
+        </div>
+      </section>
+      <section class="band" id="walkthrough">
+        <div class="wrap section story">
+          <div>
+            <span class="label">Recorded in zdeck</span>
+            <h2>From a red build to a green one.</h2>
+            <p>
+              Pick a task. When it fails, press <kbd>Alt</kbd> <kbd>O</kbd> to
+              find the source line and <kbd>Ctrl</kbd> <kbd>E</kbd> to prepare
+              your editor command. Fix the bug, then press <kbd>Alt</kbd>
+              <kbd>R</kbd> to bring the command back.
+            </p>
+            <a
+              class="link"
+              href="https://github.com/niklas-heer/zdeck/blob/main/docs/workspace.md"
+              >See how it works ↗</a
+            >
+          </div>
+          <div class="movie">
+            <noscript
+              ><a class="link" href="/demo.gif"
+                >Open the recording ↗</a
+              ></noscript
+            >
+            <button id="watch" type="button" aria-pressed="false">
+              <span>▶ &nbsp; Play recording</span></button
+            ><img
+              id="film"
+              alt="A real zdeck session. The user runs a Rust test, opens the failing line in Neovim, fixes it and compares the passing result."
+              width="1200"
+              height="628"
+              hidden
+            />
+          </div>
+        </div>
+      </section>
+      <section id="performance" class="wrap section">
+        <span class="label">Performance · v1.1.1</span>
+        <h2>A shorter wait on big projects.</h2>
+        <div class="numbers">
+          <div>
+            <strong>10.68 <small>ms</small></strong>
+            <h3>First task search</h3>
+            <p>2,000 packages, down from 70.46 ms.</p>
+          </div>
+          <div>
+            <strong>118 <small>µs</small></strong>
+            <h3>Rank 1,000 completions</h3>
+            <p>Down from 507 µs in version 1.1.0.</p>
+          </div>
+          <div>
+            <strong>0.61 <small>ms</small></strong>
+            <h3>Edit a file search</h3>
+            <p>95th percentile across 20,000 paths, down from 3.40 ms.</p>
+          </div>
+        </div>
+        <p class="fine">
+          Five paired runs on a Ryzen 7 PRO 7840U running Linux. Times are
+          medians unless noted.
+          <a
+            class="link"
+            href="https://github.com/niklas-heer/zdeck/tree/v1.1.1#measured-performance"
+            >How we measured ↗</a
+          >
+        </p>
+      </section>
+      <section id="install" class="band">
+        <div class="wrap section setup">
+          <div>
+            <span class="label">Get started</span>
+            <h2>Try it in your shell.</h2>
+            <p>
+              Install zdeck on macOS or Linux. Run <code>zdeck tour</code> to
+              practice with sample data, or type <code>zdeck</code> to start.
+              Type <code>exit</code> to return to your usual prompt.
+            </p>
+            <p>
+              The installer leaves your shell files alone. You can
+              <a
+                class="link"
+                href="https://github.com/niklas-heer/zdeck/blob/main/docs/daily.md"
+                >set up daily startup</a
+              >
+              later.
+            </p>
+          </div>
+          <div class="install-panel">
+            <noscript
+              ><a
+                class="link"
+                href="https://github.com/niklas-heer/zdeck#install-and-quickstart"
+                >See all install options ↗</a
+              ></noscript
+            >
+            <div class="methods" role="group" aria-label="Installation method">
+              <button aria-pressed="true" data-method="brew">Homebrew</button
+              ><button aria-pressed="false" data-method="arch">Arch</button
+              ><button aria-pressed="false" data-method="nix">Nix</button
+              ><button aria-pressed="false" data-method="bin">Binaries</button>
+            </div>
+            <div id="command">
+              <code id="cmd">brew install niklas-heer/tap/zdeck</code
+              ><button id="clip" title="Copy command" aria-label="Copy command">
+                <svg><use href="#copy" /></svg>
+              </button>
+            </div>
+            <div id="binaries" hidden>
+              <a
+                href="https://github.com/niklas-heer/zdeck/releases/tag/v{{version}}"
+                >Download v{{version}} and SHA256SUMS ↗</a
+              >
+            </div>
+            <p id="method-hint" aria-live="polite">
+              For macOS and Linux with Homebrew.
+            </p>
+            <a
+              class="link"
+              id="install-guide"
+              href="https://github.com/niklas-heer/zdeck/blob/main/docs/upgrading.md"
+              >Upgrade, verify or uninstall ↗</a
+            >
+          </div>
+        </div>
+      </section>
+    </main>
+    <footer class="wrap">
+      <a href="/" class="brand"
+        ><img alt="" width="26" src="/mark.svg" />zdeck</a
+      ><span>Built by <a href="https://nheer.com/">Niklas Heer</a></span
+      ><a href="https://github.com/niklas-heer/zdeck">GitHub ↗</a
+      ><a href="https://github.com/niklas-heer/zdeck/blob/main/LICENSE"
+        >MIT License</a
+      ><a href="https://nheer.com/imprint/">Imprint</a>
+    </footer>
+  </body>
+</html>
