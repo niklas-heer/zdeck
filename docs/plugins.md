@@ -20,7 +20,7 @@ Disable all plugins with `[plugins] enabled = false`, or disable only the built-
 
 ## Built-in project completers
 
-Seven project completers ship inside the `zdeck` binary and compile on demand, so they add zero startup time when unused:
+Cargo compiles seven project completers into the `zdeck` binary. On first use, zdeck loads the bytecode and checks the interface and permissions.
 
 | Command | Reads | Completes |
 | --- | --- | --- |

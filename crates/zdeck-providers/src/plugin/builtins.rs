@@ -1,13 +1,9 @@
 //! Zero-config built-in project task completers shipped as embedded Morrow plugins.
 //!
-//! Each completer is ordinary Morrow source under `crates/zdeck-providers/plugins/`
-//! embedded with `include_str!`, so it goes through exactly the same contract
-//! verification and capability audit as user plugins, under the explicit
-//! [`CapabilityPolicy::builtin_default`] policy.
-//!
-//! Startup cost is zero: [`BUILTIN_SPECS`] is a static command routing table,
-//! and each built-in is compiled, audited, and cached in a [`OnceLock`] only on
-//! the first completion query for one of its commands.
+//! Cargo compiles the bundled Morrow sources in `plugins/` to bytecode at build
+//! time. [`BUILTIN_SPECS`] routes commands without loading a VM. On first use
+//! we decode the image, verify the contract and audit capabilities under
+//! [`CapabilityPolicy::builtin_default`] before caching it in a [`OnceLock`].
 
 use std::sync::OnceLock;
 
@@ -45,56 +41,34 @@ pub struct BuiltinSpec {
     pub source: &'static str,
 }
 
-/// Static command-to-builtin routing table.
-pub const BUILTIN_SPECS: &[BuiltinSpec] = &[
-    BuiltinSpec {
-        name: "builtin_mise",
-        commands: &["mise"],
-        reads: &["mise.toml", ".mise.toml"],
-        source: include_str!("../../plugins/mise.mr"),
-    },
-    BuiltinSpec {
-        name: "builtin_just",
-        commands: &["just"],
-        reads: &["justfile", "Justfile", "JustFile", ".justfile"],
-        source: include_str!("../../plugins/just.mr"),
-    },
-    BuiltinSpec {
-        name: "builtin_make",
-        commands: &["make"],
-        reads: &["Makefile", "GNUmakefile", "makefile"],
-        source: include_str!("../../plugins/make.mr"),
-    },
-    BuiltinSpec {
-        name: "builtin_npm",
-        commands: &["npm", "pnpm", "bun", "yarn"],
-        reads: &["package.json"],
-        source: include_str!("../../plugins/npm.mr"),
-    },
-    BuiltinSpec {
-        name: "builtin_cargo",
-        commands: &["cargo"],
-        reads: &["Cargo.toml"],
-        source: include_str!("../../plugins/cargo.mr"),
-    },
-    BuiltinSpec {
-        name: "builtin_compose",
-        commands: &["docker", "podman"],
-        reads: &[
-            "compose.yaml",
-            "compose.yml",
-            "docker-compose.yaml",
-            "docker-compose.yml",
-        ],
-        source: include_str!("../../plugins/compose.mr"),
-    },
-    BuiltinSpec {
-        name: "builtin_ssh",
-        commands: &["ssh", "scp", "sftp"],
-        reads: &[],
-        source: include_str!("../../plugins/ssh.mr"),
-    },
-];
+// Keep the public source table and the private bytecode in identical order.
+// Each stem selects both files, so a missing image fails the build.
+macro_rules! builtins {
+    ($($stem:literal => $commands:expr, $reads:expr;)*) => {
+        /// Static command-to-builtin routing table.
+        pub const BUILTIN_SPECS: &[BuiltinSpec] = &[$(BuiltinSpec {
+            name: concat!("builtin_", $stem),
+            commands: $commands,
+            reads: $reads,
+            source: include_str!(concat!("../../plugins/", $stem, ".mr")),
+        },)*];
+        const BYTECODE: &[&[u8]] = &[$(
+            include_bytes!(concat!(env!("OUT_DIR"), "/", $stem, ".mrb")),
+        )*];
+    };
+}
+
+builtins! {
+    "mise" => &["mise"], &["mise.toml", ".mise.toml"];
+    "just" => &["just"], &["justfile", "Justfile", "JustFile", ".justfile"];
+    "make" => &["make"], &["Makefile", "GNUmakefile", "makefile"];
+    "npm" => &["npm", "pnpm", "bun", "yarn"], &["package.json"];
+    "cargo" => &["cargo"], &["Cargo.toml"];
+    "compose" => &["docker", "podman"], &[
+        "compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml",
+    ];
+    "ssh" => &["ssh", "scp", "sftp"], &[];
+}
 
 /// Resource limits applied to built-in completers.
 #[must_use]
@@ -115,7 +89,7 @@ pub fn builtin_indices_for(command: &str) -> impl Iterator<Item = usize> + '_ {
         .map(|(idx, _)| idx)
 }
 
-/// Lazily compiled, audited, and cached set of built-in completers.
+/// Lazily loaded, audited, and cached set of built-in completers.
 pub struct BuiltinPlugins {
     slots: Vec<OnceLock<Result<LoadedPlugin, PluginLoadError>>>,
     policy: CapabilityPolicy,
@@ -139,7 +113,7 @@ impl Default for BuiltinPlugins {
 }
 
 impl BuiltinPlugins {
-    /// Creates the built-in set without compiling anything.
+    /// Creates the built-in set without loading bytecode.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -155,7 +129,7 @@ impl BuiltinPlugins {
         BUILTIN_SPECS
     }
 
-    /// Number of built-ins compiled so far (successfully or not).
+    /// Number of built-ins loaded so far (successfully or not).
     #[must_use]
     pub fn loaded_count(&self) -> usize {
         self.slots
@@ -164,7 +138,7 @@ impl BuiltinPlugins {
             .count()
     }
 
-    /// Returns `true` if built-in `name` has already been compiled.
+    /// Returns `true` if built-in `name` has already been loaded.
     #[must_use]
     pub fn is_loaded(&self, name: &str) -> bool {
         BUILTIN_SPECS
@@ -173,15 +147,15 @@ impl BuiltinPlugins {
             .any(|(spec, slot)| spec.name == name && slot.get().is_some())
     }
 
-    /// Returns built-in `idx` (`None` if out of range), compiling and auditing it
+    /// Returns built-in `idx` (`None` if out of range), decoding and auditing it
     /// on first use. A failed load is cached and returned as `Some(Err(..))`.
     #[must_use]
     pub fn plugin(&self, idx: usize) -> Option<Result<&LoadedPlugin, &PluginLoadError>> {
         let spec = BUILTIN_SPECS.get(idx)?;
         let slot = self.slots.get(idx)?;
-        let loaded = slot.get_or_init(|| {
-            LoadedPlugin::from_source(spec.name, spec.source, &self.policy, &self.limits)
-        });
+        let bytes = BYTECODE.get(idx)?;
+        let loaded =
+            slot.get_or_init(|| LoadedPlugin::from_bytecode(spec.name, bytes, &self.policy));
         Some(loaded.as_ref())
     }
 

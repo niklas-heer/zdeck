@@ -15,7 +15,7 @@
 //!
 //! Zero-config built-in project completers ([`builtins`]) for `mise`, `just`,
 //! `make`, `npm`/`pnpm`/`bun`/`yarn`, `cargo`, `docker compose`, and
-//! `ssh`/`scp`/`sftp` are compiled lazily on first use and merged after user
+//! `ssh`/`scp`/`sftp` are loaded on first use and merged after user
 //! plugins, which take precedence on identical candidate values.
 //!
 //! Embedded completers, static parsers and opted-in user plugins supply
@@ -156,7 +156,7 @@ pub struct PluginProvider {
     /// Indices into `plugins` that did not declare `pub const COMMANDS` (always run).
     wildcard_plugins: Vec<usize>,
     failures: Vec<PluginLoadFailure>,
-    /// Lazily compiled built-in project completers (`None` when disabled).
+    /// Lazily loaded built-in project completers (`None` when disabled).
     builtins: Option<Arc<BuiltinPlugins>>,
     host: Arc<dyn PluginHost>,
     policy: CapabilityPolicy,
@@ -315,14 +315,14 @@ impl PluginProvider {
         self
     }
 
-    /// Enables the embedded built-in project completers (compiled lazily on first use).
+    /// Enables the embedded built-in project completers (loaded on first use).
     #[must_use]
     pub fn with_builtins(mut self) -> Self {
         self.builtins = Some(Arc::new(BuiltinPlugins::new()));
         self
     }
 
-    /// Attaches a shared built-in completer cache so hot reloads keep compiled built-ins warm.
+    /// Attaches a shared built-in completer cache so hot reloads keep built-ins warm.
     #[must_use]
     pub fn with_shared_builtins(mut self, builtins: Arc<BuiltinPlugins>) -> Self {
         self.builtins = Some(builtins);

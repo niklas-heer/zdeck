@@ -7,8 +7,8 @@
 //! Scenarios:
 //!
 //! - `cold_*`: a fresh provider per run, so every built-in it needs is
-//!   compiled on first use. The OS page cache is *not* dropped.
-//! - `warm_*`: one provider reused, built-ins already compiled.
+//!   loaded on first use. The OS page cache is *not* dropped.
+//! - `warm_*`: one provider reused, built-ins already loaded.
 //! - `switch_*`: alternating working directories on one provider, as after `cd`.
 //! - `cancel_*`: time from cancelling a running scan to the scan returning.
 //! - `pool_switch`: through [`ProviderPool`], a scan superseded by a scan for

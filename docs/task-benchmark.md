@@ -36,14 +36,31 @@ The default fixture includes 2,000 packages with five scripts and 12 source file
 
 | Scenario | What it measures |
 |---|---|
-| `cold_*` | First scan on a fresh provider. Each built-in that finds a manifest is compiled first. |
-| `warm_*` | Repeat scans on one provider, with built-ins already compiled. |
+| `cold_*` | First scan on a fresh provider. The provider loads and checks the built-ins it needs. |
+| `warm_*` | Repeat scans on one provider, with built-ins already loaded. |
 | `switch_to_*` | A scan right after a scan of a different directory, as after `cd`. |
 | `cancel_*` | Time from cancelling a running scan until the scan returns. |
 | `pool_switch_mono_to_small` | The provider pool cancels a monorepo scan and starts a small-repo scan. Time until the new reply arrives. Stale replies must stay at 0. |
 | `probe_pool_*` | Round trip of a cheap query through the pool, idle and while scans run back to back. |
 | `probe_ui_*` | A small pure workload on the calling thread, idle and during scans. It stands in for keystroke handling. |
 | `project_*` | Cold and warm scans of each `--project` directory. |
+
+## First search after precompiling the bundled plugins
+
+On 2026-12-14, the first scan at the root of the 2,000-package fixture took 10.68 ms, down from 70.46 ms in 1.1.0. Both builds returned the same task counts and truncation flags. Repeat searches at the root still took about 8 ms.
+
+| Scenario | 1.1.0 median | New median | 1.1.0 p95 | New p95 |
+|---|---:|---:|---:|---:|
+| First scan at the root | 70.46 ms | 10.68 ms | 79.03 ms | 11.22 ms |
+| First scan in a nested package | 78.71 ms | 11.76 ms | 82.09 ms | 12.19 ms |
+| First scan in a small repository | 28.46 ms | 1.16 ms | 29.87 ms | 1.24 ms |
+| Repeat scan at the root | 7.94 ms | 8.05 ms | 9.11 ms | 8.73 ms |
+| Repeat scan in a nested package | 9.90 ms | 9.02 ms | 11.65 ms | 9.79 ms |
+| Cancel the first scan after 0.5 ms | 41.41 ms | 0.99 ms | 66.42 ms | 1.21 ms |
+
+Each column reports the median of five runs. We alternated which build ran first on the same Linux laptop, using the same four logical CPUs. Each run used `--cold-runs 15 --iterations 30 --probe-ms 250`. Other builds were active during the test, so small differences can come from machine load.
+
+Cargo now compiles the bundled plugins when it builds zdeck. The first search still loads and audits each plugin it uses. Subsequent scans reuse the loaded programs and check the workspace for changes.
 
 ## Results on 2026-12-13
 
@@ -69,7 +86,7 @@ The default fixture has 2,000 packages, 300 crates and 30,310 files.
 
 Warm root scans took about 8 ms with 100 packages, 14 ms with 2,000 and 20 ms with 10,000. Cold root scans grew to about 140 ms at 10,000 packages.
 
-## What the numbers say
+### What the 2026-12-13 run showed
 
 - Most of the cold time is compiling built-ins. A small repo with two task files still takes about 26 ms cold and 0.25 ms warm.
 - Warm scans stay bounded by the workspace member cap (64) and the result cap (512 tasks). They still grow slowly with the size of the workspace directories, because the walk lists directories with thousands of entries.
@@ -79,7 +96,7 @@ Warm root scans took about 8 ms with 100 packages, 14 ms with 2,000 and 20 ms wi
 
 ## Limitations
 
-- A cold scan compiles fresh built-ins. The generated files are already in the OS page cache.
+- A cold scan starts with a fresh provider. The generated files are already in the OS page cache.
 - The generated layout is synthetic. Use `--project` to measure a real monorepo.
 - User task plugins and approved repository plugins are not loaded. Only the embedded built-ins run.
 - The UI probe in `bench-tasks` uses simulated work to expose CPU or lock contention. Use `bench-input` to measure the actual terminal path.

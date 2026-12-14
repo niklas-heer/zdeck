@@ -245,6 +245,13 @@ impl<'a> Target<'a> {
 /// ```
 #[must_use]
 pub fn glob_match(pattern: &str, name: &str) -> bool {
+    // Most workspace patterns consist of literal components and a final *.
+    if pattern == "*" {
+        return true;
+    }
+    if !pattern.contains(['*', '?', '[']) {
+        return pattern == name;
+    }
     let pattern: Vec<char> = pattern.chars().collect();
     let name: Vec<char> = name.chars().collect();
     let mut p = 0_usize;

@@ -310,14 +310,22 @@ fn find_project_file(
     if !cwd.is_absolute() {
         return None;
     }
-    for (depth, dir) in search_dirs(cwd).into_iter().enumerate() {
+    find_in_dirs(search_dirs(cwd), &components, cancel)
+}
+
+fn find_in_dirs<'a>(
+    dirs: impl IntoIterator<Item = &'a Path>,
+    components: &[&str],
+    cancel: &CancelToken,
+) -> Option<(usize, File, FileKey)> {
+    for (depth, dir) in dirs.into_iter().enumerate() {
         if cancel.is_cancelled() {
             return None;
         }
         let Some(base) = open_dir(dir) else {
             continue;
         };
-        match open_confined_regular(&base, &components) {
+        match open_confined_regular(&base, components) {
             Probe::Missing => {}
             Probe::Rejected => return None,
             Probe::Found(file) => {
@@ -374,10 +382,14 @@ pub(super) fn read_local_manifest(
     name: &str,
     cancel: &CancelToken,
 ) -> Option<String> {
-    let (depth, file, key) = find_project_file(dir, name, cancel)?;
-    if depth != 0 {
+    // Workspace discovery already chose a directory. Avoid looking for a
+    // repository root and opening ancestor manifests we would discard.
+    let dir = Path::new(dir);
+    if !dir.is_absolute() {
         return None;
     }
+    let components = validate_project_file_name(name)?;
+    let (_, file, key) = find_in_dirs([dir], &components, cancel)?;
     read_cached(cache, &file, key)
 }
 

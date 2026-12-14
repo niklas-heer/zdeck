@@ -84,9 +84,25 @@ fn every_builtin_passes_its_embedded_morrow_tests() {
 fn every_builtin_audits_under_the_builtin_policy_and_matches_its_spec() {
     let policy = CapabilityPolicy::builtin_default();
     let limits = builtin_limits();
-    for spec in BUILTIN_SPECS {
-        let audit = check_plugin_source(spec.name, spec.source, &policy, &limits)
+    let builtins = zdeck_providers::plugin::BuiltinPlugins::new();
+    for (idx, spec) in BUILTIN_SPECS.iter().enumerate() {
+        let compiled = LoadedPlugin::from_source(spec.name, spec.source, &policy, &limits)
             .unwrap_or_else(|err| panic!("{}: {}", spec.name, err.render_human(false)));
+        let embedded = builtins
+            .plugin(idx)
+            .expect("builtin slot")
+            .expect("load bytecode");
+        assert!(
+            embedded.sources().is_none(),
+            "{} was compiled at runtime",
+            spec.name
+        );
+        assert!(
+            morrow::encode(compiled.program()) == morrow::encode(embedded.program()),
+            "{} bytecode differs from its source",
+            spec.name
+        );
+        let audit = embedded.audit();
         let commands: Vec<&str> = audit
             .commands
             .as_deref()
@@ -168,7 +184,7 @@ fn repo_with_subdir() -> (TempDir, std::path::PathBuf) {
 }
 
 #[test]
-fn builtins_compile_lazily_on_first_matching_command() {
+fn builtins_load_lazily_on_first_matching_command() {
     let (tmp, _) = repo_with_subdir();
     fs::write(
         tmp.path().join("Cargo.toml"),
@@ -179,7 +195,7 @@ fn builtins_compile_lazily_on_first_matching_command() {
     let builtins = provider.builtins().expect("builtins enabled by default");
     assert!(provider.is_empty(), "no user plugins");
     assert!(provider.is_active());
-    assert_eq!(builtins.loaded_count(), 0, "nothing compiles at startup");
+    assert_eq!(builtins.loaded_count(), 0, "nothing loads at startup");
 
     let cwd = tmp.path().to_str().expect("utf-8");
     let cancel = CancelToken::new();
@@ -187,20 +203,16 @@ fn builtins_compile_lazily_on_first_matching_command() {
         .complete(&make_context(&["git", "checkout"], ""), cwd, &cancel)
         .expect("complete");
     assert_eq!(displays(&rows), Vec::<&str>::new());
-    assert_eq!(
-        builtins.loaded_count(),
-        0,
-        "unrelated commands never compile"
-    );
+    assert_eq!(builtins.loaded_count(), 0, "unrelated commands never load");
 
     let rows = provider
         .complete(&make_context(&["cargo", "run", "--bin"], ""), cwd, &cancel)
         .expect("complete");
     assert_eq!(displays(&rows), ["lazy"]);
     assert!(builtins.is_loaded("builtin_cargo"));
-    assert_eq!(builtins.loaded_count(), 1, "only cargo compiled");
+    assert_eq!(builtins.loaded_count(), 1, "only cargo loaded");
 
-    // A second query reuses the cached compiled plugin.
+    // A second query reuses the cached plugin.
     let _ = provider
         .complete(&make_context(&["cargo", "run", "--bin"], ""), cwd, &cancel)
         .expect("complete");

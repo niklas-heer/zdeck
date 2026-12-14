@@ -145,7 +145,7 @@ In a monorepo, search for `web build` to narrow the list to a package and task. 
 
 **Upgrading from 0.4 or earlier?** zdeck recompiles `.mr` plugins automatically. [Rebuild precompiled `.mrb` plugins](docs/task-providers.md) against the new interface.
 
-`zdeck` embeds [Morrow](https://github.com/morrow-lang/morrow) (`v1.2.0`). Its seven built-in completers compile on first use.
+`zdeck` embeds [Morrow](https://github.com/morrow-lang/morrow) (`v1.2.0`). Cargo compiles the seven built-in completers when it builds zdeck. Each loads on first use.
 
 - **`mise`**: completes tasks from `mise.toml` / `.mise.toml` with descriptions
 - **`just`** and **`make`**: completes recipes and targets from `justfile` / `Makefile`

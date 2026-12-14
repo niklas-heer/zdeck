@@ -251,7 +251,7 @@ fn nearest_manifest_directory_wins() {
 }
 
 #[test]
-fn missing_manifests_compile_nothing() {
+fn missing_manifests_load_nothing() {
     let root = repo();
     let provider = builtin_provider();
     let found = tasks_in(&provider, root.path());
@@ -269,7 +269,7 @@ fn missing_manifests_compile_nothing() {
         "builtin_npm",
         "builtin_cargo",
     ] {
-        assert!(!builtins.is_loaded(other), "{other} compiled");
+        assert!(!builtins.is_loaded(other), "{other} loaded");
     }
 }
 
@@ -431,6 +431,21 @@ fn task_hint_respects_file_boundaries_and_discovery_pins_the_directory() {
     assert!(host.read_local_manifest(cwd, "Makefile", &cancel).is_none());
     symlink(root.path().join("Makefile"), subdir.join("Makefile")).expect("symlink");
     assert!(!has_task_manifest(cwd, &host));
+    assert!(host.read_local_manifest(cwd, "Makefile", &cancel).is_none());
+    assert!(
+        host.read_local_manifest(cwd, "../Makefile", &cancel)
+            .is_none()
+    );
+    assert!(host.read_local_manifest(".", "Makefile", &cancel).is_none());
+
+    write(&subdir, "justfile", "check:\n  echo ok");
+    assert_eq!(
+        host.read_local_manifest(cwd, "justfile", &cancel)
+            .as_deref(),
+        Some("check:\n  echo ok")
+    );
+    cancel.cancel();
+    assert!(host.read_local_manifest(cwd, "justfile", &cancel).is_none());
 }
 
 #[test]

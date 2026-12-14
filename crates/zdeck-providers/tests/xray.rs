@@ -219,6 +219,9 @@ fn other_query_kinds_are_unavailable() {
 fn glob_matching_rules() {
     let yes = [
         ("*", "anything"),
+        ("*", ""),
+        ("", ""),
+        ("café", "café"),
         ("*.rs", "main.rs"),
         ("*.rs", ".rs"),
         ("a*b*c", "aXbYc"),
@@ -241,6 +244,8 @@ fn glob_matching_rules() {
     }
     let no = [
         ("*.rs", "main.rsx"),
+        ("packages", "packages-old"),
+        ("café", "cafe"),
         ("a*b*c", "aXbY"),
         ("?", ""),
         ("?", "ab"),

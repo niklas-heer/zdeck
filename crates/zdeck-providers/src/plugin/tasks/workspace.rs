@@ -11,7 +11,7 @@ use crate::plugin::fs_safe::{
 use crate::xray::glob_match;
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, openat, statat};
 use serde_json::Value;
-use std::{collections::BTreeSet, os::fd::OwnedFd, path::Path};
+use std::{collections::BTreeSet, os::fd::OwnedFd, path::Path, sync::LazyLock};
 
 const MAX_MEMBERS: usize = 64;
 const MAX_ENTRIES: usize = 2048;
@@ -229,7 +229,7 @@ impl Walk {
         let Ok(entries) = Dir::read_from(dir) else {
             return;
         };
-        let mut names = BTreeSet::new();
+        let mut names = Vec::new();
         for entry in entries.flatten() {
             if cancel.is_cancelled() {
                 return;
@@ -242,9 +242,11 @@ impl Walk {
             if let Ok(name) = entry.file_name().to_str()
                 && allowed(name)
             {
-                names.insert(name.to_owned());
+                names.push(name.to_owned());
             }
         }
+        names.sort_unstable();
+        names.dedup();
         for name in names {
             if cancel.is_cancelled() {
                 return;
@@ -334,15 +336,18 @@ fn snapshot(
     budget: &mut u64,
     cancel: &CancelToken,
 ) -> ScopedHost {
-    let names: BTreeSet<_> = BUILTIN_SPECS
-        .iter()
-        .filter(|s| TASK_SOURCES.iter().any(|t| t.builtin == s.name))
-        .flat_map(|s| s.reads.iter().copied())
-        .chain(extra::SPECS.iter().flat_map(|s| s.files.iter().copied()))
-        .chain(["Cargo.toml"])
-        .collect();
+    // All members use the same sorted list. Only manifest names are shared.
+    static NAMES: LazyLock<BTreeSet<&str>> = LazyLock::new(|| {
+        BUILTIN_SPECS
+            .iter()
+            .filter(|s| TASK_SOURCES.iter().any(|t| t.builtin == s.name))
+            .flat_map(|s| s.reads.iter().copied())
+            .chain(extra::SPECS.iter().flat_map(|s| s.files.iter().copied()))
+            .chain(["Cargo.toml"])
+            .collect()
+    });
     let mut files = Vec::new();
-    for file in names {
+    for &file in NAMES.iter() {
         if *budget == 0 || cancel.is_cancelled() {
             break;
         }

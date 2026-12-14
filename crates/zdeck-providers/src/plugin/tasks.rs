@@ -6,7 +6,7 @@
 //! Safety rules:
 //!
 //! - Repository plugins never participate, and no project command is executed.
-//! - A built-in is compiled only when one of its manifests exists.
+//! - A built-in is loaded only when one of its manifests exists.
 //! - Each built-in only reads the manifests in the nearest directory holding one
 //!   of them, so a `GNUmakefile` in the repository root never shadows a
 //!   `Makefile` in the working directory.
@@ -344,7 +344,7 @@ impl BuiltinPlugins {
             }
         };
 
-        // Compile only now that a manifest exists.
+        // Load only now that a manifest exists.
         let Some(Ok(plugin)) = self.plugin(idx) else {
             return Ok(ProjectTasks::default());
         };
