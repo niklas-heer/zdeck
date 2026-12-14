@@ -64,14 +64,44 @@ pub static FD: CommandSpec = CommandSpec::new("fd", "Find entries in the filesys
             .repeatable(),
         FlagSpec::both("-H", "--hidden", "Include hidden files and directories"),
         FlagSpec::both("-I", "--no-ignore", "Do not respect .gitignore"),
+        FlagSpec::both("-u", "--unrestricted", "Include hidden and ignored files"),
+        FlagSpec::both("-i", "--ignore-case", "Case-insensitive search"),
+        FlagSpec::both("-s", "--case-sensitive", "Case-sensitive search"),
+        FlagSpec::both("-F", "--fixed-strings", "Treat pattern as a literal string"),
+        FlagSpec::both("-g", "--glob", "Treat the pattern as a glob"),
+        FlagSpec::both("-p", "--full-path", "Match pattern against the full path"),
         FlagSpec::both("-E", "--exclude", "Exclude entries matching a glob")
             .arg("<glob>")
             .repeatable(),
         FlagSpec::both("-d", "--max-depth", "Limit the search depth").arg("<depth>"),
-        FlagSpec::both("-g", "--glob", "Treat the pattern as a glob"),
+        FlagSpec::long("--min-depth", "Only show results at or below <depth>").arg("<depth>"),
+        FlagSpec::both("-L", "--follow", "Follow symbolic links"),
+        FlagSpec::both("-a", "--absolute-path", "Print absolute paths"),
+        FlagSpec::both(
+            "-l",
+            "--list-details",
+            "Use a long listing format with metadata",
+        ),
+        FlagSpec::both("-S", "--size", "Limit results by file size (e.g. +10m)")
+            .arg("<size>")
+            .repeatable(),
+        FlagSpec::long(
+            "--changed-within",
+            "Filter files modified more recently than <dur>",
+        )
+        .arg("<date|dur>"),
+        FlagSpec::long(
+            "--changed-before",
+            "Filter files modified earlier than <dur>",
+        )
+        .arg("<date|dur>"),
+        FlagSpec::both("-0", "--print0", "Separate results with NUL characters"),
+        FlagSpec::short("-1", "Limit search to a single result"),
+        FlagSpec::both("-q", "--quiet", "Do not print results; exit 0 if matched"),
+        FlagSpec::both("-c", "--color", "When to use colors (auto|always|never)").arg("<when>"),
+        FlagSpec::long("--format", "Print results using a format template").arg("<fmt>"),
         FlagSpec::both("-x", "--exec", "Run a command for each result").arg("<cmd>"),
         FlagSpec::both("-X", "--exec-batch", "Run a command once with all results").arg("<cmd>"),
-        FlagSpec::both("-a", "--absolute-path", "Print absolute paths"),
     ])
     .examples(&[
         "fd -e rs info",
@@ -288,13 +318,18 @@ pub static TMUX: CommandSpec = CommandSpec::new("tmux", "Terminal multiplexer")
     .args("[<command> [<flags>]]")
     .flags(&[
         FlagSpec::short("-L", "Use a named server socket").arg("<socket>"),
+        FlagSpec::short("-S", "Use a specific socket path").arg("<path>"),
         FlagSpec::short("-f", "Use an alternative config file").arg("<file>"),
+        FlagSpec::short("-u", "Force UTF-8 mode"),
+        FlagSpec::short("-2", "Force 256-color terminal support"),
+        FlagSpec::short("-V", "Report the tmux version"),
     ])
     .subcommands(&[
         CommandSpec::new("new-session", "Create a new session")
             .aliases(&["new"])
             .flags(&[
                 FlagSpec::short("-s", "Session name").arg("<name>"),
+                FlagSpec::short("-n", "Initial window name").arg("<name>"),
                 FlagSpec::short("-d", "Do not attach to the new session"),
                 FlagSpec::short("-c", "Start directory").arg("<dir>"),
                 FlagSpec::short("-A", "Attach if the session already exists"),
@@ -305,28 +340,144 @@ pub static TMUX: CommandSpec = CommandSpec::new("tmux", "Terminal multiplexer")
             .flags(&[
                 FlagSpec::short("-t", "Target session").arg("<session>"),
                 FlagSpec::short("-d", "Detach other clients"),
+                FlagSpec::short("-r", "Attach in read-only mode"),
+                FlagSpec::short("-c", "Set session working directory").arg("<dir>"),
             ])
             .examples(&["tmux attach -t dev", "tmux attach -d -t dev"]),
         CommandSpec::new("list-sessions", "List sessions")
             .aliases(&["ls"])
-            .examples(&["tmux ls"]),
+            .flags(&[FlagSpec::short("-F", "Custom output format string").arg("<format>")])
+            .examples(&[
+                "tmux ls",
+                "tmux ls -F '#{session_name}: #{session_windows} windows'",
+            ]),
+        CommandSpec::new("list-windows", "List windows in a session")
+            .aliases(&["lsw"])
+            .flags(&[
+                FlagSpec::short("-a", "List windows across all sessions"),
+                FlagSpec::short("-t", "Target session").arg("<session>"),
+                FlagSpec::short("-F", "Custom output format string").arg("<format>"),
+            ])
+            .examples(&["tmux list-windows -a", "tmux lsw -t dev"]),
+        CommandSpec::new("list-panes", "List panes in a window or session")
+            .aliases(&["lsp"])
+            .flags(&[
+                FlagSpec::short("-a", "List panes across all sessions"),
+                FlagSpec::short("-s", "List all panes in the target session"),
+                FlagSpec::short("-t", "Target window or session").arg("<target>"),
+                FlagSpec::short("-F", "Custom output format string").arg("<format>"),
+            ])
+            .examples(&["tmux list-panes -s -t dev"]),
         CommandSpec::new("kill-session", "Destroy a session")
-            .flags(&[FlagSpec::short("-t", "Target session").arg("<session>")])
-            .examples(&["tmux kill-session -t dev"]),
+            .flags(&[
+                FlagSpec::short("-t", "Target session").arg("<session>"),
+                FlagSpec::short("-a", "Kill all sessions except the target"),
+            ])
+            .examples(&["tmux kill-session -t dev", "tmux kill-session -a -t dev"]),
+        CommandSpec::new("kill-window", "Destroy a window")
+            .aliases(&["killw"])
+            .flags(&[
+                FlagSpec::short("-t", "Target window").arg("<window>"),
+                FlagSpec::short("-a", "Kill all windows except the target"),
+            ])
+            .examples(&["tmux kill-window -t dev:2"]),
+        CommandSpec::new("kill-pane", "Destroy a pane")
+            .aliases(&["killp"])
+            .flags(&[
+                FlagSpec::short("-t", "Target pane").arg("<pane>"),
+                FlagSpec::short("-a", "Kill all panes except the target"),
+            ])
+            .examples(&["tmux kill-pane -a"]),
         CommandSpec::new("kill-server", "Kill the server and all sessions")
             .examples(&["tmux kill-server"]),
+        CommandSpec::new("detach-client", "Detach the current or target client")
+            .aliases(&["detach"])
+            .flags(&[
+                FlagSpec::short("-a", "Detach all other clients"),
+                FlagSpec::short("-s", "Detach all clients attached to <session>").arg("<session>"),
+                FlagSpec::short("-t", "Target client").arg("<client>"),
+            ])
+            .examples(&["tmux detach-client -a"]),
+        CommandSpec::new("rename-session", "Rename a session")
+            .aliases(&["rename"])
+            .args("<new-name>")
+            .flags(&[FlagSpec::short("-t", "Target session").arg("<session>")])
+            .examples(&["tmux rename-session -t 0 dev"]),
+        CommandSpec::new("rename-window", "Rename a window")
+            .aliases(&["renamew"])
+            .args("<new-name>")
+            .flags(&[FlagSpec::short("-t", "Target window").arg("<window>")])
+            .examples(&["tmux rename-window editor"]),
         CommandSpec::new("split-window", "Split the current pane")
             .aliases(&["splitw"])
             .flags(&[
                 FlagSpec::short("-h", "Split horizontally (side by side)"),
                 FlagSpec::short("-v", "Split vertically (stacked)"),
                 FlagSpec::short("-c", "Start directory").arg("<dir>"),
+                FlagSpec::short("-d", "Do not focus the new pane"),
+                FlagSpec::short("-l", "Size of the new pane (cells or %)").arg("<size>"),
+                FlagSpec::short("-t", "Target pane").arg("<pane>"),
             ])
             .examples(&["tmux split-window -h", "tmux split-window -v -c \"$PWD\""]),
         CommandSpec::new("new-window", "Create a new window")
             .aliases(&["neww"])
-            .flags(&[FlagSpec::short("-n", "Window name").arg("<name>")])
-            .examples(&["tmux new-window -n logs"]),
+            .flags(&[
+                FlagSpec::short("-n", "Window name").arg("<name>"),
+                FlagSpec::short("-c", "Start directory").arg("<dir>"),
+                FlagSpec::short("-d", "Do not focus the new window"),
+                FlagSpec::short("-t", "Target session or window").arg("<target>"),
+            ])
+            .examples(&["tmux new-window -n logs", "tmux new-window -d -n server"]),
+        CommandSpec::new("select-window", "Select a window")
+            .aliases(&["selectw"])
+            .flags(&[
+                FlagSpec::short("-t", "Target window").arg("<window>"),
+                FlagSpec::short("-n", "Select the next window"),
+                FlagSpec::short("-p", "Select the previous window"),
+                FlagSpec::short("-l", "Select the last active window"),
+            ])
+            .examples(&["tmux select-window -t dev:1"]),
+        CommandSpec::new("select-pane", "Select a pane")
+            .aliases(&["selectp"])
+            .flags(&[
+                FlagSpec::short("-t", "Target pane").arg("<pane>"),
+                FlagSpec::short("-U", "Select pane above"),
+                FlagSpec::short("-D", "Select pane below"),
+                FlagSpec::short("-L", "Select pane to the left"),
+                FlagSpec::short("-R", "Select pane to the right"),
+                FlagSpec::short("-T", "Set pane title").arg("<title>"),
+            ])
+            .examples(&["tmux select-pane -t dev:0.1"]),
+        CommandSpec::new("send-keys", "Send keystrokes to a pane")
+            .aliases(&["send"])
+            .args("<key>...")
+            .flags(&[
+                FlagSpec::short("-t", "Target pane").arg("<pane>"),
+                FlagSpec::short("-l", "Send keys literally without name lookup"),
+                FlagSpec::short("-R", "Reset the terminal state"),
+            ])
+            .examples(&["tmux send-keys -t dev:0.0 'cargo test' Enter"]),
+        CommandSpec::new("capture-pane", "Capture the contents of a pane")
+            .aliases(&["capturep"])
+            .flags(&[
+                FlagSpec::short("-p", "Print captured text to stdout"),
+                FlagSpec::short("-t", "Target pane").arg("<pane>"),
+                FlagSpec::short("-S", "Starting line number (negative for history)").arg("<line>"),
+                FlagSpec::short("-E", "Ending line number").arg("<line>"),
+                FlagSpec::short("-J", "Join wrapped lines and preserve trailing spaces"),
+            ])
+            .examples(&["tmux capture-pane -p -S -200"]),
+        CommandSpec::new("set-option", "Set a session, window, or server option")
+            .aliases(&["set"])
+            .args("<option> [<value>]")
+            .flags(&[
+                FlagSpec::short("-g", "Set global session or window option"),
+                FlagSpec::short("-w", "Set a window option"),
+                FlagSpec::short("-s", "Set a server option"),
+                FlagSpec::short("-u", "Unset the option"),
+                FlagSpec::short("-t", "Target session or window").arg("<target>"),
+            ])
+            .examples(&["tmux set-option -g mouse on"]),
         CommandSpec::new("source-file", "Execute commands from a file")
             .aliases(&["source"])
             .args("<path>")
@@ -491,21 +642,44 @@ pub static JQ: CommandSpec = CommandSpec::new("jq", "Command-line JSON processor
     .args("<filter> [<file>...]")
     .flags(&[
         FlagSpec::both("-r", "--raw-output", "Print strings without JSON quotes"),
+        FlagSpec::long("--raw-output0", "Print raw strings separated by NUL bytes"),
+        FlagSpec::both("-j", "--join-output", "Like -r, without trailing newlines"),
         FlagSpec::both("-c", "--compact-output", "One compact line per result"),
         FlagSpec::both("-s", "--slurp", "Read all inputs into one array"),
+        FlagSpec::both("-R", "--raw-input", "Read each line as a raw string"),
         FlagSpec::both(
             "-e",
             "--exit-status",
             "Set exit status from the last output",
         ),
         FlagSpec::both("-n", "--null-input", "Run the filter without reading input"),
+        FlagSpec::both("-f", "--from-file", "Load the jq filter from <file>").arg("<file>"),
+        FlagSpec::both("-S", "--sort-keys", "Sort object keys in output"),
+        FlagSpec::both("-a", "--ascii-output", "Force output to pure ASCII"),
+        FlagSpec::both(
+            "-C",
+            "--color-output",
+            "Colorize JSON output even when piped",
+        ),
+        FlagSpec::both("-M", "--monochrome-output", "Disable colored JSON output"),
+        FlagSpec::long("--tab", "Use tabs for indentation"),
+        FlagSpec::long("--indent", "Use <n> spaces for indentation (0..7)").arg("<n>"),
+        FlagSpec::long("--unbuffered", "Flush output after each JSON object"),
+        FlagSpec::both("-L", "--library-path", "Search jq modules from <dir>")
+            .arg("<dir>")
+            .repeatable(),
         FlagSpec::long("--arg", "Bind $name to a string value")
             .arg("<name> <value>")
             .repeatable(),
         FlagSpec::long("--argjson", "Bind $name to a JSON value")
             .arg("<name> <json>")
             .repeatable(),
-        FlagSpec::both("-S", "--sort-keys", "Sort object keys in output"),
+        FlagSpec::long("--rawfile", "Bind $name to raw text contents of <file>")
+            .arg("<name> <file>")
+            .repeatable(),
+        FlagSpec::long("--slurpfile", "Bind $name to JSON array from <file>")
+            .arg("<name> <file>")
+            .repeatable(),
     ])
     .examples(&[
         "jq -r '.items[].name' data.json",

@@ -6,9 +6,13 @@
 //! the tables make the info panel useful out of the box when no provider
 //! answered yet.
 
+mod build;
 mod cargo;
 mod containers;
 mod git;
+mod infra;
+mod languages;
+mod modern;
 mod shell;
 mod tools;
 mod unix;
@@ -21,6 +25,28 @@ pub static BUILTIN_SPECS: &[&CommandSpec] = &[
     &cargo::CARGO,
     &containers::DOCKER,
     &containers::KUBECTL,
+    &infra::HELM,
+    &infra::PODMAN,
+    &infra::TERRAFORM,
+    &languages::UV,
+    &languages::NPM,
+    &languages::PNPM,
+    &languages::BUN,
+    &languages::GO,
+    &languages::RUSTUP,
+    &languages::PIP,
+    &languages::PYTEST,
+    &languages::RUFF,
+    &build::CMAKE,
+    &build::NINJA,
+    &modern::BAT,
+    &modern::FZF,
+    &modern::EZA,
+    &modern::ZOXIDE,
+    &infra::PSQL,
+    &infra::SQLITE3,
+    &infra::OPENSSL,
+    &infra::GPG,
     &tools::RG,
     &tools::FD,
     &tools::CURL,
