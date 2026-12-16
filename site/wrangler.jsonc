@@ -3,6 +3,13 @@
   "compatibility_date": "2026-12-01",
   "workers_dev": false,
   "preview_urls": false,
-  "routes": [{ "pattern": "zdeck.nheer.com", "custom_domain": true }],
-  "assets": { "directory": "../target/site", "not_found_handling": "404-page" }
+  "main": "worker.mjs",
+  "routes": [
+    { "pattern": "zdeck.nheer.io", "custom_domain": true },
+    { "pattern": "zdeck.nheer.com", "custom_domain": true }
+  ],
+  "ratelimits": [
+    { "name": "EVENT_LIMIT", "namespace_id": "16122029", "simple": { "limit": 120, "period": 60 } }
+  ],
+  "assets": { "directory": "../target/site", "run_worker_first": ["/_events/*"], "not_found_handling": "404-page" }
 }

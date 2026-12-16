@@ -76,6 +76,6 @@ description = "Build the zdeck website in target/site (Python 3.11+)"
 run = "python3 site/build.py"
 
 [tasks.deploy-site]
-description = "Publish zdeck.nheer.com with Cloudflare Wrangler"
+description = "Publish zdeck.nheer.io with Cloudflare Wrangler"
 depends = ["site"]
-run = "npx --yes wrangler@4.171.0 deploy --config site/wrangler.jsonc"
+run = ["node site/config.mjs", "npx --yes wrangler@4.171.0 deploy --config site/.wrangler/production.json"]

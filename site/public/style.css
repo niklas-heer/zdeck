@@ -715,6 +715,11 @@ footer {
   font-size: 15px;
   flex-wrap: wrap;
 }
+footer small {
+  width: 100%;
+  order: 4;
+  line-height: 1.5;
+}
 footer .brand {
   font-size: 24px;
   color: var(--ink);

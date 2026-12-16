@@ -1,6 +1,41 @@
 // Fixed examples only. This page never connects to a shell.
+// Leave query text, examples and clipboard contents in the browser.
+const counted = new Set();
+async function countAction(action) {
+  if (
+    location.origin !== "https://zdeck.nheer.io" ||
+    navigator.webdriver ||
+    navigator.globalPrivacyControl ||
+    navigator.doNotTrack === "1" ||
+    counted.has(action)
+  )
+    return;
+  counted.add(action);
+  try {
+    await fetch("/_events/" + action, {
+      method: "POST",
+      headers: { "X-Site-Event": "1" },
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+      redirect: "error",
+      keepalive: true,
+    });
+  } catch {
+    // All controls work offline.
+  }
+}
+
+function visiblePage() {
+  if (document.visibilityState !== "visible") return;
+  countAction("view");
+  document.removeEventListener("visibilitychange", visiblePage);
+}
+document.addEventListener("visibilitychange", visiblePage);
+visiblePage();
+
 const pages = {
   tasks: {
+    action: "task-preview",
     title: "Project tasks",
     shortcut: "F3",
     hint: "Pick a task to preview it at the prompt. Nothing runs here.",
@@ -12,6 +47,7 @@ const pages = {
     ],
   },
   history: {
+    action: "history-preview",
     title: "History",
     shortcut: "Ctrl-R",
     hint: "Try @failed, @here or @>2s to filter these sample runs.",
@@ -23,6 +59,7 @@ const pages = {
     ],
   },
   errors: {
+    action: "error-preview",
     title: "Output",
     shortcut: "Alt-O",
     hint: "Pick a source line to preview Ctrl-E with Neovim.",
@@ -41,6 +78,7 @@ let page = "tasks",
 
 function preview(row) {
   if (!row) return;
+  countAction(pages[page].action);
   if (page === "errors") {
     const [path, line] = row[0].split(":");
     el("draft").textContent = "nvim +" + line + " -- " + path;
@@ -134,6 +172,7 @@ query.addEventListener("keydown", (event) => {
   else if (key === "Enter" && visible.length) {
     if (page !== "errors") preview(visible[selected]);
     else {
+      countAction(pages.errors.action);
       el("draft").textContent = visible[selected][0];
       el("hint").textContent =
         "Enter inserts the location. Ctrl-E prepares an editor command.";
@@ -197,6 +236,7 @@ el("clip").addEventListener("click", async () => {
   const current = method;
   try {
     await navigator.clipboard.writeText(methods[current][0]);
+    countAction("copy");
     if (method !== current) return;
     el("clip").firstElementChild.firstElementChild.setAttribute(
       "href",
@@ -215,6 +255,17 @@ el("clip").addEventListener("click", async () => {
       "Command selected. Use your device’s Copy action.";
   }
 });
+el("film").addEventListener("load", () => countAction("play"));
+document
+  .querySelectorAll(".release, #binaries a")
+  .forEach((link) =>
+    link.addEventListener("click", () => countAction("release")),
+  );
+document
+  .querySelectorAll('a[href="https://github.com/niklas-heer/zdeck"]')
+  .forEach((link) =>
+    link.addEventListener("click", () => countAction("github")),
+  );
 el("watch").addEventListener("click", () => {
   const play = el("film").hidden;
   el("film").hidden = !play;

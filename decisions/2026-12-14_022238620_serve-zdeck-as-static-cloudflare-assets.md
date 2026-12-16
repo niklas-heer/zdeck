@@ -3,7 +3,8 @@ schema_version = 1
 id = "01M9S5QX0WSY5V234K8TD7N65Y"
 title = "Serve zdeck as static Cloudflare assets"
 date = "2026-12-14"
-status = "accepted"
+status = "superseded"
+superseded_by = ["01M9Y8276ZK6T2CXCZDMPHY1ZD"]
 tags = ["website", "deployment"]
 +++
 ## Decision
