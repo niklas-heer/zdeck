@@ -13,6 +13,7 @@ mod git;
 mod infra;
 mod languages;
 mod modern;
+mod packages;
 mod shell;
 mod tools;
 mod unix;
@@ -60,6 +61,17 @@ pub static BUILTIN_SPECS: &[&CommandSpec] = &[
     &tools::MISE,
     &tools::JQ,
     &tools::BREW,
+    &packages::PACMAN,
+    &packages::YAY,
+    &packages::PARU,
+    &packages::APT,
+    &packages::APT_GET,
+    &packages::DNF,
+    &packages::APK,
+    &packages::ZYPPER,
+    &packages::FLATPAK,
+    &packages::NIX,
+    &packages::OMARCHY,
     &shell::CD,
     &shell::EXPORT,
     &shell::CHMOD,

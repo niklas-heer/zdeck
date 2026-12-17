@@ -4,7 +4,7 @@
 use super::Deck;
 use crate::overlay::OverlayState;
 use crate::proto::{
-    Effect, Generation, Mode, OverlayKind, QueryData, QueryError, QueryReply, SourceId,
+    Effect, Generation, Mode, OverlayKind, ProjectTask, QueryData, QueryError, QueryReply, SourceId,
 };
 
 impl Deck {
@@ -85,17 +85,8 @@ impl Deck {
                 }
             }
             QueryData::ProjectTasks { entries, truncated } => {
-                if reply.source == SourceId::Plugin
-                    && let Some(overlay) = self.loading_tasks()
-                {
-                    overlay.set_tasks(entries, truncated);
-                    if !self.workspace.extras.is_empty() {
-                        let extra = &self.workspace.extras;
-                        if let Some(picker) = &mut self.overlay {
-                            picker.prepend_tasks(extra);
-                        }
-                    }
-                    self.redraw(effects);
+                if reply.source == SourceId::Plugin {
+                    self.on_project_tasks(entries, truncated, effects);
                 }
             }
             QueryData::Directories(entries) => {
@@ -114,8 +105,30 @@ impl Deck {
             QueryData::Preview(previews) => {
                 self.on_glob_previews(reply.generation, previews, effects);
             }
+            QueryData::PackageCandidates { items, truncated } => {
+                self.on_package_candidates(items, truncated, effects);
+            }
             QueryData::GitStatus(_) | QueryData::Files { .. } => {}
         }
+    }
+
+    /// Fills the task picker that is still waiting for its project's tasks.
+    fn on_project_tasks(
+        &mut self,
+        entries: Vec<ProjectTask>,
+        truncated: bool,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(overlay) = self.loading_tasks() else {
+            return;
+        };
+        overlay.set_tasks(entries, truncated);
+        if !self.workspace.extras.is_empty()
+            && let Some(picker) = &mut self.overlay
+        {
+            picker.prepend_tasks(&self.workspace.extras);
+        }
+        self.redraw(effects);
     }
 
     fn on_command_info(
@@ -176,6 +189,7 @@ impl Deck {
                 }
             }
             SourceId::Files => self.on_files_error(generation, effects),
+            SourceId::Packages if generation == self.generation => self.on_package_error(),
             SourceId::Git => {
                 if self.git.take().is_some() {
                     self.redraw_if_prompt(effects);

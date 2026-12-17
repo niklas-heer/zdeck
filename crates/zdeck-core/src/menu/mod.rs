@@ -304,8 +304,14 @@ pub fn group_by_tag(items: Vec<RankedCandidate>) -> Vec<RankedCandidate> {
 }
 
 /// Candidate identity used to track the selection across list updates.
+///
+/// Kinds that merge into one row share an identity, so the highlight stays put
+/// when a late reply turns a plain `Value` into a `Package`.
 const fn identity_of(item: &RankedCandidate) -> (&str, CandidateKind) {
-    (item.candidate.value.as_str(), item.candidate.kind)
+    (
+        item.candidate.value.as_str(),
+        complete::dedup_kind(item.candidate.kind),
+    )
 }
 
 /// Inline ghost-text (autosuggestion) state.

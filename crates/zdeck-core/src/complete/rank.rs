@@ -66,9 +66,11 @@ impl PositionBucket {
                 SourceId::Atuin => 6,
                 SourceId::Zoxide => 7,
                 SourceId::Git => 8,
-                SourceId::Files | SourceId::Cobra | SourceId::XRay | SourceId::CommandKnowledge => {
-                    15
-                }
+                SourceId::Files
+                | SourceId::Cobra
+                | SourceId::XRay
+                | SourceId::CommandKnowledge
+                | SourceId::Packages => 15,
             },
             Self::Directory => match source {
                 SourceId::Zoxide => 0,
@@ -80,22 +82,25 @@ impl PositionBucket {
                 SourceId::Atuin => 6,
                 SourceId::Git => 7,
                 SourceId::Builtin => 8,
-                SourceId::Files | SourceId::Cobra | SourceId::XRay | SourceId::CommandKnowledge => {
-                    14
-                }
+                SourceId::Files
+                | SourceId::Cobra
+                | SourceId::XRay
+                | SourceId::CommandKnowledge
+                | SourceId::Packages => 14,
             },
             Self::Arg => match source {
                 SourceId::Plugin => 0,
-                SourceId::Carapace => 1,
-                SourceId::Zsh => 2,
-                SourceId::Builtin => 3,
-                SourceId::Filesystem => 4,
-                SourceId::PathCommands => 5,
-                SourceId::Atuin => 6,
-                SourceId::Zoxide => 7,
-                SourceId::Git => 8,
+                SourceId::Packages => 1,
+                SourceId::Carapace => 2,
+                SourceId::Zsh => 3,
+                SourceId::Builtin => 4,
+                SourceId::Filesystem => 5,
+                SourceId::PathCommands => 6,
+                SourceId::Atuin => 7,
+                SourceId::Zoxide => 8,
+                SourceId::Git => 9,
                 SourceId::Files | SourceId::Cobra | SourceId::XRay | SourceId::CommandKnowledge => {
-                    14
+                    15
                 }
             },
             Self::Redirect => match source {
@@ -108,9 +113,11 @@ impl PositionBucket {
                 SourceId::Zoxide => 6,
                 SourceId::Git => 7,
                 SourceId::Builtin => 8,
-                SourceId::Files | SourceId::Cobra | SourceId::XRay | SourceId::CommandKnowledge => {
-                    13
-                }
+                SourceId::Files
+                | SourceId::Cobra
+                | SourceId::XRay
+                | SourceId::CommandKnowledge
+                | SourceId::Packages => 13,
             },
             Self::Variable => match source {
                 SourceId::Zsh => 0,
@@ -122,9 +129,11 @@ impl PositionBucket {
                 SourceId::Atuin => 6,
                 SourceId::Zoxide => 7,
                 SourceId::Git => 8,
-                SourceId::Files | SourceId::Cobra | SourceId::XRay | SourceId::CommandKnowledge => {
-                    13
-                }
+                SourceId::Files
+                | SourceId::Cobra
+                | SourceId::XRay
+                | SourceId::CommandKnowledge
+                | SourceId::Packages => 13,
             },
         }
     }
@@ -221,7 +230,7 @@ impl SortKey {
 mod tests {
     use super::*;
 
-    const ALL_SOURCE_VARIANTS: [SourceId; 13] = [
+    const ALL_SOURCE_VARIANTS: [SourceId; 14] = [
         SourceId::Filesystem,
         SourceId::PathCommands,
         SourceId::Carapace,
@@ -235,6 +244,7 @@ mod tests {
         SourceId::Plugin,
         SourceId::XRay,
         SourceId::CommandKnowledge,
+        SourceId::Packages,
     ];
 
     const fn reference_preferred(position: &CursorPositionKind) -> &'static [SourceId] {
@@ -258,6 +268,7 @@ mod tests {
             | CursorPositionKind::SubcommandOrArg
             | CursorPositionKind::FlagValue { .. } => &[
                 SourceId::Plugin,
+                SourceId::Packages,
                 SourceId::Carapace,
                 SourceId::Zsh,
                 SourceId::Builtin,
@@ -327,12 +338,17 @@ mod tests {
             CursorPositionKind::Empty,
         ];
         for position in positions {
+            let packages = reference_preferred(&position)
+                .contains(&SourceId::Packages)
+                .then_some(SourceId::Packages);
             let mut priorities: Vec<usize> = ALL_SOURCES
                 .iter()
-                .map(|source| source_priority(&position, *source))
+                .copied()
+                .chain(packages)
+                .map(|source| source_priority(&position, source))
                 .collect();
             priorities.sort_unstable();
-            assert_eq!(priorities, (0..ALL_SOURCES.len()).collect::<Vec<_>>());
+            assert_eq!(priorities, (0..priorities.len()).collect::<Vec<_>>());
         }
     }
 

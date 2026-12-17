@@ -301,7 +301,7 @@ const fn tag_label(kind: CandidateKind, compact: bool) -> &'static str {
 /// Maps a candidate's semantic kind to its theme tag color role.
 const fn tag_role(kind: CandidateKind) -> Role {
     match kind {
-        CandidateKind::Command => Role::MenuTagSystem,
+        CandidateKind::Command | CandidateKind::Package => Role::MenuTagSystem,
         CandidateKind::UserCommand | CandidateKind::Subcommand | CandidateKind::Directory => {
             Role::MenuTagUser
         }
@@ -327,5 +327,6 @@ const fn kind_glyph(kind: CandidateKind) -> Glyph {
         CandidateKind::File => Glyph::File,
         CandidateKind::Branch => Glyph::GitBranch,
         CandidateKind::History => Glyph::History,
+        CandidateKind::Package => Glyph::Package,
     }
 }

@@ -231,6 +231,7 @@ impl Deck {
         self.menu.close();
         self.raw_candidates.clear();
         self.completion_ctx = None;
+        self.reset_package_query();
         effects.push(Effect::CancelTimer(TimerId::COMPLETION_DEBOUNCE));
         self.bump_generation(effects);
     }
@@ -263,13 +264,11 @@ impl Deck {
         }
         if self.menu.is_open() {
             let ctx = syntax::cursor_context(&text, self.editor.cursor());
-            self.menu
-                .refilter(&ctx.current_word, &ctx.position_kind, self.max_rows());
-            self.raw_candidates.use_menu();
-            self.completion_ctx = Some(ctx);
+            self.refilter_menu(ctx);
         } else {
             self.raw_candidates.clear();
             self.completion_ctx = None;
+            self.reset_package_query();
         }
         if !text.is_empty() {
             effects.push(Effect::SetTimer {
@@ -353,6 +352,7 @@ impl Deck {
         self.history.stop();
         self.completion_ctx = None;
         self.raw_candidates.clear();
+        self.reset_package_query();
         self.carapace_info = None;
         self.knowledge_info = None;
         self.overlay_empty_hint = None;
@@ -404,6 +404,7 @@ impl Deck {
         self.ghost.clear();
         self.completion_ctx = None;
         self.raw_candidates.clear();
+        self.reset_package_query();
         self.bump_generation(effects);
         self.redraw(effects);
     }

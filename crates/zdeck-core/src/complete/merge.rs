@@ -27,18 +27,19 @@ pub type GroupHasher = BuildHasherDefault<DefaultHasher>;
 const fn metadata_rank(source: SourceId) -> u8 {
     match source {
         SourceId::Plugin => 0,
-        SourceId::Carapace => 1,
-        SourceId::Zsh => 2,
-        SourceId::Builtin => 3,
-        SourceId::Zoxide => 4,
-        SourceId::PathCommands => 5,
-        SourceId::Filesystem => 6,
-        SourceId::Atuin => 7,
-        SourceId::Git => 8,
-        SourceId::Cobra => 9,
-        SourceId::Files => 10,
-        SourceId::XRay => 11,
-        SourceId::CommandKnowledge => 12,
+        SourceId::Packages => 1,
+        SourceId::Carapace => 2,
+        SourceId::Zsh => 3,
+        SourceId::Builtin => 4,
+        SourceId::Zoxide => 5,
+        SourceId::PathCommands => 6,
+        SourceId::Filesystem => 7,
+        SourceId::Atuin => 8,
+        SourceId::Git => 9,
+        SourceId::Cobra => 10,
+        SourceId::Files => 11,
+        SourceId::XRay => 12,
+        SourceId::CommandKnowledge => 13,
     }
 }
 
@@ -63,11 +64,13 @@ fn non_empty(text: Option<&String>) -> Option<&str> {
 ///
 /// `UserCommand` is a more specific `Command` (same executable, classified from
 /// its `$HOME` directory on `PATH`), so both coalesce into one bucket when a
-/// provider like Zsh reports the same executable as `Command`.
+/// provider like Zsh reports the same executable as `Command`. A `Package` is
+/// likewise a more specific `Value`.
 #[inline]
 pub const fn dedup_kind(kind: CandidateKind) -> CandidateKind {
     match kind {
         CandidateKind::UserCommand => CandidateKind::Command,
+        CandidateKind::Package => CandidateKind::Value,
         other => other,
     }
 }
@@ -76,7 +79,7 @@ pub const fn dedup_kind(kind: CandidateKind) -> CandidateKind {
 #[inline]
 const fn kind_specificity(kind: CandidateKind) -> u8 {
     match kind {
-        CandidateKind::UserCommand => 1,
+        CandidateKind::UserCommand | CandidateKind::Package => 1,
         _ => 0,
     }
 }
@@ -437,6 +440,29 @@ mod tests {
         assert_eq!(
             forward[0].description.as_deref(),
             Some("Rust package manager")
+        );
+    }
+
+    #[test]
+    fn package_and_value_coalesce_to_package_in_either_order() {
+        let mut package = candidate("ripgrep", SourceId::Packages);
+        package.kind = CandidateKind::Package;
+        package.description = Some("Fast line-oriented search".into());
+        let mut value = candidate("ripgrep", SourceId::Zsh);
+        value.kind = CandidateKind::Value;
+        value.description = Some("from zsh".into());
+
+        let position = CursorPositionKind::SubcommandOrArg;
+        let forward = merge_candidates(&[package.clone(), value.clone()], &position);
+        let backward = merge_candidates(&[value, package], &position);
+
+        assert_eq!(forward, backward);
+        assert_eq!(forward.len(), 1);
+        assert_eq!(forward[0].kind, CandidateKind::Package);
+        assert_eq!(forward[0].source, SourceId::Packages);
+        assert_eq!(
+            forward[0].description.as_deref(),
+            Some("Fast line-oriented search")
         );
     }
 }

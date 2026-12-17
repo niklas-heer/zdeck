@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use super::{Deck, InfoKey};
 use crate::complete;
 use crate::proto::{
-    Action, Candidate, CandidateKind, CursorContext, CursorPositionKind, Effect, QueryKind,
-    QueryRequest, QuoteState, ShellRequest, SourceId, Suffix, TimerId,
+    Action, Candidate, CandidateKind, CursorContext, CursorPositionKind, Effect, PackageQuery,
+    QueryKind, QueryRequest, QuoteState, ShellRequest, SourceId, Suffix, TimerId,
 };
 use crate::{info, syntax};
 
@@ -42,6 +42,16 @@ impl Deck {
         mut items: Vec<Candidate>,
         effects: &mut Vec<Effect>,
     ) {
+        if self.package_query_active {
+            // A shell or external answer may still arrive for a word that only
+            // turned out to be a package once the aliases were known.
+            items.retain(|item| {
+                matches!(
+                    item.source,
+                    SourceId::Packages | SourceId::Plugin | SourceId::Builtin
+                ) && is_insertable(item)
+            });
+        }
         if self.overlay.is_some() || items.is_empty() {
             return;
         }
@@ -61,6 +71,49 @@ impl Deck {
         } else {
             raw.extend(items);
         }
+        self.show_raw_candidates(effects);
+    }
+
+    /// Applies the package catalog's answer for the current word, replacing
+    /// every earlier package row. Without any match the menu closes, so rows
+    /// for a previous spelling never linger.
+    pub(super) fn on_package_candidates(
+        &mut self,
+        mut items: Vec<Candidate>,
+        truncated: bool,
+        effects: &mut Vec<Effect>,
+    ) {
+        if !self.package_query_active || self.overlay.is_some() {
+            return;
+        }
+        self.package_query_pending = false;
+        self.package_results_truncated = truncated;
+        items.retain(|item| complete::is_safe_package_name(&item.value));
+        let raw = self.raw_candidates.materialize(&self.menu);
+        raw.retain(|item| item.source != SourceId::Packages);
+        raw.extend(items);
+        self.show_raw_candidates(effects);
+    }
+
+    /// Settles a failed catalog search: plugin rows complete as usual, while
+    /// package rows left from an earlier answer count as an incomplete list.
+    pub(super) fn on_package_error(&mut self) {
+        if self.package_query_active {
+            self.package_query_pending = false;
+            self.package_results_truncated = self
+                .menu
+                .items()
+                .iter()
+                .any(|row| row.candidate.source == SourceId::Packages);
+        }
+    }
+
+    /// Ranks every raw candidate for the current word and shows the result.
+    fn show_raw_candidates(&mut self, effects: &mut Vec<Effect>) {
+        let Some(ctx) = self.completion_ctx.as_ref() else {
+            return;
+        };
+        let raw = self.raw_candidates.materialize(&self.menu);
         let ranked = if ctx.position_kind == CursorPositionKind::FlagName {
             rank_flag_candidates(raw, &ctx.current_word, &ctx.position_kind)
         } else {
@@ -86,13 +139,33 @@ impl Deck {
     }
 
     /// Tab: the first press per generation always asks live Zsh completion,
-    /// even when the speculative menu is already open.
+    /// even when the speculative menu is already open. Package names are the
+    /// exception: only the package catalog and plugins complete them.
     pub(super) fn tab_complete(&mut self, effects: &mut Vec<Effect>) {
         if !self.menu.is_open() {
             self.start_completion(true, effects);
             return;
         }
-        if self.last_zsh_complete_gen != Some(self.generation) {
+        if self.package_query_active {
+            // Never ask the shell about packages: its completion can run the
+            // package manager. An unanswered or truncated search may hide other
+            // matches, so nothing is inserted on its evidence.
+            if self.package_query_pending {
+                if self.last_package_query_gen != Some(self.generation) {
+                    // After an edit (for example in quiet focus mode or before
+                    // debounce fires), explicitly refresh the catalog query.
+                    self.start_completion(true, effects);
+                }
+                self.menu.select_next(self.max_rows());
+                self.redraw(effects);
+                return;
+            }
+            if self.package_results_truncated {
+                self.menu.select_next(self.max_rows());
+                self.redraw(effects);
+                return;
+            }
+        } else if self.last_zsh_complete_gen != Some(self.generation) {
             // Keep the buffer unchanged so Zsh's answer (same generation)
             // merges into this menu; the next Tab inserts or accepts.
             self.send_zsh_complete(effects);
@@ -125,6 +198,11 @@ impl Deck {
         let ctx = syntax::cursor_context(self.editor.text(), self.editor.cursor());
         effects.push(Effect::CancelTimer(TimerId::COMPLETION_DEBOUNCE));
         self.raw_candidates.clear();
+        self.reset_package_query();
+        if let Some(query) = complete::detect_package_query(&ctx, &self.names) {
+            self.start_package_completion(ctx, query, explicit, effects);
+            return;
+        }
         let cwd = self.last_meta.cwd.clone();
         let mut sources = vec![SourceId::Filesystem, SourceId::PathCommands];
         if self.names_pending() {
@@ -168,6 +246,89 @@ impl Deck {
         };
         self.completion_ctx = Some(ctx);
         self.merge_candidates(builtins, effects);
+    }
+
+    /// Completes a package name from the package catalog and plugins only.
+    ///
+    /// Paths, shell completion, and spec engines would bury or delay the
+    /// catalog's answer, so none of them run.
+    fn start_package_completion(
+        &mut self,
+        ctx: CursorContext,
+        query: PackageQuery,
+        explicit: bool,
+        effects: &mut Vec<Effect>,
+    ) {
+        self.package_query_active = true;
+        self.package_query_pending = true;
+        self.last_package_query_gen = Some(self.generation);
+        if self.names_pending() {
+            // Aliases and `$PATH` may be about to change which manager runs.
+            self.deferred_completion = Some((self.generation, explicit));
+        } else {
+            self.deferred_completion = None;
+            self.query_packages(&ctx, query, explicit, effects);
+        }
+        self.completion_ctx = Some(ctx);
+    }
+
+    /// Dispatches the catalog search and the plugins for one package word.
+    fn query_packages(
+        &self,
+        ctx: &CursorContext,
+        query: PackageQuery,
+        explicit: bool,
+        effects: &mut Vec<Effect>,
+    ) {
+        effects.push(Effect::StartQuery(QueryRequest {
+            generation: self.generation,
+            source: SourceId::Packages,
+            kind: QueryKind::Packages(query),
+        }));
+        if self.config.plugins_enabled {
+            effects.push(Effect::StartQuery(QueryRequest {
+                generation: self.generation,
+                source: SourceId::Plugin,
+                kind: QueryKind::Complete {
+                    context: ctx.clone(),
+                    cwd: self.last_meta.cwd.clone(),
+                    explicit,
+                },
+            }));
+        }
+    }
+
+    /// Forgets the package search of the previous completion word.
+    pub(super) const fn reset_package_query(&mut self) {
+        self.package_query_active = false;
+        self.package_query_pending = false;
+        self.package_results_truncated = false;
+        self.last_package_query_gen = None;
+    }
+
+    /// Refilters the open menu after an edit, or closes it when the edit moved
+    /// to or from a package word its rows do not belong to.
+    pub(super) fn refilter_menu(&mut self, ctx: CursorContext) {
+        let package = complete::detect_package_query(&ctx, &self.names).is_some();
+        if package || self.package_query_active {
+            let same_word = self.completion_ctx.as_ref().is_some_and(|old| {
+                old.word_index == ctx.word_index && old.replace_span.start == ctx.replace_span.start
+            });
+            if !(package && self.package_query_active && same_word) {
+                self.menu.close();
+                self.raw_candidates.clear();
+                self.completion_ctx = None;
+                self.reset_package_query();
+                return;
+            }
+            // The catalog has not seen this spelling yet, so a single local
+            // match proves nothing.
+            self.package_query_pending = true;
+        }
+        self.menu
+            .refilter(&ctx.current_word, &ctx.position_kind, self.max_rows());
+        self.raw_candidates.use_menu();
+        self.completion_ctx = Some(ctx);
     }
 
     /// Whether a Cobra `__complete` probe may run for `ctx`: the cursor is on
@@ -276,7 +437,7 @@ impl Deck {
             subcommands,
             flag,
         };
-        if !self.names_pending() {
+        if !self.names_pending() && !self.package_query_active {
             effects.push(Effect::StartQuery(QueryRequest {
                 generation: self.generation,
                 source: SourceId::Carapace,
@@ -306,6 +467,20 @@ impl Deck {
         let Some(ctx) = self.completion_ctx.clone() else {
             return;
         };
+        let package = complete::detect_package_query(&ctx, &self.names);
+        if package.is_some() != self.package_query_active {
+            // The new aliases changed what this word completes: start over.
+            self.menu.close();
+            self.start_completion(explicit, effects);
+            self.start_info_query(effects);
+            self.redraw(effects);
+            return;
+        }
+        if let Some(query) = package {
+            self.query_packages(&ctx, query, explicit, effects);
+            self.start_info_query(effects);
+            return;
+        }
         let cwd = self.last_meta.cwd.clone();
         let mut sources = vec![SourceId::Carapace];
         if self.config.plugins_enabled {
@@ -363,10 +538,22 @@ impl Deck {
             self.redraw(effects);
             return;
         }
+        if !is_insertable(candidate) {
+            self.redraw(effects);
+            return;
+        }
         let replacement = quote_for_insert(ctx.in_quotes, &candidate.value, candidate.suffix);
         self.editor.replace_span(ctx.replace_span, &replacement);
         self.on_buffer_changed(effects);
     }
+}
+
+/// Whether accepting `candidate` inserts only text that is safe unquoted.
+///
+/// Package names come from remote catalogs, so one that could change the
+/// command line is never inserted.
+fn is_insertable(candidate: &Candidate) -> bool {
+    candidate.kind != CandidateKind::Package || complete::is_safe_package_name(&candidate.value)
 }
 
 /// Command and subcommands describing the info panel's subject at `ctx`.

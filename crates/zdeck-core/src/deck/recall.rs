@@ -46,6 +46,7 @@ impl Deck {
         self.ghost.clear();
         self.completion_ctx = None;
         self.raw_candidates.clear();
+        self.reset_package_query();
         self.history.stop();
         self.bump_generation(effects);
         let mut state = RecallState::new(

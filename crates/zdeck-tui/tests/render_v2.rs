@@ -503,9 +503,10 @@ fn nerd_font_menu_rows_carry_kind_icons_with_aligned_names() {
         rows: vec![
             row("checkout", CandidateKind::Subcommand, true),
             row("src", CandidateKind::Directory, false),
+            row("ripgrep", CandidateKind::Package, false),
         ],
         selected: Some(0),
-        total_count: 2,
+        total_count: 3,
         scroll_offset: 0,
     };
     let view = deck(DrawerView::Completion { menu, info: None });
@@ -522,7 +523,13 @@ fn nerd_font_menu_rows_carry_kind_icons_with_aligned_names() {
         "{:?}",
         line(&parser, 4)
     );
+    assert!(
+        line(&parser, 5).starts_with("│  \u{f03d7} ripgrep"),
+        "{:?}",
+        line(&parser, 5)
+    );
     assert_eq!(col_of(&parser, 3, "c"), col_of(&parser, 4, "s"));
+    assert_eq!(col_of(&parser, 3, "c"), col_of(&parser, 5, "r"));
 
     // Unicode mode keeps the compact icon-free layout.
     let parser = deck_screen(&view, 50, 8, &Theme::default_ansi());

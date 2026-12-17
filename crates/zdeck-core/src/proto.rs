@@ -800,6 +800,8 @@ pub enum SourceId {
     XRay,
     /// Local command knowledge index (`whatis`/man, local `tldr`, binary provenance).
     CommandKnowledge,
+    /// System package catalogs (`pacman`, Homebrew, APT, and similar).
+    Packages,
 }
 
 /// Semantic kind of a completion candidate.
@@ -831,6 +833,8 @@ pub enum CandidateKind {
     Variable,
     /// General argument value.
     Value,
+    /// Package offered by a system package manager.
+    Package,
 }
 
 impl CandidateKind {
@@ -851,6 +855,7 @@ impl CandidateKind {
             Self::Function => "function",
             Self::Variable => "var",
             Self::Value => "value",
+            Self::Package => "package",
         }
     }
 
@@ -871,6 +876,7 @@ impl CandidateKind {
             Self::Function => "fn",
             Self::Variable => "var",
             Self::Value => "val",
+            Self::Package => "pkg",
         }
     }
 }
@@ -997,6 +1003,71 @@ pub enum HistoryExit {
     Failure,
 }
 
+/// System package manager whose catalog answers a [`PackageQuery`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PackageManager {
+    /// Homebrew (`brew`).
+    Brew,
+    /// Arch Linux `pacman`.
+    Pacman,
+    /// `yay` AUR helper.
+    Yay,
+    /// `paru` AUR helper.
+    Paru,
+    /// Omarchy package helpers (`omarchy pkg`, `omarchy-pkg-*`).
+    OmarchyPkg,
+    /// Debian and Ubuntu APT front ends (`apt`, `apt-get`, `apt-cache`, `nala`).
+    Apt,
+    /// Fedora `dnf` and `dnf5`.
+    Dnf,
+    /// Alpine `apk`.
+    Apk,
+    /// openSUSE `zypper`.
+    Zypper,
+    /// Flatpak applications and runtimes.
+    Flatpak,
+    /// Packages in the user's `nix profile`.
+    NixProfile,
+}
+
+/// Part of a package catalog that fits the command being typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PackageScope {
+    /// Everything the configured repositories offer.
+    Available,
+    /// Everything installed on this machine.
+    Installed,
+    /// Available Homebrew formulae.
+    Formulae,
+    /// Available Homebrew casks.
+    Casks,
+    /// Installed Homebrew formulae.
+    InstalledFormulae,
+    /// Installed Homebrew casks.
+    InstalledCasks,
+    /// Homebrew taps added on this machine.
+    Taps,
+    /// Arch repositories and the AUR together.
+    RepoAndAur,
+    /// The AUR without the Arch repositories.
+    AurOnly,
+}
+
+/// Package search derived from the command line by
+/// [`detect_package_query`](crate::complete::packages::detect_package_query).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PackageQuery {
+    /// Package manager being invoked.
+    pub manager: PackageManager,
+    /// Part of its catalog to search.
+    pub scope: PackageScope,
+    /// Partial package name under the cursor, including a typed repository
+    /// prefix such as `extra/`. Empty when nothing is typed yet.
+    pub query: String,
+    /// Packages named earlier on the same command line.
+    pub already_selected: Vec<String>,
+}
+
 /// Provider query payload issued by the core state machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryKind {
@@ -1075,6 +1146,8 @@ pub enum QueryKind {
         /// Glob patterns extracted from the current command buffer.
         globs: Vec<String>,
     },
+    /// Search a system package catalog for the package word under the cursor.
+    Packages(PackageQuery),
 }
 
 /// Generation-tagged asynchronous provider request.
@@ -1126,6 +1199,13 @@ pub enum QueryData {
     },
     /// Approximate glob expansion previews for the X-Ray info panel.
     Preview(Vec<GlobPreview>),
+    /// Complete answer to a [`QueryKind::Packages`] search.
+    PackageCandidates {
+        /// Matching packages, replacing every earlier package candidate.
+        items: Vec<Candidate>,
+        /// Whether more packages matched than `items` holds.
+        truncated: bool,
+    },
 }
 
 /// One task that can be placed in the editor for review.

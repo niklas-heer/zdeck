@@ -8,6 +8,7 @@
 //!
 //! The engine is pure: it reads only its arguments and `&'static` tables.
 
+pub(crate) mod argv;
 pub mod builtin;
 pub mod complete;
 mod examples;
@@ -16,17 +17,14 @@ pub mod spec;
 pub use complete::{builtin_candidates, builtin_candidates_with_names};
 pub use spec::{CommandSpec, FlagSpec};
 
+use argv::{WRAPPERS, command_start};
+
 use crate::proto::{
     Candidate, CandidateKind, CommandInfoData, CursorContext, CursorPositionKind, InfoView,
 };
 
 /// Maximum number of usage examples shown in the panel.
 pub const MAX_EXAMPLES: usize = 2;
-
-/// Precommand words that run the following word as the real command.
-const WRAPPERS: &[&str] = &[
-    "sudo", "doas", "env", "time", "nohup", "nice", "command", "exec", "builtin", "noglob",
-];
 
 /// Builds an [`InfoView`] from cursor context, selected candidate, and optional provider metadata.
 ///
@@ -176,30 +174,19 @@ fn effective_words(ctx: &CursorContext, selected: Option<&Candidate>) -> Vec<Str
     words
 }
 
-/// Skips precommand wrappers (`sudo`, `env`, ...), their flags, and
-/// `NAME=value` assignments to find the real command word.
+/// Splits `words` at the real command word behind precommand wrappers.
 pub(super) fn command_slice(words: &[String], cursor: usize) -> Option<CommandWords<'_>> {
-    let mut after_wrapper = false;
-    for (index, word) in words.iter().enumerate() {
-        let skip = is_assignment(word)
-            || WRAPPERS.contains(&basename(word))
-            || (after_wrapper && word.starts_with('-'));
-        if skip {
-            after_wrapper = after_wrapper || WRAPPERS.contains(&basename(word));
-            continue;
-        }
-        if word.trim().is_empty() {
-            return None;
-        }
-        let rest = words.get(index.saturating_add(1)..).unwrap_or_default();
-        let cursor_in_rest = cursor.checked_sub(index.saturating_add(1));
-        return Some(CommandWords {
-            name: word.clone(),
-            rest,
-            cursor_in_rest,
-        });
-    }
-    None
+    let index = command_start(words)?.index;
+    let name = words
+        .get(index)
+        .filter(|word| !word.trim().is_empty())?
+        .clone();
+    let after = index.saturating_add(1);
+    Some(CommandWords {
+        name,
+        rest: words.get(after..).unwrap_or_default(),
+        cursor_in_rest: cursor.checked_sub(after),
+    })
 }
 
 /// Walks subcommands and flags along the typed words.
@@ -403,7 +390,7 @@ fn non_empty(text: &str) -> Option<&str> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-pub(super) fn basename(word: &str) -> &str {
+pub(crate) fn basename(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 

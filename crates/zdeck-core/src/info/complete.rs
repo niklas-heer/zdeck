@@ -150,7 +150,10 @@ fn walk_for_context(ctx: &CursorContext, names: &ShellNames) -> Option<PreCursor
 /// Returns the active simple-command words up to the cursor, expanding simple
 /// user aliases at command position while respecting wrappers like `command`
 /// and preventing cycles.
-fn expanded_words(ctx: &CursorContext, names: &ShellNames) -> Option<(Vec<String>, usize)> {
+pub(crate) fn expanded_words(
+    ctx: &CursorContext,
+    names: &ShellNames,
+) -> Option<(Vec<String>, usize)> {
     let mut words: Vec<String> = ctx
         .words
         .iter()

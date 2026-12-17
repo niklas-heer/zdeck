@@ -446,6 +446,7 @@ mod oracle {
             | CursorPositionKind::SubcommandOrArg
             | CursorPositionKind::FlagValue { .. } => &[
                 SourceId::Plugin,
+                SourceId::Packages,
                 SourceId::Carapace,
                 SourceId::Zsh,
                 SourceId::Builtin,
@@ -482,18 +483,19 @@ mod oracle {
     const fn metadata_rank(source: SourceId) -> u8 {
         match source {
             SourceId::Plugin => 0,
-            SourceId::Carapace => 1,
-            SourceId::Zsh => 2,
-            SourceId::Builtin => 3,
-            SourceId::Zoxide => 4,
-            SourceId::PathCommands => 5,
-            SourceId::Filesystem => 6,
-            SourceId::Atuin => 7,
-            SourceId::Git => 8,
-            SourceId::Cobra => 9,
-            SourceId::Files => 10,
-            SourceId::XRay => 11,
-            SourceId::CommandKnowledge => 12,
+            SourceId::Packages => 1,
+            SourceId::Carapace => 2,
+            SourceId::Zsh => 3,
+            SourceId::Builtin => 4,
+            SourceId::Zoxide => 5,
+            SourceId::PathCommands => 6,
+            SourceId::Filesystem => 7,
+            SourceId::Atuin => 8,
+            SourceId::Git => 9,
+            SourceId::Cobra => 10,
+            SourceId::Files => 11,
+            SourceId::XRay => 12,
+            SourceId::CommandKnowledge => 13,
         }
     }
 
@@ -509,13 +511,14 @@ mod oracle {
     const fn dedup_kind(kind: CandidateKind) -> CandidateKind {
         match kind {
             CandidateKind::UserCommand => CandidateKind::Command,
+            CandidateKind::Package => CandidateKind::Value,
             other => other,
         }
     }
 
     const fn kind_specificity(kind: CandidateKind) -> u8 {
         match kind {
-            CandidateKind::UserCommand => 1,
+            CandidateKind::UserCommand | CandidateKind::Package => 1,
             _ => 0,
         }
     }
@@ -1058,13 +1061,20 @@ fn all_display_eq_value_fast_path_matches_reference_oracle_on_1000_candidates() 
         SourceId::Zsh,
         SourceId::Filesystem,
         SourceId::Plugin,
+        SourceId::Packages,
+        SourceId::Zoxide,
     ];
+    // Values repeat every 700 rows, which pairs kinds four apart here:
+    // `Command` with `UserCommand` and `Value` with `Package`.
     let kinds = [
         CandidateKind::Command,
-        CandidateKind::UserCommand,
+        CandidateKind::Value,
         CandidateKind::Subcommand,
         CandidateKind::Flag,
+        CandidateKind::UserCommand,
+        CandidateKind::Package,
         CandidateKind::Alias,
+        CandidateKind::File,
     ];
     for idx in 0..1_000_usize {
         let prefix = prefixes[idx % prefixes.len()];

@@ -162,6 +162,109 @@ pub struct MatchOutcome {
     pub indices: Vec<usize>,
 }
 
+/// ASCII punctuation with its own [`ascii_char_mask`] bit, starting at bit 36.
+const MASK_PUNCTUATION: [u8; 12] = *b"-_.@+/:=~,# ";
+
+/// Bit shared by every other ASCII character in [`ascii_char_mask`].
+const MASK_OTHER_ASCII: u64 = 1 << 63;
+
+/// Returns a bitmask of the ASCII characters present in `text`, ignoring case.
+///
+/// Precompute it per candidate to discard most of a large catalog without
+/// touching the strings: an ASCII candidate can only match `query` when
+/// `ascii_char_mask(query) & !ascii_char_mask(candidate) == 0`. Letters and
+/// digits each own a bit, as does punctuation common in package names.
+/// Non-ASCII characters set no bit, so always run the matcher itself on
+/// candidates that are not ASCII: `cafe` matches `café`.
+///
+/// ```
+/// use zdeck_core::complete::ascii_char_mask;
+///
+/// let query = ascii_char_mask("rg");
+/// assert_eq!(query & !ascii_char_mask("RipGrep"), 0);
+/// assert_ne!(query & !ascii_char_mask("fd-find"), 0);
+/// ```
+#[must_use]
+pub fn ascii_char_mask(text: &str) -> u64 {
+    text.bytes()
+        .filter(u8::is_ascii)
+        .fold(0, |mask, byte| mask | ascii_byte_bit(byte))
+}
+
+/// Bit of one ASCII byte in [`ascii_char_mask`].
+#[inline]
+fn ascii_byte_bit(byte: u8) -> u64 {
+    let index = match byte {
+        b'a'..=b'z' => byte.wrapping_sub(b'a'),
+        b'A'..=b'Z' => byte.wrapping_sub(b'A'),
+        b'0'..=b'9' => byte.wrapping_sub(b'0').wrapping_add(26),
+        _ => {
+            let slot = (36_u8..)
+                .zip(MASK_PUNCTUATION)
+                .find_map(|(bit, known)| (known == byte).then_some(bit));
+            let Some(bit) = slot else {
+                return MASK_OTHER_ASCII;
+            };
+            bit
+        }
+    };
+    1_u64.rotate_left(u32::from(index))
+}
+
+/// Scores many candidates against one query without computing highlight indices.
+///
+/// Class and score equal those of full matching, so a provider can rank a
+/// whole package catalog here and compute highlights only for the rows it
+/// returns. Reusing the matcher keeps the parsed query and scratch memory.
+pub struct ScoreMatcher<'q>(QueryMatcher<'q>);
+
+impl<'q> ScoreMatcher<'q> {
+    /// Prepares a matcher for `query`. An empty query matches everything.
+    #[must_use]
+    pub fn new(query: &'q str) -> Self {
+        Self(QueryMatcher::with_ascii(query, None))
+    }
+
+    /// Returns the match tier and fuzzy score of `candidate`, or `None`.
+    pub fn score(&mut self, candidate: &str) -> Option<(MatchClass, u32)> {
+        self.score_within(candidate, MatchClass::Fuzzy)
+    }
+
+    /// Like [`Self::score`], but returns `None` for matches worse than `worst`.
+    ///
+    /// With any `worst` better than [`MatchClass::Fuzzy`] this skips the fuzzy
+    /// score of candidates that only match fuzzily, which is most of the work.
+    pub fn score_within(
+        &mut self,
+        candidate: &str,
+        worst: MatchClass,
+    ) -> Option<(MatchClass, u32)> {
+        if self.0.query.is_empty() {
+            return (MatchClass::Prefix <= worst).then_some((MatchClass::Prefix, 0));
+        }
+        let tier_only = worst < MatchClass::Fuzzy;
+        let (tier, score) = self.0.match_value(candidate, true, tier_only);
+        let class = tier.or_else(|| score.map(|_| MatchClass::Fuzzy))?;
+        (class <= worst).then(|| (class, u32::from(score.unwrap_or(0))))
+    }
+}
+
+/// Returns the match tier and fuzzy score of `candidate` for `query`, or `None`.
+///
+/// One-shot form of [`ScoreMatcher`]; prefer that type inside a loop.
+///
+/// ```
+/// use zdeck_core::complete::{MatchClass, match_score_only};
+///
+/// let (class, _) = match_score_only("rip", "ripgrep").expect("prefix match");
+/// assert_eq!(class, MatchClass::Prefix);
+/// assert_eq!(match_score_only("zz", "ripgrep"), None);
+/// ```
+#[must_use]
+pub fn match_score_only(query: &str, candidate: &str) -> Option<(MatchClass, u32)> {
+    ScoreMatcher::new(query).score(candidate)
+}
+
 /// Result of matching a candidate's `display` string.
 struct DisplayMatch {
     tier: Option<(MatchClass, Vec<usize>)>,
@@ -354,7 +457,7 @@ impl<'q> QueryMatcher<'q> {
             .tier
             .as_ref()
             .is_none_or(|(class, _)| *class != MatchClass::Exact);
-        let (value_tier_class, value_score) = self.match_value(value, need_value_tier);
+        let (value_tier_class, value_score) = self.match_value(value, need_value_tier, false);
 
         let class = [
             display_match.tier.as_ref().map(|(class, _)| *class),
@@ -464,7 +567,14 @@ impl<'q> QueryMatcher<'q> {
     }
 
     /// Evaluates tier class (never indices) and fuzzy score (never indices) for `value`.
-    fn match_value(&mut self, value: &str, need_tier: bool) -> (Option<MatchClass>, Option<u16>) {
+    ///
+    /// With `tier_only`, a `value` without a tier counts as no match.
+    fn match_value(
+        &mut self,
+        value: &str,
+        need_tier: bool,
+        tier_only: bool,
+    ) -> (Option<MatchClass>, Option<u16>) {
         if self.ascii_query.is_some() && value.is_ascii() {
             let v_bytes = value.as_bytes();
             let q_bytes = self.query.as_bytes();
@@ -500,6 +610,9 @@ impl<'q> QueryMatcher<'q> {
                 } else {
                     None
                 };
+            if tier_only && tier_class.is_none() {
+                return (None, None);
+            }
             let score = self.fuzzy_score_ascii(v_bytes);
             return (tier_class, score);
         }
@@ -509,6 +622,9 @@ impl<'q> QueryMatcher<'q> {
         } else {
             None
         };
+        if tier_only && tier_class.is_none() {
+            return (None, None);
+        }
         let score = self.fuzzy_score(value);
         (tier_class, score)
     }
@@ -1110,5 +1226,89 @@ mod tests {
         assert_eq!(result.class, MatchClass::Exact);
         let len = c.display.chars().count();
         assert!(result.indices.iter().all(|index| *index < len));
+    }
+
+    #[test]
+    fn score_only_agrees_with_full_matching_and_the_mask_prefilter() {
+        let names = [
+            "ripgrep",
+            "ripgrep-all",
+            "RipGrep",
+            "python-requests",
+            "python3-requests-oauthlib",
+            "extra/firefox",
+            "aur/visual-studio-code-bin",
+            "org.mozilla.firefox",
+            "gcc@13",
+            "libstdc++",
+            "lib32-gcc-libs",
+            "g++",
+            "fooBar",
+            "a",
+            "caf\u{e9}",
+            "gr\u{f6}\u{df}er-\u{fc}berall",
+        ];
+        let queries = [
+            "",
+            "r",
+            "rg",
+            "rip",
+            "RIP",
+            "ripgrep",
+            "py-req",
+            "pr",
+            "vsc",
+            "firefox",
+            "extra/f",
+            "gcc@",
+            "c++",
+            "fb",
+            "l3g",
+            "\u{fc}r",
+            "cafe",
+            "caf\u{e9}",
+            "zzz",
+            "a b",
+            "!",
+        ];
+        for query in queries {
+            let mut scorer = ScoreMatcher::new(query);
+            for name in names {
+                let full = outcome(query, name).map(|o| (o.class, u32::from(o.score)));
+                assert_eq!(scorer.score(name), full, "{query:?} on {name:?}");
+                assert_eq!(match_score_only(query, name), full, "{query:?} on {name:?}");
+                for worst in [MatchClass::Prefix, MatchClass::WordBoundary] {
+                    assert_eq!(
+                        scorer.score_within(name, worst),
+                        full.filter(|(class, _)| *class <= worst),
+                        "{query:?} on {name:?} within {worst:?}"
+                    );
+                }
+                if full.is_some() && name.is_ascii() {
+                    assert_eq!(
+                        ascii_char_mask(query) & !ascii_char_mask(name),
+                        0,
+                        "the mask rejects {name:?}, which {query:?} matches"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn char_mask_ignores_case_and_separates_ascii_characters() {
+        assert_eq!(ascii_char_mask(""), 0);
+        assert_eq!(ascii_char_mask("AbC"), ascii_char_mask("cab"));
+        assert_eq!(ascii_char_mask("\u{e9}\u{20ac}"), 0);
+        let distinct = "abcdefghijklmnopqrstuvwxyz0123456789-_.@+/:=~,# !";
+        let mut seen = 0_u64;
+        for ch in distinct.chars() {
+            let bit = ascii_char_mask(&ch.to_string());
+            assert_eq!(bit.count_ones(), 1, "{ch:?}");
+            assert_eq!(seen & bit, 0, "{ch:?} shares a bit");
+            seen |= bit;
+        }
+        // Rare punctuation shares one bit: a weaker filter, never a wrong one.
+        assert_eq!(ascii_char_mask("!"), ascii_char_mask("%"));
     }
 }

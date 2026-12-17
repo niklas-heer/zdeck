@@ -913,6 +913,9 @@ magenta = "#bb9af7"
         }
         assert_eq!(IconMode::Unicode.glyph(Glyph::Prompt), "❯ ");
         assert_eq!(IconMode::Unicode.glyph(Glyph::SelectionBar), "▎");
+        assert_eq!(IconMode::Unicode.glyph(Glyph::Package), "◆");
+        assert_eq!(IconMode::NerdFont.glyph(Glyph::Package), "\u{f03d7}");
+        assert_eq!(IconMode::Ascii.glyph(Glyph::Package), "P");
     }
 
     #[test]

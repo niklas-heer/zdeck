@@ -297,6 +297,10 @@ const fn default_data(kind: &QueryKind) -> QueryData {
             entries: Vec::new(),
             truncated: false,
         },
+        QueryKind::Packages(_) => QueryData::PackageCandidates {
+            items: Vec::new(),
+            truncated: false,
+        },
     }
 }
 

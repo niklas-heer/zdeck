@@ -30,6 +30,8 @@ pub enum Glyph {
     Function,
     /// Flag or option row.
     Flag,
+    /// System package row.
+    Package,
     /// History entry row.
     History,
     /// Theme picker row.
@@ -52,7 +54,7 @@ pub enum Glyph {
 
 impl Glyph {
     /// Every glyph, in declaration order.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Prompt,
         Self::Continuation,
         Self::GitBranch,
@@ -64,6 +66,7 @@ impl Glyph {
         Self::Alias,
         Self::Function,
         Self::Flag,
+        Self::Package,
         Self::History,
         Self::Theme,
         Self::Check,
@@ -122,6 +125,7 @@ const fn unicode(glyph: Glyph) -> &'static str {
         Glyph::Alias => "≈",
         Glyph::Function => "ƒ",
         Glyph::Flag => "-",
+        Glyph::Package => "◆",
         Glyph::History => "↺",
         Glyph::Theme => "◐",
         Glyph::Check => "✓",
@@ -147,6 +151,7 @@ const fn nerd_font(glyph: Glyph) -> &'static str {
         Glyph::Alias => "\u{f0c1}",
         Glyph::Function => "\u{f0295}",
         Glyph::Flag => "\u{f024}",
+        Glyph::Package => "\u{f03d7}",
         Glyph::History => "\u{f1da}",
         Glyph::Theme => "\u{e22b}",
         Glyph::Check => "\u{f00c}",
@@ -172,6 +177,7 @@ const fn ascii(glyph: Glyph) -> &'static str {
         Glyph::Alias => "=",
         Glyph::Function => "f",
         Glyph::Flag => "-",
+        Glyph::Package => "P",
         Glyph::History => "^",
         Glyph::Theme => "%",
         Glyph::Check => "+",

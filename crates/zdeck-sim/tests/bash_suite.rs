@@ -704,6 +704,13 @@ impl Providers {
                 },
             )],
             QueryKind::Preview { .. } => vec![(Micros(0), QueryData::Preview(Vec::new()))],
+            QueryKind::Packages(_) => vec![(
+                Micros(0),
+                QueryData::PackageCandidates {
+                    items: Vec::new(),
+                    truncated: false,
+                },
+            )],
         };
         let generation = request.generation;
         let source = request.source;

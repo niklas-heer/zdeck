@@ -29,6 +29,7 @@ use std::sync::OnceLock;
 use catalog::{CommandSpec, INTENTS};
 use errors::ERRORS;
 use model::{ModelConfig, TrainedModel};
+pub(crate) use text::strip_ansi_and_control;
 
 /// Maximum number of suggestions returned by [`suggest`].
 pub const MAX_SUGGESTIONS: usize = 5;

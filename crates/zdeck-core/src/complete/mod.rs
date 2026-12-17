@@ -18,10 +18,12 @@
 mod lcp;
 mod matching;
 mod merge;
+pub mod packages;
 mod rank;
 
-pub use matching::MatchClass;
-pub(crate) use merge::GroupHasher;
+pub use matching::{MatchClass, ScoreMatcher, ascii_char_mask, match_score_only};
+pub(crate) use merge::{GroupHasher, dedup_kind};
+pub use packages::{detect_package_query, is_safe_package_name, sanitize_package_description};
 
 use crate::proto::{Candidate, CursorPositionKind};
 

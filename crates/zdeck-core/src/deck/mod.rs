@@ -86,6 +86,7 @@ type InfoKey = (Option<String>, Vec<String>);
 
 /// Complete deterministic sans-I/O state machine for `zdeck`.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Deck {
     config: DeckConfig,
     size: Size,
@@ -129,6 +130,14 @@ pub struct Deck {
     last_zsh_complete_gen: Option<Generation>,
     /// External completion query deferred while a `Names` update is in flight.
     deferred_completion: Option<(Generation, bool)>,
+    /// Whether the current completion word is a system package name.
+    package_query_active: bool,
+    /// Whether the package catalog has yet to answer for the current word.
+    package_query_pending: bool,
+    /// Whether the catalog matched more packages than the menu holds.
+    package_results_truncated: bool,
+    /// Generation for which a package catalog query was last dispatched.
+    last_package_query_gen: Option<Generation>,
     overlay_empty_hint: Option<String>,
     /// Raw output of the last foreground command, for the `Alt-O` picker.
     output: OutputCapture,
@@ -197,6 +206,10 @@ impl Deck {
             git_generation: Generation::default(),
             last_zsh_complete_gen: None,
             deferred_completion: None,
+            package_query_active: false,
+            package_query_pending: false,
+            package_results_truncated: false,
+            last_package_query_gen: None,
             overlay_empty_hint: None,
             output,
             hints: ShortcutHints::default(),

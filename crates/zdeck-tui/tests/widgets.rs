@@ -440,6 +440,43 @@ fn info_only_drawer_renders_title_and_examples() {
 }
 
 #[test]
+fn package_rows_show_a_full_or_compact_label() {
+    let model = ViewModel {
+        editor: editor(),
+        drawer: DrawerView::Completion {
+            menu: MenuView {
+                rows: vec![MenuRowView {
+                    display: "ripgrep".to_owned(),
+                    description: Some("Fast search".to_owned()),
+                    group: None,
+                    kind: CandidateKind::Package,
+                    match_indices: Vec::new(),
+                    selected: false,
+                }],
+                selected: None,
+                total_count: 1,
+                scroll_offset: 0,
+            },
+            info: None,
+        },
+        ..ViewModel::default()
+    };
+    let row = |width| {
+        rows(&draw(width, 12, &model))
+            .into_iter()
+            .find(|line| line.contains("ripgrep"))
+            .unwrap()
+    };
+
+    let wide = row(70);
+    assert!(wide.contains("package"), "{wide:?}");
+
+    let narrow = row(40);
+    assert!(narrow.contains("pkg"), "{narrow:?}");
+    assert!(!narrow.contains("package"), "{narrow:?}");
+}
+
+#[test]
 fn menu_renders_semantic_kind_tags_with_responsive_widths() {
     let row_kind = |display: &str, desc: &str, kind: CandidateKind, selected: bool| MenuRowView {
         display: display.to_owned(),
