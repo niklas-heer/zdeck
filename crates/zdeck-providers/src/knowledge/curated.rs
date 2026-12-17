@@ -740,6 +740,226 @@ static CURATED_COMMANDS: &[CuratedCommand] = &[
         ],
     ),
     CuratedCommand::new(
+        "yay",
+        "Pacman wrapper that also installs from the AUR",
+        &[
+            "yay",
+            "yay -S <package>",
+            "yay -Ss <query>",
+            "yay -Rns <package>",
+            "yay -Si <package>",
+            "yay -Qua",
+            "yay -Yc",
+        ],
+    ),
+    CuratedCommand::new(
+        "paru",
+        "Pacman wrapper and AUR helper that reviews PKGBUILDs",
+        &[
+            "paru",
+            "paru -S <package>",
+            "paru -Ss <query>",
+            "paru -Rns <package>",
+            "paru -Gp <package>",
+            "paru -Qua",
+            "paru -c",
+        ],
+    ),
+    CuratedCommand::new(
+        "dnf",
+        "Fedora and RHEL package manager",
+        &[
+            "sudo dnf upgrade",
+            "sudo dnf install <package>",
+            "dnf search <query>",
+            "sudo dnf remove <package>",
+        ],
+    )
+    .aliases(&["dnf5"])
+    .subcommands(&[
+        CuratedSubcommand::new(
+            "install",
+            "Install packages and their dependencies",
+            &[
+                "sudo dnf install <package>",
+                "sudo dnf install ./<file.rpm>",
+            ],
+        ),
+        CuratedSubcommand::new(
+            "remove",
+            "Remove packages and unneeded dependencies",
+            &["sudo dnf remove <package>"],
+        ),
+        CuratedSubcommand::new(
+            "upgrade",
+            "Upgrade installed packages",
+            &["sudo dnf upgrade", "sudo dnf upgrade --refresh"],
+        )
+        .aliases(&["update"]),
+        CuratedSubcommand::new(
+            "search",
+            "Search package names and summaries",
+            &["dnf search <query>"],
+        ),
+        CuratedSubcommand::new("info", "Show package details", &["dnf info <package>"]),
+        CuratedSubcommand::new(
+            "provides",
+            "Find the package that provides a file or command",
+            &["dnf provides '*/bin/<command>'"],
+        ),
+        CuratedSubcommand::new(
+            "history",
+            "Show or undo past transactions",
+            &["dnf history list", "sudo dnf history undo last"],
+        ),
+        CuratedSubcommand::new(
+            "autoremove",
+            "Remove dependencies nothing needs anymore",
+            &["sudo dnf autoremove"],
+        ),
+    ]),
+    CuratedCommand::new(
+        "apk",
+        "Alpine Linux package manager",
+        &[
+            "apk add <package>",
+            "apk add --no-cache <package>",
+            "apk search <query>",
+            "apk del <package>",
+        ],
+    )
+    .subcommands(&[
+        CuratedSubcommand::new(
+            "add",
+            "Install packages",
+            &["apk add <package>", "apk add --no-cache <package>"],
+        ),
+        CuratedSubcommand::new("del", "Remove packages", &["apk del <package>"]),
+        CuratedSubcommand::new("update", "Refresh the repository indexes", &["apk update"]),
+        CuratedSubcommand::new(
+            "upgrade",
+            "Upgrade installed packages",
+            &["apk upgrade", "apk upgrade --available"],
+        ),
+        CuratedSubcommand::new(
+            "search",
+            "Search package names",
+            &["apk search <query>", "apk search -v -d <query>"],
+        ),
+        CuratedSubcommand::new(
+            "info",
+            "List installed packages or show details",
+            &["apk info", "apk info -a <package>"],
+        ),
+    ]),
+    CuratedCommand::new(
+        "zypper",
+        "openSUSE and SUSE package manager",
+        &[
+            "sudo zypper refresh",
+            "sudo zypper install <package>",
+            "zypper search <query>",
+            "sudo zypper dup",
+        ],
+    )
+    .subcommands(&[
+        CuratedSubcommand::new(
+            "refresh",
+            "Refresh the repository metadata",
+            &["sudo zypper refresh"],
+        )
+        .aliases(&["ref"]),
+        CuratedSubcommand::new(
+            "install",
+            "Install packages",
+            &["sudo zypper install <package>"],
+        )
+        .aliases(&["in"]),
+        CuratedSubcommand::new(
+            "remove",
+            "Remove packages",
+            &[
+                "sudo zypper remove <package>",
+                "sudo zypper remove --clean-deps <package>",
+            ],
+        )
+        .aliases(&["rm"]),
+        CuratedSubcommand::new(
+            "update",
+            "Update installed packages",
+            &["sudo zypper update"],
+        )
+        .aliases(&["up"]),
+        CuratedSubcommand::new(
+            "dist-upgrade",
+            "Upgrade the whole distribution",
+            &["sudo zypper dup", "sudo zypper dup --dry-run"],
+        )
+        .aliases(&["dup"]),
+        CuratedSubcommand::new(
+            "search",
+            "Search package names",
+            &["zypper search <query>", "zypper search --installed-only"],
+        )
+        .aliases(&["se"]),
+        CuratedSubcommand::new("info", "Show package details", &["zypper info <package>"])
+            .aliases(&["if"]),
+    ]),
+    CuratedCommand::new(
+        "flatpak",
+        "Install and run sandboxed desktop applications",
+        &[
+            "flatpak install flathub <app-id>",
+            "flatpak run <app-id>",
+            "flatpak update",
+            "flatpak list --app",
+        ],
+    )
+    .subcommands(&[
+        CuratedSubcommand::new(
+            "install",
+            "Install an application or runtime",
+            &[
+                "flatpak install flathub <app-id>",
+                "flatpak install --user flathub <app-id>",
+            ],
+        ),
+        CuratedSubcommand::new(
+            "run",
+            "Run an application",
+            &["flatpak run <app-id>", "flatpak run --command=sh <app-id>"],
+        ),
+        CuratedSubcommand::new(
+            "update",
+            "Update applications and runtimes",
+            &["flatpak update", "flatpak update <app-id>"],
+        ),
+        CuratedSubcommand::new(
+            "uninstall",
+            "Remove applications or unused runtimes",
+            &["flatpak uninstall <app-id>", "flatpak uninstall --unused"],
+        )
+        .aliases(&["remove"]),
+        CuratedSubcommand::new(
+            "search",
+            "Search applications in the configured remotes",
+            &["flatpak search <query>"],
+        ),
+        CuratedSubcommand::new(
+            "list",
+            "List installed applications and runtimes",
+            &["flatpak list --app"],
+        ),
+        CuratedSubcommand::new(
+            "info",
+            "Show details of an installed application",
+            &[
+                "flatpak info <app-id>",
+                "flatpak info --show-permissions <app-id>",
+            ],
+        ),
+    ]),
+    CuratedCommand::new(
         "podman",
         "Daemonless container engine",
         &[

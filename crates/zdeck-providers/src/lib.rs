@@ -9,6 +9,7 @@ pub mod files;
 pub mod fs;
 pub mod git;
 pub mod knowledge;
+pub mod packages;
 pub mod plugin;
 pub mod pool;
 pub mod registry;
