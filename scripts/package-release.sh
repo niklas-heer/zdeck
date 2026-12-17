@@ -28,7 +28,8 @@ if [ -z "$version" ]; then
   exit 1
 fi
 
-binary="$project_dir/target/$target/release/zdeck"
+target_dir="${CARGO_TARGET_DIR:-$project_dir/target}"
+binary="$target_dir/$target/release/zdeck"
 if [ ! -x "$binary" ]; then
   printf 'Release binary is missing or not executable: %s\n' "$binary" >&2
   exit 1
@@ -51,7 +52,10 @@ tar -xzf "$dist_dir/$archive_name.tar.gz" -C "$smoke_dir"
 extracted="$smoke_dir/$archive_name/zdeck"
 "$extracted" --help >/dev/null
 test "$("$extracted" --version)" = "zdeck $version"
-"$extracted" themes | grep -q 'tokyo-night'
-"$extracted" doctor --json | grep -q '"checks"'
+themes_out=$("$extracted" themes)
+printf '%s\n' "$themes_out" | grep -q 'tokyo-night'
+doctor_out=$("$extracted" doctor --json)
+printf '%s\n' "$doctor_out" | grep -q '"healthy":true'
+printf '%s\n' "$doctor_out" | grep -q '"checks"'
 
 printf 'Packaged and verified %s\n' "$dist_dir/$archive_name.tar.gz"

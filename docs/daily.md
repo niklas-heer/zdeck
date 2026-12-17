@@ -74,4 +74,4 @@ Check these conflicts before enabling startup.
 | `exec fish` or `exec nu` | The shell switches before zdeck starts. zdeck hosts only Bash and Zsh. |
 | A manual `zdeck` or `exec zdeck` line | It runs without the checks above. Remove it and use `zdeck daily enable`. |
 
-A Bash login shell on macOS reads `~/.bash_profile`. If that file skips `~/.bashrc`, add `[ -f ~/.bashrc ] && . ~/.bashrc` to it. `zdeck daily status` warns about this.
+A Bash login shell on macOS reads `~/.bash_profile` (or `~/.bash_login` / `~/.profile`). If that file skips `~/.bashrc`, add `[ -f ~/.bashrc ] && . ~/.bashrc` at the **end** of `~/.bash_profile`, after `brew shellenv` and other `PATH` setup so `zdeck` starts with your full environment. `zdeck daily enable`, `zdeck daily status`, and `zdeck doctor` warn when login Bash would skip `~/.bashrc`.

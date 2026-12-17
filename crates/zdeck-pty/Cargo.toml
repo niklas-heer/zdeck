@@ -3,6 +3,7 @@ name = "zdeck-pty"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "Unix PTY host, raw-mode terminal guard, FIFOs, and signal handling for zdeck"

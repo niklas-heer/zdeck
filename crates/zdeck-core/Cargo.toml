@@ -3,6 +3,7 @@ name = "zdeck-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "Sans-I/O state machine, parser, syntax, and completion engine for zdeck"

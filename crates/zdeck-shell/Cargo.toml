@@ -3,6 +3,7 @@ name = "zdeck-shell"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "Headless ZLE Zsh bootstrap, runtime directory, and FIFO frame codec for zdeck"

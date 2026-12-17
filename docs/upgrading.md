@@ -16,7 +16,7 @@ If you use 0.9 or later and have a config file, run `zdeck config backup` first.
 
 For Nix, substitute the name from `nix profile list`. For a system flake, update its zdeck input and rebuild with your usual command.
 
-For an archive, download the file for your platform and `SHA256SUMS` from the [same release](https://github.com/niklas-heer/zdeck/releases). On Linux, run `sha256sum --check --ignore-missing SHA256SUMS` in the download directory and check that your file says `OK`. On macOS, compare `shasum -a 256 FILE` with the line for your download. Extract the verified archive and try its binary with `--version` before replacing your existing copy.
+For an archive, download the file for your platform and `SHA256SUMS` from the [same release](https://github.com/niklas-heer/zdeck/releases). Prebuilt Linux archives require glibc 2.39 or newer. On Linux, run `sha256sum --check --ignore-missing SHA256SUMS` in the download directory and check that your file says `OK`. On macOS, compare `shasum -a 256 FILE` with the line for your download. Extract the verified archive and try its binary with `--version` before replacing your existing copy.
 
 Start a new terminal. Run `zdeck --version`, `zdeck doctor` and `zdeck config check`. If a setting needs an update, `zdeck config migrate` previews the change. Review the [recovery instructions](recovery.md) before adding `--yes`. If you moved the binary, rerun `zdeck daily enable` for each shell where you enabled automatic startup.
 

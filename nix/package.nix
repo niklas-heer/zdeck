@@ -27,7 +27,7 @@ rustPlatform.buildRustPackage {
 
   meta = {
     inherit (cli) description;
-    homepage = workspace.repository;
+    homepage = workspace.homepage;
     license = lib.licenses.mit;
     mainProgram = "zdeck";
     platforms = lib.platforms.unix;

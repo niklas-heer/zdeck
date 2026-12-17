@@ -57,7 +57,7 @@ Zsh runs as a real interactive shell, so your `.zshrc`, aliases, functions, hist
 
 ### Request and response FIFOs
 
-The host and Zsh talk through two first-in, first-out pipes (FIFOs) in a private runtime directory. The directory is named `zdeck-<pid>-<n>` under `$XDG_RUNTIME_DIR`, or `zd-<pid>-<n>` under `/tmp` when that variable is unset. It has mode `0700`. The directory is removed when the session ends.
+The host and Zsh talk through two first-in, first-out pipes (FIFOs) in a private runtime directory. The directory is named `zdeck-<pid>-<n>` under `$XDG_RUNTIME_DIR`, or `zd-<pid>-<n>` under `/tmp` when that variable is unset or unwritable. It has mode `0700`. The directory is removed when the session ends.
 
 | Path | Direction | Purpose |
 | --- | --- | --- |
@@ -81,7 +81,7 @@ The request types are:
 | `Vars` | Check whether named shell variables are `set`, `empty`, or `unset` without sending values. |
 | `Abort` | Leave a secondary `PS2` continuation prompt. |
 
-Before each `end` marker, Zsh sends a shell state snapshot. It holds the prompt sequence number, the working directory, the last exit status, the pipeline statuses, the job count, and the virtual environment name. It also holds a stamp that changes when aliases or functions change.
+Before each `end` marker, Zsh sends a shell state snapshot. It holds the prompt sequence number, the working directory, the last exit status, the pipeline statuses, the job count, and the virtual environment name. It also holds a stamp that changes when aliases, functions, `$PATH`, or editor variables change. If a user `precmd` hook (such as `direnv`) changes the working directory, virtual environment, or stamp afterward, the final hook sends a second `state` frame with the same sequence number before `ready`.
 
 ### Typeahead
 

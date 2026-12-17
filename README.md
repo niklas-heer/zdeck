@@ -284,6 +284,8 @@ These integrations add to the built-in features. The `Alt-C` picker ranks direct
 brew install niklas-heer/tap/zdeck
 ```
 
+The prebuilt Linux release archives require glibc 2.39 or newer (for example Ubuntu 24.04 or Debian 13). On older Linux distributions, build from source with `brew install --HEAD niklas-heer/tap/zdeck` or Cargo.
+
 ### Arch Linux and Omarchy (`[nheer]`)
 
 If you use the [`[nheer]` repository](https://github.com/niklas-heer/arch-repo):
@@ -311,7 +313,7 @@ Use Bash or Zsh and the [pinned Rust toolchain](rust-toolchain.toml).
 
 ```sh
 # Install zdeck into ~/.cargo/bin
-cargo install --path crates/zdeck-cli
+cargo install --locked --path crates/zdeck-cli
 
 # Practice the shortcuts on sample data
 zdeck tour
@@ -371,6 +373,7 @@ See [upgrading and removing zdeck](docs/upgrading.md) for archive verification a
 | `zdeck plugins list [--json]` | List loaded user plugins and any load errors |
 | `zdeck plugins trust [list\|forget <filter\|--all>]` | Inspect or clear persisted `.zdeck/plugins/*.mr` trust decisions |
 | `zdeck plugins iface` | Print the embedded `zdeck.mr` host interface module |
+| `zdeck completions <bash\|zsh\|fish>` | Print shell completion scripts for the `zdeck` CLI |
 | `zdeck version` | Print the installed version |
 
 ## Everyday keys
