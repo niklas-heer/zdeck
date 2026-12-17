@@ -1,6 +1,6 @@
 # Offline completions
 
-zdeck ships with a built-in command catalog for subcommands, flags, and usage examples. It works immediately with no setup and no network access.
+zdeck ships with a built-in command catalog for subcommands, flags, and usage examples. It works immediately with no setup and no network access. It also completes [package names](#package-name-completion) from the lists your package manager already keeps on disk.
 
 Live completion sources such as Zsh, Bash, Carapace, and plugins still take priority when they return results. Built-in specs fill in missing descriptions and make everyday developer tools work immediately on a fresh machine.
 
@@ -15,6 +15,34 @@ When you type a command, zdeck handles four common patterns automatically:
 - **Used-flag filtering.** Non-repeatable flags disappear from the list once you have already passed them on the current line. Repeatable flags such as `uv run --with`, `cmake -D`, and `helm upgrade --set` stay available.
 - **Aliases and wrappers.** Simple shell aliases expand before lookup (for example `alias g=git` or `alias gco='git checkout'`). Precommand wrappers such as `sudo`, `env`, and `time` and leading `KEY=value` assignments are skipped automatically. If you shadow a built-in command with a custom alias, zdeck backs off instead of suggesting mismatched flags.
 
+## Package name completion
+
+Type `brew install rip` or `sudo pacman -S ripgr` and zdeck lists matching packages. You do not need the exact start of the name. `zdec` finds `niklas-heer/tap/zdeck`, and `studio-code` finds `visual-studio-code-bin`. Each row shows the repository or package type, the version if known, and whether the package is installed.
+
+**Everything stays local.** zdeck reads databases and caches on this machine. Where a file is not enough, it asks the package manager for its local list with fixed arguments, such as `pacman -Sl`. It never uses the network and never passes your typed text to a package manager. New packages appear after you refresh the lists yourself, for example with `brew update`, `sudo pacman -Syu` or `sudo apt update`. `yay` and `paru` refresh their own lists of AUR names.
+
+| Package manager | Commands | Packages offered |
+| --- | --- | --- |
+| Homebrew | `brew` | Formulae, casks, installed packages, and taps. Packages from third-party taps appear as `owner/repo/name`. |
+| Arch Linux | `pacman`, `yay`, `paru`, `omarchy pkg` | Repository and installed packages. `yay`, `paru`, and `omarchy pkg aur add` also offer AUR names that `yay` or `paru` has cached. |
+| APT | `apt`, `apt-get`, `apt-cache`, `apt-mark`, `nala` | Available and installed packages |
+| DNF | `dnf`, `dnf5` | Available and installed packages |
+| APK | `apk` | Available and installed packages |
+| Zypper | `zypper` | Available and installed packages |
+| Flatpak | `flatpak` | Applications and runtimes from cached remotes, and installed ones |
+| Nix | `nix profile remove`, `nix profile upgrade` | Packages installed in your profile |
+
+The operation decides what you see:
+
+- Commands that add packages search everything available. Commands that remove or upgrade packages list only what is installed. `brew install --cask` lists only casks.
+- Packages already on the line are left out.
+- Files in the current directory stay out of the list. Start the word with `./` or `/` to complete a local package file instead.
+- zdeck offers no package names when an option selects another root or database, such as `pacman --root`.
+
+The menu shows the best 64 matches. If there are more, `Tab` highlights a row and leaves your text alone, because the list might be missing the package you want. Keep typing to narrow the list.
+
+Package names come from remote repositories. zdeck drops any name that would need shell quoting and strips control characters from descriptions.
+
 ## Priority with live providers
 
 Built-in candidates always carry `SourceId::Builtin`. When a live provider answers for the same token:
@@ -25,7 +53,7 @@ Built-in candidates always carry `SourceId::Builtin`. When a live provider answe
 
 ## Built-in command catalog
 
-The catalog covers 68 top-level commands grouped by workflow.
+The catalog covers 80 top-level commands grouped by workflow.
 
 ### Version control and GitHub
 
@@ -50,6 +78,25 @@ The catalog covers 68 top-level commands grouped by workflow.
 | `bun` | | `run`, `test`, `install`, `add`, `remove`, `update`, `build`, `x`, `init`, `create`, `outdated`, `pm`, `upgrade` |
 | `go` | | `build`, `run`, `test`, `mod`, `get`, `install`, `vet`, `fmt`, `doc`, `env`, `list`, `generate`, `work`, `clean`, `version` |
 | `mise` | | `install`, `use`, `run`, `tasks`, `exec`, `ls`, `upgrade`, `doctor`, `trust` |
+
+### System package managers
+
+Package names for these commands come from [local package lists](#package-name-completion), not from the built-in catalog.
+
+| Command | Aliases | Coverage |
+| --- | --- | --- |
+| `brew` | | `install`, `uninstall`, `upgrade`, `list`, `info`, `search`, `services`, `bundle`, `tap`, `untap` and more |
+| `pacman` | | Operations (`-S`, `-R`, `-Q`, `-U`, `-F`, `-D`, `-T`) and their options |
+| `yay` | | `pacman` options plus AUR selection (`-a`, `-N`), PKGBUILD download (`-G`), and build options |
+| `paru` | | `pacman` options plus AUR selection (`--aur`, `--repo`), PKGBUILD download (`-G`), and build options |
+| `apt` | | `install`, `remove`, `purge`, `update`, `upgrade`, `full-upgrade`, `autoremove`, `search`, `show`, `list`, `policy` and more |
+| `apt-get` | | `install`, `remove`, `purge`, `update`, `upgrade`, `dist-upgrade`, `autoremove`, `build-dep`, `source`, `download` and more |
+| `dnf` | `dnf5` | `install`, `remove`, `upgrade`, `search`, `info`, `list`, `provides`, `repoquery`, `group`, `history` and more |
+| `apk` | | `add`, `del`, `update`, `upgrade`, `fix`, `search`, `info`, `policy`, `list`, `dot`, `cache` |
+| `zypper` | | `install`, `remove`, `update`, `dist-upgrade`, `refresh`, `search`, `info`, `patch`, `repos`, `addrepo` and more |
+| `flatpak` | | `install`, `uninstall`, `update`, `run`, `list`, `search`, `info`, `override`, `remotes`, `remote-add` and more |
+| `nix` | | `profile`, `run`, `shell`, `develop`, `build`, `search`, `flake`, `eval`, `repl`, `fmt`, `log`, `store` |
+| `omarchy` | | `pkg` helpers: `add`, `drop`, `install`, `remove`, `missing`, `present`, `aur` |
 
 ### Build systems and task runners
 

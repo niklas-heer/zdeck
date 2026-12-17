@@ -2,8 +2,8 @@
 //!
 //! Measures end-to-end keystroke latency, completion ranking, syntax
 //! highlighting and command validity, input decoding, PTY scanning, the v0.2
-//! `Ctrl-T` file filter and Up-key recall ranking, and simulation throughput
-//! using the real production crates with no extra benchmark dependencies.
+//! `Ctrl-T` file filter and Up-key recall ranking, package name search, and
+//! simulation throughput using the real production crates with no extra benchmark dependencies.
 
 #![forbid(unsafe_code)]
 
@@ -23,9 +23,11 @@ use zdeck_core::syntax;
 use zdeck_core::term::PtyScanner;
 use zdeck_core::{
     Candidate, CandidateKind, CursorPositionKind, Deck, DeckConfig, Effect, Event, FileEntry,
-    Generation, HistoryEntry, Mode, PresentOp, QueryData, QueryReply, ShellFrame, ShellMeta,
-    ShellNames, Size, SourceId, Suffix, TimerId,
+    Generation, HistoryEntry, Mode, PackageManager, PackageQuery, PackageScope, PresentOp,
+    QueryData, QueryReply, ShellFrame, ShellMeta, ShellNames, Size, SourceId, Suffix, TimerId,
 };
+use zdeck_providers::CancelToken;
+use zdeck_providers::packages::{MAX_PACKAGE_RESULTS, PackageCatalog, PackageKind, PackageRecord};
 use zdeck_sim::scenarios::run_seed;
 use zdeck_tui::Presenter;
 use zdeck_tui::Theme;
@@ -48,6 +50,9 @@ const BUDGET_RECALL_RANK_NS: u64 = 350_000;
 /// p95 budget for one keystroke through `Deck::handle` and the presenter
 /// (measured p95 about 70 µs; was 5 ms).
 const BUDGET_DECK_KEYSTROKE_NS: u64 = 300_000;
+/// p95 budget for one search of 150,000 package names, the size of the Arch
+/// repositories plus the AUR.
+const BUDGET_PACKAGE_SEARCH_150K_NS: u64 = 5_000_000;
 
 #[derive(Debug, Default)]
 struct Args {
@@ -641,6 +646,113 @@ fn bench_recall_rank(scale: usize) -> Result<BenchRecord, String> {
     Ok(record)
 }
 
+/// Number of packages in [`make_package_catalog`].
+const CATALOG_PACKAGES: usize = 150_000;
+
+/// Builds a catalog shaped like the Arch repositories plus the AUR: about
+/// 16,600 repository packages and 133,400 AUR packages, many of them with a
+/// common prefix or suffix.
+fn make_package_catalog() -> PackageCatalog {
+    const REPO_NAMES: &[&str] = &[
+        "ripgrep",
+        "ripgrep-all",
+        "firefox",
+        "neovim",
+        "rsync",
+        "eog",
+    ];
+    const AUR_NAMES: &[&str] = &["visual-studio-code-bin", "ripgrep-git", "google-chrome"];
+    const PREFIXES: &[&str] = &[
+        "", "python-", "", "lib32-", "", "haskell-", "", "ttf-", "perl-", "", "r-", "", "ruby-",
+        "nodejs-", "",
+    ];
+    const WORDS: &[&str] = &[
+        "audio", "video", "editor", "theme", "server", "client", "crypto", "image", "player",
+        "kernel", "driver", "plugin", "parser", "geometry", "desktop", "remote", "stream",
+        "widget", "network", "monitor", "archive", "browser", "compiler", "database", "terminal",
+        "font", "icon", "game", "backup", "cluster", "proxy", "shell", "session", "vector",
+        "matrix",
+    ];
+    const SUFFIXES: &[&str] = &["-git", "", "-bin", "", "-git", "", "", "-data", ""];
+    let word = |index: usize| cycle(WORDS, index, "word");
+    let generated = (0..).map(|index: usize| {
+        let prefix = cycle(PREFIXES, index, "");
+        let suffix = cycle(SUFFIXES, index / 5, "");
+        let (first, second) = (word(index), word(index / 35));
+        format!("{prefix}{first}-{second}{}{suffix}", index / 1_225)
+    });
+    let known = |names: &'static [&'static str]| names.iter().map(|name| (*name).to_owned());
+    let names: Vec<String> = known(REPO_NAMES)
+        .chain(known(AUR_NAMES))
+        .chain(generated)
+        .take(CATALOG_PACKAGES)
+        .collect();
+    let first_aur = REPO_NAMES.len();
+    let first_generated = first_aur.saturating_add(AUR_NAMES.len());
+    let records = names.iter().enumerate().map(|(index, name)| {
+        // Every ninth generated name belongs to a repository, so both kinds
+        // cover the same vocabulary.
+        let in_repo = index < first_aur || (index >= first_generated && index.is_multiple_of(9));
+        if in_repo {
+            PackageRecord {
+                name,
+                repo: "extra",
+                version: "1.2.3-1",
+                ..PackageRecord::default()
+            }
+        } else {
+            PackageRecord {
+                name,
+                repo: "aur",
+                kind: PackageKind::Aur,
+                ..PackageRecord::default()
+            }
+        }
+    });
+    records.collect()
+}
+
+/// Searches the catalog for `texts` in turn, one search per iteration.
+fn bench_package_search(
+    name: &'static str,
+    catalog: &PackageCatalog,
+    texts: &[&str],
+    scale: usize,
+) -> Result<BenchRecord, String> {
+    let queries: Vec<PackageQuery> = texts
+        .iter()
+        .map(|text| PackageQuery {
+            manager: PackageManager::Yay,
+            scope: PackageScope::RepoAndAur,
+            query: (*text).to_owned(),
+            already_selected: Vec::new(),
+        })
+        .collect();
+    let cancel = CancelToken::new();
+    let mut remaining = queries.iter().cycle();
+    let mut empty = 0_usize;
+    let record = measure(
+        name,
+        100usize.saturating_mul(scale),
+        BUDGET_PACKAGE_SEARCH_150K_NS,
+        || {
+            let found = remaining.next().and_then(|query| {
+                catalog
+                    .search(black_box(query), MAX_PACKAGE_RESULTS, &cancel)
+                    .ok()
+            });
+            if found.as_ref().is_none_or(|(items, _)| items.is_empty()) {
+                empty = empty.saturating_add(1);
+            }
+            black_box(found);
+        },
+    );
+    if empty > 0 {
+        return Err(format!("{name} had {empty} searches without a match"));
+    }
+    Ok(record)
+}
+
 fn bench_sim_world(scale: usize) -> BenchRecord {
     let mut seed = 10_000_u64;
     measure(
@@ -688,6 +800,10 @@ fn write_file(path: &PathBuf, content: &str) -> Result<(), String> {
 
 fn run() -> Result<bool, String> {
     let args = parse_args()?;
+    let packages = make_package_catalog();
+    if packages.len() != CATALOG_PACKAGES {
+        return Err(format!("package catalog has {} entries", packages.len()));
+    }
     let benchmarks = vec![
         bench_input_decode(args.scale),
         bench_pty_scan(args.scale),
@@ -700,6 +816,18 @@ fn run() -> Result<bool, String> {
         bench_files_search(args.scale)?,
         bench_syntax_validity(args.scale),
         bench_recall_rank(args.scale)?,
+        bench_package_search(
+            "package_search_150k_narrow",
+            &packages,
+            &["ripgr", "ripgrep"],
+            args.scale,
+        )?,
+        bench_package_search(
+            "package_search_150k_broad",
+            &packages,
+            &["eo", "rs"],
+            args.scale,
+        )?,
         bench_sim_world(args.scale),
     ];
     let all_passed = benchmarks.iter().all(|rec| rec.passed);

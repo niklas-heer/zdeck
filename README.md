@@ -114,6 +114,8 @@ Completions combine Carapace, live Zsh `compadd`, filesystem paths, Zoxide direc
   <img src="docs/assets/screenshot-completion.png" alt="zdeck completion menu grouped by command category next to the contextual info panel for git checkout" width="90%">
 </p>
 
+**Find a package without knowing its exact name.** Type `brew install rip` or `yay -S studio-code` and pick a match. zdeck searches the lists your package manager keeps on disk and never goes online. It works with Homebrew (including third-party taps), Arch and the AUR, APT, DNF, APK, Zypper and Flatpak. It also completes the packages in your Nix profile. See [package name completion](docs/completions.md#package-name-completion).
+
 ### Up-key History Recall mode
 
 Press `Up` to open History Recall right under the prompt (`up_key_mode = "search"`, on by default). Your active match stays pinned at the top of the drawer and live in the editor, paired with exit status (`✓` / `✗ code`), duration, age, and working directory:

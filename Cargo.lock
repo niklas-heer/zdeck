@@ -1006,6 +1006,7 @@ dependencies = [
  "vt100",
  "vte 0.15.0",
  "zdeck-core",
+ "zdeck-providers",
  "zdeck-tui",
 ]
 

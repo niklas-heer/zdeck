@@ -15,6 +15,7 @@ serde_json.workspace = true
 vt100.workspace = true
 vte.workspace = true
 zdeck-core.workspace = true
+zdeck-providers.workspace = true
 zdeck-tui.workspace = true
 
 [lints]

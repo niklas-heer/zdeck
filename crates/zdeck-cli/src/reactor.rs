@@ -39,6 +39,7 @@ use zdeck_providers::fs::{FilesystemProvider, PathCommandsProvider, PathDirector
 use zdeck_providers::git::GitProvider;
 use zdeck_providers::knowledge::shared_path::SharedPath;
 use zdeck_providers::knowledge::{CommandKnowledgeIndex, CommandKnowledgeProvider};
+use zdeck_providers::packages::PackagesProvider;
 use zdeck_providers::plugin::{
     BuiltinPlugins, PluginConfig, PluginHost, PluginProvider, RepoPluginManager, SystemPluginHost,
     TrustStore, UserPluginWatcher,
@@ -533,6 +534,9 @@ fn build_provider_pool(
     ));
     pool.register(Arc::new(
         FileWalkProvider::new().with_shared_path(shared_path.clone()),
+    ));
+    pool.register(Arc::new(
+        PackagesProvider::new().with_shared_path(shared_path.clone()),
     ));
     let cobra = CobraProvider::with_config(CobraConfig {
         mode: file_cfg.cobra_mode(),
