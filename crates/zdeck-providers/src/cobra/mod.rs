@@ -8,14 +8,15 @@
 //! The probe runs `<canonical binary> __complete <args...> <current word>`
 //! with stdin on `/dev/null`, a 300 ms budget, and a 256 KiB output cap. It
 //! inherits zdeck's environment (not variables exported later in the Zsh
-//! session), with colour, paging, prompts, and Cobra active help turned off.
+//! session, except for the live `PATH` of an attached [`SharedPath`]), with
+//! colour, paging, prompts, and Cobra active help turned off.
 
 pub mod cache;
 pub mod detect;
 pub mod parse;
 pub mod trust;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -24,7 +25,9 @@ use zdeck_core::{
     Candidate, CursorContext, QueryData, QueryError, QueryKind, QueryReply, QueryRequest, SourceId,
 };
 
-use crate::pool::run_subprocess_bounded;
+use crate::knowledge::shared_path::{PathSnapshot, SharedPath};
+use crate::pool::BoundedCommand;
+use crate::tool_path::trusted_child_path;
 use crate::{CancelToken, Provider};
 
 use self::cache::{ResponseCache, ResponseKey, VerdictCache, VerdictKey};
@@ -56,7 +59,8 @@ pub struct CobraConfig {
     pub mode: CobraMode,
     /// Directory for the persisted verdicts file; `None` keeps them in memory.
     pub cache_dir: Option<PathBuf>,
-    /// `PATH` used to resolve commands; `None` reads zdeck's `PATH` per query.
+    /// `PATH` used to resolve commands; `None` uses the attached
+    /// [`SharedPath`], or zdeck's `PATH` per query without one.
     pub path: Option<OsString>,
     /// Deadline for one probe.
     pub timeout: Duration,
@@ -78,9 +82,29 @@ impl Default for CobraConfig {
 pub struct CobraProvider {
     mode: CobraMode,
     path: Option<OsString>,
+    shared_path: Option<SharedPath>,
     timeout: Duration,
     verdicts: VerdictCache,
-    responses: Mutex<ResponseCache>,
+    responses: Mutex<PathResponses>,
+}
+
+/// Probe responses recorded under one live `PATH` generation.
+#[derive(Debug, Default)]
+struct PathResponses {
+    generation: u64,
+    cache: ResponseCache,
+}
+
+impl PathResponses {
+    /// Returns the cache for `generation`, emptied if `PATH` moved on since,
+    /// or `None` for a query that a newer generation already overtook.
+    fn for_generation(&mut self, generation: u64) -> Option<&mut ResponseCache> {
+        if generation > self.generation {
+            self.generation = generation;
+            self.cache = ResponseCache::new();
+        }
+        (generation == self.generation).then_some(&mut self.cache)
+    }
 }
 
 impl Default for CobraProvider {
@@ -102,10 +126,22 @@ impl CobraProvider {
         Self {
             mode: config.mode,
             path: config.path,
+            shared_path: None,
             timeout: config.timeout,
             verdicts: VerdictCache::new(config.cache_dir),
-            responses: Mutex::new(ResponseCache::new()),
+            responses: Mutex::new(PathResponses::default()),
         }
+    }
+
+    /// Resolves commands on the live `shared_path` and hands probes that
+    /// `PATH`, so helpers such as `kubectl` auth plugins are found. Cached
+    /// responses are dropped when it changes.
+    ///
+    /// An explicit [`CobraConfig::path`] still decides where commands are found.
+    #[must_use]
+    pub fn with_shared_path(mut self, shared_path: SharedPath) -> Self {
+        self.shared_path = Some(shared_path);
+        self
     }
 
     /// Answers a completion request.
@@ -123,7 +159,9 @@ impl CobraProvider {
         if !explicit || context.word_index == 0 {
             return Ok(Vec::new());
         }
-        let Some(binary) = self.trusted_binary(context, cwd) else {
+        let snapshot = self.shared_path.as_ref().map(SharedPath::snapshot);
+        let generation = snapshot.as_deref().map_or(0, PathSnapshot::generation);
+        let Some(binary) = self.trusted_binary(context, cwd, snapshot.as_deref()) else {
             return Ok(Vec::new());
         };
         if !self.is_cobra(&binary, cancel)? {
@@ -134,7 +172,10 @@ impl CobraProvider {
             argv: probe_args(context),
             cwd: cwd.to_owned(),
         };
-        let hit = self.lock_responses().get(&key, Instant::now());
+        let hit = self
+            .lock_responses()
+            .for_generation(generation)
+            .and_then(|cache| cache.get(&key, Instant::now()));
         if let Some(hit) = hit {
             return Ok(hit);
         }
@@ -142,20 +183,40 @@ impl CobraProvider {
         if !binary.unchanged() {
             return Ok(Vec::new());
         }
-        let candidates = self.probe(&binary, &key, context.word_index, cancel)?;
-        self.lock_responses()
-            .insert(key, candidates.clone(), Instant::now());
+        let child_path = snapshot
+            .as_deref()
+            .map(|snapshot| trusted_child_path(snapshot, Some(Path::new(cwd))));
+        let candidates = self.probe(
+            &binary,
+            &key,
+            child_path.as_deref(),
+            context.word_index,
+            cancel,
+        )?;
+        if let Some(cache) = self.lock_responses().for_generation(generation) {
+            cache.insert(key, candidates.clone(), Instant::now());
+        }
         Ok(candidates)
     }
 
     /// Resolves the command word and runs every trust check on it.
-    fn trusted_binary(&self, context: &CursorContext, cwd: &str) -> Option<TrustedBinary> {
+    fn trusted_binary(
+        &self,
+        context: &CursorContext,
+        cwd: &str,
+        snapshot: Option<&PathSnapshot>,
+    ) -> Option<TrustedBinary> {
         let command = trust::check_command_words(context).ok()?;
         if !self.mode.permits(command) {
             return None;
         }
+        let cwd = Path::new(cwd);
+        let uid = trust::current_uid();
+        if let (None, Some(snapshot)) = (&self.path, snapshot) {
+            return trust::resolve_trusted_in(command, snapshot.dirs(), cwd, uid).ok();
+        }
         let path_var = self.path.clone().or_else(|| std::env::var_os("PATH"))?;
-        trust::resolve_trusted(command, &path_var, Path::new(cwd), trust::current_uid()).ok()
+        trust::resolve_trusted(command, &path_var, cwd, uid).ok()
     }
 
     /// Returns the cached Cobra verdict for `binary`, scanning it on a miss.
@@ -174,25 +235,27 @@ impl CobraProvider {
         &self,
         binary: &TrustedBinary,
         key: &ResponseKey,
+        child_path: Option<&OsStr>,
         word_index: usize,
         cancel: &CancelToken,
     ) -> Result<Vec<Candidate>, QueryError> {
         let args: Vec<&str> = key.argv.iter().map(String::as_str).collect();
-        let stdout = run_subprocess_bounded(
-            &binary.path_str,
+        let stdout = BoundedCommand::new(
+            binary.path.as_os_str(),
             &args,
-            Some(Path::new(&key.cwd)),
-            PROBE_ENV,
             self.timeout,
             MAX_OUTPUT_BYTES,
-            cancel,
-        )?;
+        )
+        .cwd(Some(Path::new(&key.cwd)))
+        .path(child_path)
+        .env(PROBE_ENV)
+        .stdout(cancel)?;
         let text =
             String::from_utf8(stdout).map_err(|err| QueryError::InvalidOutput(err.to_string()))?;
         Ok(parse::parse_cobra_output(&text, word_index)?.candidates)
     }
 
-    fn lock_responses(&self) -> std::sync::MutexGuard<'_, ResponseCache> {
+    fn lock_responses(&self) -> std::sync::MutexGuard<'_, PathResponses> {
         self.responses
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

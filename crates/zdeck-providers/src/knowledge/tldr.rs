@@ -8,12 +8,12 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::env;
-use std::fs::OpenOptions;
-use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
+use super::read_regular_file;
 use super::whatis::sanitize_summary;
 
 /// Maximum bytes read from a single `tldr` markdown file.
@@ -68,8 +68,19 @@ pub(crate) struct TldrLookup {
 #[derive(Debug)]
 pub struct TldrStore {
     roots: Vec<PathBuf>,
-    cache: Mutex<HashMap<String, Option<ParsedTldrPage>>>,
+    cache: Mutex<PageCache>,
 }
+
+/// Parsed pages, and pages known to be missing, for one state of the roots.
+#[derive(Debug, Default)]
+struct PageCache {
+    stamp: RootsStamp,
+    pages: HashMap<String, Option<ParsedTldrPage>>,
+}
+
+/// Modification times of every root and its platform directories. They change
+/// when a client creates or updates its cache.
+type RootsStamp = Vec<Option<SystemTime>>;
 
 impl TldrStore {
     /// Discovers standard local `tldr` and `tealdeer` page cache directories.
@@ -83,7 +94,7 @@ impl TldrStore {
     pub fn with_roots(roots: Vec<PathBuf>) -> Self {
         Self {
             roots,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(PageCache::default()),
         }
     }
 
@@ -137,8 +148,9 @@ impl TldrStore {
         }
         keys.push((command.to_owned(), subcommands.is_empty()));
 
+        let stamp = self.roots_stamp();
         for (key, exact_scope) in keys {
-            if let Some(page) = self.lookup_stem(&key) {
+            if let Some(page) = self.lookup_stem(&key, &stamp) {
                 let (examples, matched_subcommand) =
                     rank_parsed_examples(&page.examples, subcommands, flag, max_examples);
                 return Some(TldrLookup {
@@ -152,13 +164,33 @@ impl TldrStore {
         None
     }
 
-    fn lookup_stem(&self, stem: &str) -> Option<ParsedTldrPage> {
+    /// Stamps every root. Roots that do not exist cost a single `stat`.
+    fn roots_stamp(&self) -> RootsStamp {
+        let mtime = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified()).ok();
+        let mut stamp = Vec::with_capacity(self.roots.len());
+        for root in &self.roots {
+            let root_mtime = mtime(root);
+            stamp.push(root_mtime);
+            if root_mtime.is_some() {
+                stamp.extend(platform_dirs().iter().map(|dir| mtime(&root.join(dir))));
+            }
+        }
+        stamp
+    }
+
+    /// Returns the page called `stem`, remembering it (or its absence) until
+    /// the roots no longer match `stamp`, for example after `tldr --update`.
+    fn lookup_stem(&self, stem: &str, stamp: &RootsStamp) -> Option<ParsedTldrPage> {
         {
-            let guard = self
+            let mut guard = self
                 .cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(cached) = guard.get(stem) {
+            if guard.stamp != *stamp {
+                guard.stamp.clone_from(stamp);
+                guard.pages.clear();
+            }
+            if let Some(cached) = guard.pages.get(stem) {
                 return cached.clone();
             }
         }
@@ -167,10 +199,13 @@ impl TldrStore {
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.len() >= MAX_CACHED_PAGES {
-            guard.clear();
+        if guard.stamp == *stamp {
+            if guard.pages.len() >= MAX_CACHED_PAGES {
+                guard.pages.clear();
+            }
+            guard.pages.insert(stem.to_owned(), parsed.clone());
         }
-        guard.insert(stem.to_owned(), parsed.clone());
+        drop(guard);
         parsed
     }
 
@@ -183,7 +218,7 @@ impl TldrStore {
             }
             for platform in platforms {
                 let candidate = root.join(platform).join(&filename);
-                if let Some(src) = read_page_file(&candidate)
+                if let Some(src) = read_regular_file(&candidate, MAX_PAGE_BYTES)
                     && let Some(page) = parse_tldr_full(&src)
                 {
                     return Some(page);
@@ -522,84 +557,115 @@ const fn platform_dirs() -> &'static [&'static str] {
 }
 
 fn discover_tldr_roots(home: Option<&Path>) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(dir) = env::var_os("TEALDEER_CACHE_DIR").filter(|v| !v.is_empty()) {
-        roots.push(PathBuf::from(dir).join("tldr-pages").join("pages"));
+    let dir_var = |name: &str| {
+        env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let home = home.map(Path::to_path_buf).or_else(|| dir_var("HOME"));
+    tldr_roots(&TldrEnv {
+        tealdeer_cache: dir_var("TEALDEER_CACHE_DIR"),
+        xdg_cache: dir_var("XDG_CACHE_HOME"),
+        xdg_data: dir_var("XDG_DATA_HOME"),
+        home,
+    })
+}
+
+/// Base directories that decide where `tldr` clients keep their pages.
+#[derive(Debug, Default)]
+struct TldrEnv {
+    tealdeer_cache: Option<PathBuf>,
+    xdg_cache: Option<PathBuf>,
+    xdg_data: Option<PathBuf>,
+    home: Option<PathBuf>,
+}
+
+/// Lists candidate page roots in priority order, without duplicates.
+///
+/// Current clients store English pages in `pages.en`, older ones in `pages`.
+/// The newer layout goes first, because an update may leave the old one behind.
+fn tldr_roots(env: &TldrEnv) -> Vec<PathBuf> {
+    /// Page directories below a tealdeer cache directory.
+    const TEALDEER: &[&str] = &["tldr-pages/pages.en", "tldr-pages/pages"];
+    /// Page directories below a `tlrc` or generic `tldr` cache directory.
+    const PLAIN: &[&str] = &["pages.en", "pages"];
+
+    let mut bases: Vec<(PathBuf, &[&str])> = Vec::new();
+    if let Some(dir) = &env.tealdeer_cache {
+        bases.push((dir.clone(), TEALDEER));
     }
-    if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        let base = PathBuf::from(xdg);
-        roots.push(base.join("tealdeer").join("tldr-pages").join("pages"));
-        roots.push(base.join("tldr").join("pages"));
-        roots.push(base.join("tldr").join("cache").join("pages"));
+    if let Some(xdg) = &env.xdg_cache {
+        bases.push((xdg.join("tealdeer"), TEALDEER));
+        bases.push((xdg.join("tlrc"), PLAIN));
+        bases.push((xdg.join("tldr"), PLAIN));
+        bases.push((xdg.join("tldr/cache"), PLAIN));
     }
-    if let Some(xdg_data) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        roots.push(PathBuf::from(xdg_data).join("tldr").join("pages"));
+    if let Some(xdg_data) = &env.xdg_data {
+        bases.push((xdg_data.join("tldr"), PLAIN));
     }
-    let home_buf = home
-        .map(Path::to_path_buf)
-        .or_else(|| env::var_os("HOME").map(PathBuf::from));
-    if let Some(home_dir) = home_buf {
-        roots.push(
-            home_dir
-                .join(".cache")
-                .join("tealdeer")
-                .join("tldr-pages")
-                .join("pages"),
-        );
-        roots.push(
-            home_dir
-                .join("Library")
-                .join("Caches")
-                .join("tealdeer")
-                .join("tldr-pages")
-                .join("pages"),
-        );
-        roots.push(home_dir.join(".cache").join("tldr").join("pages"));
-        roots.push(home_dir.join(".tldr").join("cache").join("pages"));
-        roots.push(
-            home_dir
-                .join(".local")
-                .join("share")
-                .join("tldr")
-                .join("pages"),
-        );
+    if let Some(home) = &env.home {
+        bases.push((home.join(".cache/tealdeer"), TEALDEER));
+        bases.push((home.join("Library/Caches/tealdeer"), TEALDEER));
+        bases.push((home.join("Library/Application Support/tealdeer"), TEALDEER));
+        bases.push((home.join(".cache/tlrc"), PLAIN));
+        bases.push((home.join("Library/Caches/tlrc"), PLAIN));
+        bases.push((home.join(".cache/tldr"), PLAIN));
+        bases.push((home.join(".tldr/cache"), PLAIN));
+        bases.push((home.join(".local/share/tldr"), PLAIN));
     }
-    // Deduplicate while preserving priority order.
-    let mut unique = Vec::with_capacity(roots.len());
-    for root in roots {
-        if !unique.contains(&root) {
-            unique.push(root);
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for (base, layouts) in bases {
+        for layout in layouts {
+            let root = base.join(layout);
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
         }
     }
-    unique
+    roots
 }
 
-fn read_page_file(path: &Path) -> Option<String> {
-    let mut opts = OpenOptions::new();
-    opts.read(true).custom_flags(o_nofollow_flag());
-    let file = opts.open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > u64::try_from(MAX_PAGE_BYTES).unwrap_or(u64::MAX) {
-        return None;
-    }
-    let mut out = String::new();
-    file.take(u64::try_from(MAX_PAGE_BYTES).unwrap_or(u64::MAX))
-        .read_to_string(&mut out)
-        .ok()?;
-    Some(out)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-const fn o_nofollow_flag() -> i32 {
-    #[cfg(target_os = "linux")]
-    {
-        0x20000
-    }
-    #[cfg(target_os = "macos")]
-    {
-        0x0100
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        0
+    #[test]
+    fn roots_cover_modern_and_legacy_layouts_of_every_client() {
+        let roots = tldr_roots(&TldrEnv {
+            tealdeer_cache: Some("/td".into()),
+            xdg_cache: Some("/xdg".into()),
+            xdg_data: None,
+            home: Some("/h".into()),
+        });
+        for expected in [
+            "/td/tldr-pages/pages.en",
+            "/td/tldr-pages/pages",
+            "/xdg/tealdeer/tldr-pages/pages.en",
+            "/xdg/tealdeer/tldr-pages/pages",
+            "/xdg/tlrc/pages.en",
+            "/xdg/tlrc/pages",
+            "/h/.cache/tealdeer/tldr-pages/pages.en",
+            "/h/Library/Caches/tealdeer/tldr-pages/pages.en",
+            "/h/Library/Caches/tealdeer/tldr-pages/pages",
+            "/h/Library/Application Support/tealdeer/tldr-pages/pages.en",
+            "/h/Library/Application Support/tealdeer/tldr-pages/pages",
+            "/h/.cache/tlrc/pages.en",
+            "/h/.cache/tlrc/pages",
+            "/h/Library/Caches/tlrc/pages.en",
+            "/h/Library/Caches/tlrc/pages",
+            "/h/.cache/tldr/pages",
+            "/h/.tldr/cache/pages",
+            "/h/.local/share/tldr/pages",
+        ] {
+            assert!(roots.contains(&PathBuf::from(expected)), "{expected}");
+        }
+        // `XDG_CACHE_HOME=~/.cache` must not list a root twice.
+        let same = tldr_roots(&TldrEnv {
+            xdg_cache: Some("/h/.cache".into()),
+            home: Some("/h".into()),
+            ..TldrEnv::default()
+        });
+        let unique: std::collections::HashSet<_> = same.iter().collect();
+        assert_eq!(unique.len(), same.len());
     }
 }

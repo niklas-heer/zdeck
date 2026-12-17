@@ -20,8 +20,9 @@
 //! several replies (the file walk streams batches). Each one passes the same
 //! staleness check under the pool lock before it is sent.
 //!
-//! Subprocess-backed providers should use [`run_subprocess_bounded`] so a
-//! cancelled query also kills and reaps its child process group.
+//! Subprocess-backed providers should use [`run_subprocess_bounded`], or
+//! [`BoundedCommand`] when they set the child's `PATH`, so a cancelled query
+//! also kills and reaps its child process group.
 
 mod subprocess;
 
@@ -34,7 +35,7 @@ use std::thread::{self, JoinHandle};
 use zdeck_core::{Generation, QueryError, QueryReply, QueryRequest, SourceId};
 
 pub use subprocess::{
-    SubprocessOutput, run_subprocess_bounded, run_subprocess_bounded_with_status,
+    BoundedCommand, SubprocessOutput, run_subprocess_bounded, run_subprocess_bounded_with_status,
 };
 
 use crate::{CancelToken, Provider};

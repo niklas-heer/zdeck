@@ -6,7 +6,8 @@
 //!
 //! 1. Inside a Git worktree it lists tracked and untracked, non-ignored files
 //!    with `git ls-files -co --exclude-standard -z`, so `.gitignore` is
-//!    honored. Parent directories are derived from the file paths.
+//!    honored. Parent directories are derived from the file paths. A
+//!    repository's own `core.fsmonitor` command never runs.
 //! 2. Everywhere else, or when `git` is missing or fails, a breadth-first
 //!    `read_dir` walk runs. It never follows symlinks to directories and skips
 //!    dot-directories and well-known build or dependency directories.
@@ -22,7 +23,9 @@ use std::time::{Duration, Instant};
 
 use zdeck_core::{FileEntry, QueryData, QueryError, QueryKind, QueryReply, QueryRequest, SourceId};
 
-use crate::pool::run_subprocess_bounded_with_status;
+use crate::knowledge::shared_path::SharedPath;
+use crate::pool::BoundedCommand;
+use crate::tool_path::ToolLocator;
 use crate::{CancelToken, Provider};
 
 /// Deepest directory level listed below the root (its children are level 1).
@@ -55,22 +58,34 @@ const NOISY_DIRS: &[&str] = &["node_modules", "target", "__pycache__", "dist", "
 /// Provider walking the file tree below a root directory.
 #[derive(Debug, Clone)]
 pub struct FileWalkProvider {
-    git: Option<String>,
+    git: Option<ToolLocator>,
 }
 
 impl FileWalkProvider {
     /// Creates a file walk provider that uses `git` from `PATH` inside worktrees.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            git: Some("git".to_owned()),
+            git: Some(ToolLocator::new("git")),
         }
     }
 
     /// Overrides the `git` executable used inside worktrees.
     #[must_use]
     pub fn with_git_binary(mut self, git: impl Into<String>) -> Self {
-        self.git = Some(git.into());
+        self.git
+            .get_or_insert_with(|| ToolLocator::new("git"))
+            .inject(git.into());
+        self
+    }
+
+    /// Runs the first trusted `git` on the live `shared_path`, never one from
+    /// the walked worktree, unless [`Self::with_git_binary`] set another.
+    #[must_use]
+    pub fn with_shared_path(mut self, shared_path: SharedPath) -> Self {
+        if let Some(git) = &mut self.git {
+            git.attach(shared_path);
+        }
         self
     }
 
@@ -130,7 +145,7 @@ impl FileWalkProvider {
         root: &Path,
         cancel: &CancelToken,
     ) -> Result<Option<Vec<u8>>, QueryError> {
-        let Some(git) = self.git.as_deref() else {
+        let Some(locator) = &self.git else {
             return Ok(None);
         };
         if !inside_git_worktree(root) {
@@ -139,23 +154,24 @@ impl FileWalkProvider {
         let Some(root_str) = root.to_str() else {
             return Ok(None);
         };
+        let Some(git) = locator.locate(Some(root_str)) else {
+            return Ok(None);
+        };
         let args = [
             "-C",
             root_str,
+            "-c",
+            "core.fsmonitor=false",
             "ls-files",
             "-co",
             "--exclude-standard",
             "-z",
         ];
-        match run_subprocess_bounded_with_status(
-            git,
-            &args,
-            None,
-            &[],
-            GIT_TIMEOUT,
-            MAX_PATH_BYTES,
-            cancel,
-        ) {
+        let listed =
+            BoundedCommand::new(git.program.as_os_str(), &args, GIT_TIMEOUT, MAX_PATH_BYTES)
+                .path(git.child_path())
+                .output(cancel);
+        match listed {
             Ok(output) if output.status.success() => Ok(Some(output.stdout)),
             Err(QueryError::Cancelled) => Err(QueryError::Cancelled),
             Ok(_) | Err(_) => Ok(None),
@@ -444,4 +460,51 @@ fn walk_dirs(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    use super::*;
+
+    #[test]
+    fn git_listing_never_runs_the_repository_fsmonitor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+                .is_ok_and(|output| output.status.success())
+        };
+        if !git(&["init", "-q"]) {
+            return;
+        }
+        fs::write(root.join("tracked"), "x").unwrap();
+        assert!(git(&["add", "tracked"]));
+        let marker = root.join("marker");
+        let hook = root.join("hook.sh");
+        fs::write(
+            &hook,
+            format!("#!/bin/sh\ntouch '{}'\nprintf '/\\0'\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(git(&["config", "core.fsmonitor", hook.to_str().unwrap()]));
+        // Without the override this listing does run the hook.
+        assert!(git(&["ls-files", "-co", "--exclude-standard"]));
+        assert!(marker.exists(), "the hook must be live for this test");
+        fs::remove_file(&marker).unwrap();
+
+        let listing = FileWalkProvider::new()
+            .git_listing(&root, &CancelToken::new())
+            .unwrap()
+            .unwrap();
+        assert!(listing.starts_with(b"hook.sh\0"), "{listing:?}");
+        assert!(!marker.exists(), "core.fsmonitor ran during the walk");
+    }
 }

@@ -2,15 +2,16 @@
 //!
 //! Both providers read directories directly without spawning processes. Entry
 //! reads are capped per directory and check cancellation while they run.
+//! [`PathDirectoryScanner`] reports when the live `PATH` gained or lost commands.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, TryLockError};
+use std::time::{Duration, Instant};
 
 use zdeck_core::{
     Candidate, CandidateKind, CursorContext, CursorPositionKind, QueryData, QueryError, QueryKind,
@@ -18,7 +19,7 @@ use zdeck_core::{
 };
 
 use crate::knowledge::CommandKnowledgeIndex;
-use crate::knowledge::shared_path::SharedPath;
+use crate::knowledge::shared_path::{PathSnapshot, SharedPath};
 use crate::{CancelToken, Provider};
 
 /// Safety ceiling on raw directory entries scanned per directory.
@@ -46,9 +47,35 @@ const PATH_DIR_CACHE_TTL: Duration = Duration::from_secs(2);
 /// Maximum number of large `PATH` directories retained in the cache.
 const MAX_CACHED_PATH_DIRS: usize = 64;
 
+/// Rescans tried by one refresh while the live `PATH` keeps changing.
+const MAX_RESCANS: usize = 3;
+
+/// Identity and modification time of a directory.
+///
+/// The inode matters for `PATH` entries that are symlinks to immutable
+/// directories: a Nix profile switch changes the target, not the timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirStamp {
+    dev: u64,
+    ino: u64,
+    mtime: (i64, i64),
+}
+
+impl DirStamp {
+    /// Stamps `dir`, or returns `None` if it cannot be read.
+    fn of(dir: &Path) -> Option<Self> {
+        let meta = fs::metadata(dir).ok()?;
+        Some(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CachedPathDir {
-    mtime: Option<SystemTime>,
+    stamp: Option<DirStamp>,
     scanned_at: Instant,
     executables: Arc<[String]>,
 }
@@ -445,19 +472,19 @@ impl PathCommandsProvider {
         self.dir_cache.get_or_init(|| RwLock::new(HashMap::new()))
     }
 
-    fn cached_executables(&self, dir: &Path, mtime: Option<SystemTime>) -> Option<Arc<[String]>> {
+    fn cached_executables(&self, dir: &Path, stamp: Option<DirStamp>) -> Option<Arc<[String]>> {
         self.cache()
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(dir)
-            .filter(|entry| entry.mtime == mtime && entry.scanned_at.elapsed() < PATH_DIR_CACHE_TTL)
+            .filter(|entry| entry.stamp == stamp && entry.scanned_at.elapsed() < PATH_DIR_CACHE_TTL)
             .map(|entry| Arc::clone(&entry.executables))
     }
 
     fn store_cached_executables(
         &self,
         dir: &Path,
-        mtime: Option<SystemTime>,
+        stamp: Option<DirStamp>,
         executables: Vec<String>,
     ) {
         let mut guard = self
@@ -470,7 +497,7 @@ impl PathCommandsProvider {
         guard.insert(
             dir.to_path_buf(),
             CachedPathDir {
-                mtime,
+                stamp,
                 scanned_at: Instant::now(),
                 executables: executables.into(),
             },
@@ -490,9 +517,9 @@ impl PathCommandsProvider {
         entries: &mut BTreeMap<String, CandidateKind>,
     ) -> Result<(), QueryError> {
         let show_hidden = query.starts_with('.');
-        let dir_mtime = fs::metadata(dir).ok().and_then(|meta| meta.modified().ok());
+        let dir_stamp = DirStamp::of(dir);
 
-        if let Some(cached) = self.cached_executables(dir, dir_mtime) {
+        if let Some(cached) = self.cached_executables(dir, dir_stamp) {
             for name in cached.iter() {
                 if cancel.is_cancelled() {
                     return Err(QueryError::Cancelled);
@@ -540,7 +567,7 @@ impl PathCommandsProvider {
                 }
             }
             all_executables.sort();
-            self.store_cached_executables(dir, dir_mtime, all_executables);
+            self.store_cached_executables(dir, dir_stamp, all_executables);
             return Ok(());
         }
 
@@ -560,6 +587,107 @@ impl PathCommandsProvider {
         }
         Ok(())
     }
+}
+
+/// Detects executables added to or removed from the live `PATH`.
+///
+/// Call [`Self::refresh_if_changed`] off the UI thread, for example at every
+/// prompt. It costs one `stat` per directory while nothing changes.
+#[derive(Debug)]
+pub struct PathDirectoryScanner {
+    shared_path: SharedPath,
+    knowledge: Arc<CommandKnowledgeIndex>,
+    /// What the last completed scan saw. Held while scanning, so concurrent
+    /// calls collapse into one scan.
+    last: Mutex<Option<ScanStamp>>,
+}
+
+/// State of the live `PATH` right before a scan.
+#[derive(Debug, PartialEq, Eq)]
+struct ScanStamp {
+    generation: u64,
+    dirs: Vec<Option<DirStamp>>,
+}
+
+impl ScanStamp {
+    fn of(path: &PathSnapshot) -> Self {
+        Self {
+            generation: path.generation(),
+            dirs: path.dirs().iter().map(|dir| DirStamp::of(dir)).collect(),
+        }
+    }
+}
+
+impl PathDirectoryScanner {
+    /// Creates a scanner over `shared_path` that keeps `knowledge` current.
+    #[must_use]
+    pub const fn new(shared_path: SharedPath, knowledge: Arc<CommandKnowledgeIndex>) -> Self {
+        Self {
+            shared_path,
+            knowledge,
+            last: Mutex::new(None),
+        }
+    }
+
+    /// Returns every command name on the live `PATH`, sorted and without
+    /// duplicates, if anything changed since the last scan.
+    ///
+    /// A change is a new [`SharedPath`] generation or a directory that was
+    /// modified, replaced, created, or removed. It also drops the cached
+    /// provenance in the [`CommandKnowledgeIndex`]. The first call always scans.
+    ///
+    /// Returns `None` when nothing changed, when another thread is already
+    /// scanning, or when `cancel` fired; a cancelled scan is repeated next time.
+    pub fn refresh_if_changed(&self, cancel: &CancelToken) -> Option<Vec<String>> {
+        let mut last = match self.last.try_lock() {
+            Ok(last) => last,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        for _ in 0..MAX_RESCANS {
+            let path = self.shared_path.snapshot();
+            // Stamped before reading, so a change during the scan is seen next time.
+            let stamp = ScanStamp::of(&path);
+            if last.as_ref() == Some(&stamp) {
+                return None;
+            }
+            let commands = scan_commands(path.dirs(), cancel)?;
+            // Names of a `PATH` the shell already replaced would be wrong, and
+            // the caller that reported the new one may have been turned away.
+            if self.shared_path.generation() != stamp.generation {
+                continue;
+            }
+            *last = Some(stamp);
+            drop(last);
+            self.knowledge.invalidate_path_contents();
+            return Some(commands);
+        }
+        None
+    }
+}
+
+/// Lists executable file names in the absolute directories of `dirs`.
+///
+/// Returns `None` if `cancel` fired.
+fn scan_commands(dirs: &[PathBuf], cancel: &CancelToken) -> Option<Vec<String>> {
+    let mut names = BTreeSet::new();
+    for dir in dirs.iter().filter(|dir| dir.is_absolute()) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.take(MAX_SCAN_ENTRIES_PER_DIR).flatten() {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !names.contains(&name) && is_executable_file(&entry.path()) {
+                names.insert(name);
+            }
+        }
+    }
+    (!cancel.is_cancelled()).then(|| names.into_iter().collect())
 }
 
 /// Follows symlinks. A broken symlink has no target metadata and is reported as a file.

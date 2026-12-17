@@ -79,6 +79,7 @@ impl H {
         };
         h.meta("/home/me");
         h.cycle(0, "1000.000000");
+        h.feed(Event::Shell(ShellFrame::Names(ShellNames::default())));
         h
     }
 

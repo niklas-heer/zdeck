@@ -123,7 +123,13 @@ enum Phase {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Out {
     Pty(Vec<u8>),
-    Frame(ShellFrame),
+    Frame(Box<ShellFrame>),
+}
+
+impl Out {
+    fn frame(frame: ShellFrame) -> Self {
+        Self::Frame(Box::new(frame))
+    }
 }
 
 /// One step of a foreground command program.
@@ -243,11 +249,11 @@ impl FakeBash {
             self.epoch(now)
         )));
         if self.seq.is_multiple_of(2) {
-            out.push(Out::Frame(self.state_frame()));
+            out.push(Out::frame(self.state_frame()));
             out.push(end);
         } else {
             out.push(end);
-            out.push(Out::Frame(self.state_frame()));
+            out.push(Out::frame(self.state_frame()));
         }
         out.push(Out::Pty(self.ready_marker()));
         if !self.typeahead.is_empty() {
@@ -381,7 +387,7 @@ impl FakeBash {
                 } else {
                     Vec::new()
                 };
-                out.push(Out::Frame(ShellFrame::Sync { typeahead }));
+                out.push(Out::frame(ShellFrame::Sync { typeahead }));
                 self.redraw(out);
             }
             ShellRequest::Submit { text } => self.submit(&text, now, out),
@@ -390,11 +396,11 @@ impl FakeBash {
                 buffer,
                 cursor,
             } => {
-                out.push(Out::Frame(Self::candidates(generation, &buffer, cursor)));
+                out.push(Out::frame(Self::candidates(generation, &buffer, cursor)));
                 self.redraw(out);
             }
             ShellRequest::Names => {
-                out.push(Out::Frame(ShellFrame::Names(bash_names())));
+                out.push(Out::frame(ShellFrame::Names(bash_names())));
                 self.redraw(out);
             }
             ShellRequest::History { limit } => {
@@ -403,12 +409,12 @@ impl FakeBash {
                     .take(limit)
                     .map(|s| (*s).to_owned())
                     .collect();
-                out.push(Out::Frame(ShellFrame::History(lines)));
+                out.push(Out::frame(ShellFrame::History(lines)));
                 self.redraw(out);
             }
             ShellRequest::Abort => self.frame_aborts += 1,
             ShellRequest::Vars { generation, .. } => {
-                out.push(Out::Frame(ShellFrame::Vars {
+                out.push(Out::frame(ShellFrame::Vars {
                     generation,
                     states: Vec::new(),
                 }));
@@ -576,6 +582,9 @@ fn bash_names() -> ShellNames {
         alias_values: BTreeMap::from([(String::from("ll"), String::from("ls -la"))]),
         commands: owned(&["git", "grep", "ls", "less", "vim", "sleep", "cat"]),
         path: None,
+        visual: None,
+        editor: None,
+        manpath: None,
     }
 }
 
@@ -1091,7 +1100,7 @@ impl BashWorld {
                         self.schedule(Channel::Pty, Event::Pty(chunk), Micros(0));
                     }
                 }
-                Out::Frame(frame) => self.schedule(Channel::Fifo, Event::Shell(frame), Micros(0)),
+                Out::Frame(frame) => self.schedule(Channel::Fifo, Event::Shell(*frame), Micros(0)),
             }
         }
     }
@@ -1890,6 +1899,8 @@ fn event_kind(event: &Event) -> &'static str {
         Event::Signal(_) => "Signal",
         Event::PtyClosed { .. } => "PtyClosed",
         Event::Plugins(_) => "Plugins",
+        Event::OutputEditor(_) => "OutputEditor",
+        Event::ExternalCommands(_) => "ExternalCommands",
     }
 }
 

@@ -20,6 +20,7 @@ struct ShortcutHints {
 }
 
 mod completion;
+mod environment;
 pub use completion::quote_for_insert as completion_insert;
 mod forms;
 pub use forms::CommandForm;
@@ -122,10 +123,12 @@ pub struct Deck {
     viewport_height: Option<u16>,
     cursor_anchor: Option<CursorPos>,
     last_end_seq: Option<Seq>,
-    osc7_seq: Option<Seq>,
+    osc7_sent: Option<(Seq, String)>,
     git_queried: Option<(Seq, String)>,
     git_generation: Generation,
     last_zsh_complete_gen: Option<Generation>,
+    /// External completion query deferred while a `Names` update is in flight.
+    deferred_completion: Option<(Generation, bool)>,
     overlay_empty_hint: Option<String>,
     /// Raw output of the last foreground command, for the `Alt-O` picker.
     output: OutputCapture,
@@ -189,10 +192,11 @@ impl Deck {
             viewport_height: None,
             cursor_anchor: None,
             last_end_seq: None,
-            osc7_seq: None,
+            osc7_sent: None,
             git_queried: None,
             git_generation: Generation::default(),
             last_zsh_complete_gen: None,
+            deferred_completion: None,
             overlay_empty_hint: None,
             output,
             hints: ShortcutHints::default(),
@@ -360,6 +364,21 @@ impl Deck {
         &self.names
     }
 
+    /// Returns the `names_stamp` of the last `Names` frame received, if any.
+    #[must_use]
+    pub const fn names_stamp_received(&self) -> Option<u64> {
+        self.session.names_stamp_received
+    }
+
+    /// Whether a `Names` update for the current prompt's `names_stamp` has been
+    /// requested (or seen in `State`) but not yet received.
+    #[must_use]
+    pub const fn names_pending(&self) -> bool {
+        matches!(self.session.names_stamp_received, Some(received) if received != self.last_meta.names_stamp)
+            || (self.session.names_stamp_received.is_none()
+                && self.session.names_stamp_requested.is_some())
+    }
+
     /// Returns the current inline viewport height while it is open.
     #[must_use]
     pub const fn viewport_height(&self) -> Option<u16> {
@@ -396,6 +415,8 @@ impl Deck {
             Event::Signal(signal) => self.on_signal(signal, effects),
             Event::PtyClosed { exit_code } => self.on_pty_closed(exit_code, effects),
             Event::Plugins(status) => self.on_plugins(status, effects),
+            Event::OutputEditor(editor) => self.on_output_editor(editor, effects),
+            Event::ExternalCommands(commands) => self.on_external_commands(commands, effects),
         }
         if self.session.mode() == Mode::Prompt {
             self.drain_pending(effects);

@@ -4,18 +4,26 @@
 //! binaries), keeps executable sections (`1`, `1p`, `1posix`, `1m`, `8`, `6`),
 //! and caches the compact TSV index under `$XDG_CACHE_HOME/zdeck/whatis-v1.tsv`
 //! so subsequent launches load thousands of summaries in roughly 1 ms.
+//!
+//! `apropos` derives its search directories from `$PATH` and `$MANPATH`, so the
+//! cache records which ones it was built with. A session started with a minimal
+//! `$PATH` therefore never serves its short index to a Homebrew session.
 
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use super::read_regular_file;
+use super::shared_path::PathSnapshot;
 use crate::CancelToken;
-use crate::pool::run_subprocess_bounded;
+use crate::pool::BoundedCommand;
+use crate::tool_path::trusted_child_path;
 
 /// Maximum summary length stored per command, in Unicode scalar values.
 const MAX_SUMMARY_CHARS: usize = 140;
@@ -40,7 +48,19 @@ const MAN_DB_PATHS: &[&str] = &[
     "/usr/share/man/whatis",
     "/usr/local/share/man/mandoc.db",
     "/opt/homebrew/share/man/mandoc.db",
+    "/home/linuxbrew/.linuxbrew/share/man/mandoc.db",
 ];
+
+/// Homebrew man directories whose mtimes invalidate the cache.
+const HOMEBREW_MAN_DIRS: &[&str] = &[
+    "/opt/homebrew/share/man",
+    "/usr/local/share/man",
+    "/home/linuxbrew/.linuxbrew/share/man",
+];
+
+/// Section directories checked with each man directory. Homebrew links pages
+/// into these, which leaves the mtime of the parent unchanged.
+const MAN_SECTION_DIRS: &[&str] = &["man1", "man8"];
 
 /// Standard system locations for `apropos` so untrusted `$PATH` entries are skipped.
 const SYSTEM_APROPOS_PATHS: &[&str] = &["/usr/bin/apropos", "/bin/apropos"];
@@ -57,6 +77,9 @@ pub struct WhatisSnapshot {
     pub cache_path: Option<PathBuf>,
     /// Whether the snapshot came from disk cache rather than a fresh `apropos` run.
     pub from_cache: bool,
+    /// Whether the summaries are outdated or belong to another `$PATH`, and
+    /// only serve because nothing better was available.
+    pub stale: bool,
 }
 
 /// Returns the default cache file path (`$XDG_CACHE_HOME/zdeck/whatis-v1.tsv`).
@@ -84,58 +107,61 @@ pub fn system_apropos_path() -> Option<&'static str> {
 }
 
 /// Loads summaries from `cache_path` when fresh, otherwise runs system `apropos`
-/// and refreshes the cache atomically.
+/// with the live `$PATH` and `$MANPATH` of `path` and refreshes the cache
+/// atomically.
 #[must_use]
-pub fn load_or_refresh(cache_path: Option<&Path>, cancel: &CancelToken) -> WhatisSnapshot {
-    let man_stamp = man_db_stamp();
-    if let Some(path) = cache_path
-        && let Some(summaries) = read_fresh_cache(path, man_stamp)
+pub fn load_or_refresh(
+    cache_path: Option<&Path>,
+    path: &PathSnapshot,
+    cancel: &CancelToken,
+) -> WhatisSnapshot {
+    let man_stamp = man_stamp(path);
+    if let Some(file) = cache_path
+        && let Some(summaries) = read_fresh_cache(file, man_stamp)
     {
         return WhatisSnapshot {
             summaries,
-            cache_path: Some(path.to_path_buf()),
+            cache_path: Some(file.to_path_buf()),
             from_cache: true,
+            stale: false,
         };
     }
 
     let Some(program) = system_apropos_path() else {
-        // If `apropos` is absent, still return a stale cache if one exists.
-        if let Some(path) = cache_path
-            && let Some(summaries) = read_any_cache(path)
-        {
-            return WhatisSnapshot {
-                summaries,
-                cache_path: Some(path.to_path_buf()),
-                from_cache: true,
-            };
-        }
-        return WhatisSnapshot::default();
+        return load_stale(cache_path);
     };
 
-    let Some(output) = run_apropos(program, cancel) else {
-        if let Some(path) = cache_path
-            && let Some(summaries) = read_any_cache(path)
-        {
-            return WhatisSnapshot {
-                summaries,
-                cache_path: Some(path.to_path_buf()),
-                from_cache: true,
-            };
-        }
-        return WhatisSnapshot::default();
+    let Some(output) = run_apropos(program, path, cancel) else {
+        return load_stale(cache_path);
     };
 
     let summaries = parse_whatis_lines(&output);
     if !summaries.is_empty()
-        && let Some(path) = cache_path
+        && let Some(file) = cache_path
     {
-        let _ = write_cache(path, man_stamp, &summaries);
+        let _ = write_cache(file, man_stamp, &summaries);
     }
     WhatisSnapshot {
         summaries,
         cache_path: cache_path.map(Path::to_path_buf),
         from_cache: false,
+        stale: false,
     }
+}
+
+/// Reads whatever the cache holds, however old, without running `apropos`.
+#[must_use]
+pub fn load_stale(cache_path: Option<&Path>) -> WhatisSnapshot {
+    cache_path
+        .and_then(|file| {
+            Some(WhatisSnapshot {
+                summaries: read_any_cache(file)?,
+                cache_path: Some(file.to_path_buf()),
+                from_cache: true,
+                stale: true,
+            })
+        })
+        .unwrap_or_default()
 }
 
 /// Parses `apropos` / `whatis` output from both Linux `man-db` and macOS `mandoc`.
@@ -296,8 +322,12 @@ pub(crate) fn sanitize_summary(raw: &str) -> String {
     truncated
 }
 
-fn run_apropos(program: &str, cancel: &CancelToken) -> Option<String> {
-    let env = [("LC_ALL", "C"), ("MANWIDTH", "240"), ("PAGER", "cat")];
+fn run_apropos(program: &str, path: &PathSnapshot, cancel: &CancelToken) -> Option<String> {
+    let mut env = vec![("LC_ALL", "C"), ("MANWIDTH", "240"), ("PAGER", "cat")];
+    // Without a live value, a leftover from `zdeck`'s own environment would
+    // escape the cache fingerprint.
+    env.extend(path.manpath().map(|manpath| ("MANPATH", manpath)));
+    let child_path = trusted_child_path(path, None);
     // Linux `man-db` supports `-l -s 1,8 .` (fast ~20 ms, untruncated);
     // macOS `mandoc` rejects `-l` / comma-separated `-s`, so fall back to `.`.
     let attempts: &[&[&str]] = &[&["-l", "-s", "1,8", "."], &["."]];
@@ -305,15 +335,12 @@ fn run_apropos(program: &str, cancel: &CancelToken) -> Option<String> {
         if cancel.is_cancelled() {
             return None;
         }
-        if let Ok(bytes) = run_subprocess_bounded(
-            program,
-            args,
-            None,
-            &env,
-            APROPOS_TIMEOUT,
-            MAX_DATA_BYTES,
-            cancel,
-        ) && !bytes.is_empty()
+        let command = BoundedCommand::new(program.as_ref(), args, APROPOS_TIMEOUT, MAX_DATA_BYTES)
+            .path(Some(&child_path))
+            .env_remove(&["MANPATH"])
+            .env(&env);
+        if let Ok(bytes) = command.stdout(cancel)
+            && !bytes.is_empty()
         {
             return Some(String::from_utf8_lossy(&bytes).into_owned());
         }
@@ -321,16 +348,56 @@ fn run_apropos(program: &str, cancel: &CancelToken) -> Option<String> {
     None
 }
 
-/// Fingerprint of installed man-page databases (sum of mtime seconds across existing DBs).
-fn man_db_stamp() -> u64 {
-    MAN_DB_PATHS.iter().fold(0_u64, |acc, path| {
-        let secs = fs::metadata(path)
-            .ok()
-            .and_then(|meta| meta.modified().ok())
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |dur| dur.as_secs());
-        acc.wrapping_add(secs)
-    })
+/// Fingerprint of everything that decides what `apropos` prints: the live
+/// `$PATH` and `$MANPATH`, and the mtimes of man-page databases and directories.
+fn man_stamp(path: &PathSnapshot) -> u64 {
+    let dirs = HOMEBREW_MAN_DIRS.iter().map(Path::new);
+    let sections = dirs.clone().flat_map(|dir| {
+        MAN_SECTION_DIRS
+            .iter()
+            .map(move |section| dir.join(section))
+    });
+    let files: Vec<PathBuf> = MAN_DB_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .chain(dirs.map(Path::to_path_buf))
+        .chain(sections)
+        .collect();
+    fingerprint(path, &files)
+}
+
+/// Hashes `path` and the mtimes of `files`. The result is stable across runs
+/// and builds, which the standard library's hasher does not promise.
+fn fingerprint(path: &PathSnapshot, files: &[PathBuf]) -> u64 {
+    let mut hash = Fnv1a::new();
+    hash.field(path.path_env().as_bytes());
+    hash.field(path.manpath().unwrap_or_default().as_bytes());
+    for file in files {
+        match fs::metadata(file) {
+            Ok(meta) => {
+                hash.field(&meta.mtime().to_le_bytes());
+                hash.field(&meta.mtime_nsec().to_le_bytes());
+            }
+            Err(_) => hash.field(b"missing"),
+        }
+    }
+    hash.0
+}
+
+/// 64-bit FNV-1a hash over length-prefixed fields.
+struct Fnv1a(u64);
+
+impl Fnv1a {
+    const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn field(&mut self, bytes: &[u8]) {
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        for byte in len.to_le_bytes().iter().chain(bytes) {
+            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
 }
 
 fn now_unix_secs() -> u64 {
@@ -340,7 +407,7 @@ fn now_unix_secs() -> u64 {
 }
 
 fn read_fresh_cache(path: &Path, expected_man_stamp: u64) -> Option<SummaryMap> {
-    let content = read_bounded_regular_file(path, MAX_DATA_BYTES)?;
+    let content = read_regular_file(path, MAX_DATA_BYTES)?;
     let (header, body) = content.split_once('\n')?;
     let meta = header.strip_prefix(CACHE_HEADER_PREFIX)?;
     let mut saved_at = None;
@@ -365,42 +432,12 @@ fn read_fresh_cache(path: &Path, expected_man_stamp: u64) -> Option<SummaryMap> 
 }
 
 fn read_any_cache(path: &Path) -> Option<SummaryMap> {
-    let content = read_bounded_regular_file(path, MAX_DATA_BYTES)?;
+    let content = read_regular_file(path, MAX_DATA_BYTES)?;
     let (header, body) = content.split_once('\n')?;
     if !header.starts_with(CACHE_HEADER_PREFIX) {
         return None;
     }
     Some(parse_cache_tsv(body))
-}
-
-fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Option<String> {
-    let mut opts = OpenOptions::new();
-    opts.read(true).custom_flags(libc_o_nofollow());
-    let file = opts.open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
-        return None;
-    }
-    let mut out = String::new();
-    file.take(u64::try_from(max_bytes).unwrap_or(u64::MAX))
-        .read_to_string(&mut out)
-        .ok()?;
-    Some(out)
-}
-
-const fn libc_o_nofollow() -> i32 {
-    #[cfg(target_os = "linux")]
-    {
-        0x20000
-    }
-    #[cfg(target_os = "macos")]
-    {
-        0x0100
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        0
-    }
 }
 
 fn parse_cache_tsv(body: &str) -> SummaryMap {
@@ -461,4 +498,58 @@ fn write_cache(path: &Path, man_stamp: u64, summaries: &SummaryMap) -> std::io::
 pub fn cached_entry_count(cache_path: Option<&Path>) -> Option<usize> {
     let path = cache_path?;
     read_any_cache(path).map(|map| map.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::knowledge::shared_path::SharedPath;
+
+    fn stamp(path: &str, manpath: Option<&str>, files: &[PathBuf]) -> u64 {
+        let shared = SharedPath::new();
+        shared.update_from_shell(path, manpath);
+        fingerprint(&shared.snapshot(), files)
+    }
+
+    #[test]
+    fn fingerprint_depends_on_path_manpath_and_man_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [dir.path().join("man1")];
+        let base = stamp("/usr/bin:/bin", None, &files);
+        assert_eq!(base, stamp("/usr/bin:/bin", None, &files));
+        assert_ne!(base, stamp("/opt/homebrew/bin:/usr/bin:/bin", None, &files));
+        assert_ne!(base, stamp("/usr/bin:/bin", Some("/m"), &files));
+        // A value must not slide from one field into the next.
+        assert_ne!(stamp("/a", Some("/b"), &[]), stamp("/a/b", None, &[]));
+        fs::create_dir(&files[0]).unwrap();
+        assert_ne!(base, stamp("/usr/bin:/bin", None, &files));
+    }
+
+    #[test]
+    fn cache_of_another_path_is_only_served_as_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("whatis-v1.tsv");
+        let minimal = stamp("/usr/bin:/bin", None, &[]);
+        let homebrew = stamp("/opt/homebrew/bin:/usr/bin:/bin", None, &[]);
+        let summaries = SummaryMap::from([("ls".to_owned(), "list".to_owned())]);
+        write_cache(&file, minimal, &summaries).unwrap();
+
+        assert_eq!(read_fresh_cache(&file, minimal), Some(summaries.clone()));
+        assert_eq!(read_fresh_cache(&file, homebrew), None);
+        let stale = load_stale(Some(&file));
+        assert!(stale.stale);
+        assert_eq!(stale.summaries, summaries);
+    }
+
+    #[test]
+    fn cache_behind_a_symlink_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("real.tsv");
+        let summaries = SummaryMap::from([("ls".to_owned(), "list".to_owned())]);
+        write_cache(&file, 1, &summaries).unwrap();
+        let link = dir.path().join("whatis-v1.tsv");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(load_stale(Some(&link)).summaries.is_empty());
+        assert_eq!(cached_entry_count(Some(&file)), Some(1));
+    }
 }

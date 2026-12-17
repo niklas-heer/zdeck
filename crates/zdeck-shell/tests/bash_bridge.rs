@@ -1140,3 +1140,110 @@ fn vars_caps_names_and_answers_an_empty_request() {
     assert_eq!(states.len(), zdeck_shell::script::MAX_VARS);
     assert!(states.iter().all(|(_, status)| *status == VarStatus::Unset));
 }
+
+#[test]
+fn names_report_editor_variables_and_stamp_their_changes() {
+    for tier in TIERS {
+        let (mut shell, _) = Shell::boot(tier, |home| {
+            write_bashrc(
+                home,
+                "export VISUAL='code --wait' EDITOR=vim MANPATH=/opt/man:\n",
+            );
+        });
+        let first = names(&mut shell);
+        assert_eq!(first.visual.as_deref(), Some("code --wait"));
+        assert_eq!(first.editor.as_deref(), Some("vim"));
+        assert_eq!(first.manpath.as_deref(), Some("/opt/man:"));
+        // `$PATH` still arrives through the `commands` field.
+        assert!(first.path.is_some());
+        assert!(first.commands.iter().any(|c| c == "ls"));
+
+        let (_, _, idle) = shell.run("true");
+        let mut stamp = idle.names_stamp;
+        for change in ["export EDITOR=nvim", "VISUAL=", "export MANPATH=/opt/other"] {
+            let (_, _, changed) = shell.run(change);
+            assert!(changed.names_stamp > stamp, "{change} on {tier:?}");
+            let (_, _, same) = shell.run("true");
+            assert_eq!(same.names_stamp, changed.names_stamp);
+            stamp = changed.names_stamp;
+        }
+        let second = names(&mut shell);
+        assert_eq!(second.visual, None);
+        assert_eq!(second.editor.as_deref(), Some("nvim"));
+        assert_eq!(second.manpath.as_deref(), Some("/opt/other"));
+
+        // The limit counts bytes: 20,000 two-byte characters are too long.
+        shell.run("printf -v EDITOR '%020000d' 0; EDITOR=${EDITOR//0/\u{00fc}}");
+        let third = names(&mut shell);
+        assert_eq!(third.editor, None);
+        assert_eq!(third.manpath.as_deref(), Some("/opt/other"));
+        let wire = shell.rsp_in.lock().unwrap().clone();
+        assert!(
+            !String::from_utf8_lossy(&wire).contains("\u{00fc}"),
+            "oversized value crossed the wire"
+        );
+    }
+}
+
+#[test]
+fn prompt_command_path_and_cwd_changes_arrive_on_the_same_prompt() {
+    for tier in TIERS {
+        let (mut shell, _) = Shell::boot(tier, |home| {
+            let moved = home.join("hook-moved");
+            fs::create_dir(&moved).unwrap();
+            let hook_bin = home.join("hook-bin");
+            fs::create_dir(&hook_bin).unwrap();
+            write_bashrc(
+                home,
+                &format!(
+                    r#"_direnv_like() {{
+  if [ "${{_HOOK_ARMED:-0}}" = 1 ]; then
+    _HOOK_ARMED=0
+    PATH='{bin}':"$PATH"
+    cd '{moved}' || true
+  fi
+}}
+PROMPT_COMMAND='_direnv_like'
+"#,
+                    bin = hook_bin.display(),
+                    moved = moved.display(),
+                ),
+            );
+        });
+        let moved = fs::canonicalize(shell.home().join("hook-moved")).unwrap();
+        let hook_bin = shell.home().join("hook-bin");
+
+        let (_, _, base) = shell.run("true");
+        shell.request(&ShellRequest::Submit {
+            text: "_HOOK_ARMED=1".to_owned(),
+        });
+        shell.marker("start");
+        shell.marker("end");
+        let first = shell.state();
+        shell.marker("ready");
+        // The user PROMPT_COMMAND hook ran between __zdeck_end and __zdeck_prompt,
+        // so a second state frame for the same sequence carries the updated PATH stamp and PWD.
+        let second = shell.state();
+        assert_eq!(second.seq, first.seq, "tier {tier:?}");
+        assert!(
+            second.names_stamp > base.names_stamp,
+            "tier {tier:?}: expected updated stamp after hook, base={} first={} second={}",
+            base.names_stamp,
+            first.names_stamp,
+            second.names_stamp
+        );
+        assert_eq!(
+            fs::canonicalize(&second.cwd).unwrap(),
+            moved,
+            "tier {tier:?}"
+        );
+        let live = names(&mut shell);
+        assert!(
+            live.path
+                .as_deref()
+                .is_some_and(|p| p.contains(&hook_bin.display().to_string())),
+            "tier {tier:?}: {:?}",
+            live.path
+        );
+    }
+}

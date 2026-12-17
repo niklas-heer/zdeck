@@ -10,7 +10,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::shared_path::SharedPath;
 use super::whatis::sanitize_summary;
@@ -30,28 +30,46 @@ pub struct CommandProvenance {
     pub script_comment: Option<String>,
 }
 
-/// Bounded provenance cache invalidated automatically when [`SharedPath`] changes.
-#[derive(Debug)]
+/// Bounded provenance cache dropped when [`SharedPath`] changes or when
+/// [`Self::invalidate`] reports new contents in its directories.
+#[derive(Debug, Default)]
 pub struct ProvenanceCache {
-    state: Mutex<(u64, HashMap<String, Option<CommandProvenance>>)>,
+    state: Mutex<CacheState>,
 }
 
-impl Default for ProvenanceCache {
-    fn default() -> Self {
-        Self::new()
-    }
+/// Lookups, including failed ones, valid for one path and content generation.
+#[derive(Debug, Default)]
+struct CacheState {
+    path_generation: u64,
+    content_generation: u64,
+    entries: HashMap<String, Option<CommandProvenance>>,
 }
 
 impl ProvenanceCache {
     /// Creates an empty provenance cache.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            state: Mutex::new((0, HashMap::new())),
-        }
+        Self::default()
     }
 
-    /// Resolves `command` against `shared_path`, caching the result per path generation.
+    /// Forgets every found and missing command, because the contents of the
+    /// `$PATH` directories changed (for example after `brew upgrade`).
+    ///
+    /// A lookup still running keeps its answer but does not cache it.
+    pub fn invalidate(&self) {
+        let mut state = self.lock();
+        state.content_generation = state.content_generation.saturating_add(1);
+        state.entries.clear();
+    }
+
+    /// Number of times [`Self::invalidate`] was called.
+    #[must_use]
+    pub fn content_generation(&self) -> u64 {
+        self.lock().content_generation
+    }
+
+    /// Resolves `command` against `shared_path`, caching the result per path
+    /// and content generation.
     #[must_use]
     pub fn lookup(
         &self,
@@ -59,30 +77,36 @@ impl ProvenanceCache {
         shared_path: &SharedPath,
         home: Option<&Path>,
     ) -> Option<CommandProvenance> {
-        let generation = shared_path.generation();
-        {
-            let guard = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.0 == generation
-                && let Some(cached) = guard.1.get(command)
+        let path = shared_path.snapshot();
+        let content_generation = {
+            let mut state = self.lock();
+            if path.generation() > state.path_generation {
+                state.path_generation = path.generation();
+                state.entries.clear();
+            }
+            if path.generation() == state.path_generation
+                && let Some(cached) = state.entries.get(command)
             {
                 return cached.clone();
             }
+            state.content_generation
+        };
+        let resolved = inspect_command(command, path.dirs(), home);
+        let mut state = self.lock();
+        if state.path_generation == path.generation()
+            && state.content_generation == content_generation
+        {
+            if state.entries.len() >= MAX_CACHE_ENTRIES {
+                state.entries.clear();
+            }
+            state.entries.insert(command.to_owned(), resolved.clone());
         }
-        let dirs = shared_path.dirs();
-        let resolved = inspect_command(command, &dirs, home);
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.0 != generation || guard.1.len() >= MAX_CACHE_ENTRIES {
-            guard.0 = generation;
-            guard.1.clear();
-        }
-        guard.1.insert(command.to_owned(), resolved.clone());
+        drop(state);
         resolved
+    }
+
+    fn lock(&self) -> MutexGuard<'_, CacheState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

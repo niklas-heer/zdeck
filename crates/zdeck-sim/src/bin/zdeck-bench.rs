@@ -347,6 +347,9 @@ fn boot_bench_deck() -> Result<Deck, String> {
             ]),
             commands: Vec::new(),
             path: None,
+            visual: None,
+            editor: None,
+            manpath: None,
         })),
         &mut effects,
     );

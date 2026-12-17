@@ -6,10 +6,24 @@
 //! 1. sources the user's real `.zshenv`, `.zprofile`, and `.zshrc` from their
 //!    original `ZDOTDIR` (or `$HOME`), passed in [`USER_ZDOTDIR_ENV`];
 //! 2. restores the user's `ZDOTDIR` before their `.zshrc` runs, so nested
-//!    shells and `.zlogin` behave as without `zdeck`;
+//!    shells and `.zlogin` behave as without `zdeck`, and keeps the global
+//!    `zshrc` from placing files such as the history in the shim directory
+//!    (see [Global `zshrc`](#global-zshrc));
 //! 3. installs the headless-ZLE bridge: OSC 7734 lifecycle markers, the
 //!    `__zdeck_rpc` widget bound to [`crate::RPC_TRIGGER`], and two
 //!    close-on-exec control FIFOs speaking the [`crate::codec`] wire format.
+//!
+//! # Global `zshrc`
+//!
+//! Zsh reads the system-wide `zshrc` right before the shim `.zshrc`, while
+//! `ZDOTDIR` still names the shim directory. Apple's `/etc/zshrc` derives
+//! `HISTFILE`, the `.zkbd` lookup, and `SHELL_SESSION_DIR` from `ZDOTDIR`, so
+//! the history would disappear together with the shim directory. On macOS the
+//! last shim file before that point therefore switches `GLOBAL_RCS` off, and
+//! the shim `.zshrc` switches it back on and sources `/etc/zshrc` itself once
+//! the user's `ZDOTDIR` is restored. A user who disabled `GLOBAL_RCS` gets no
+//! `/etc/zshrc`, as without `zdeck`. On every platform, a `HISTFILE` that
+//! still points into the shim directory moves to the user's `ZDOTDIR`.
 //!
 //! # Markers
 //!
@@ -23,6 +37,11 @@
 //! | `echoed` | (none)                        | ZLE exit, after the line is echoed |
 //! | `start`  | `<seq>;<EPOCHREALTIME>`       | last `preexec` hook                |
 //! | `cont`   | (none)                        | `PS2` render                       |
+//!
+//! The first `precmd` hook sends the `state` frame before `end`. User hooks
+//! such as `direnv` run next and may change `$PATH`, the directory, or the
+//! virtual environment, so the last hook sends a second `state` frame for the
+//! same prompt, before `ready`, when any of those differ.
 //!
 //! `echoed` rides on `zle_bracketed_paste[2]`, which ZLE prints right after
 //! its final redraw of the accepted line and before Zsh parses it. Everything
@@ -55,6 +74,19 @@ pub const MAX_COMMANDS: usize = 16_384;
 ///
 /// Matches the host-side cap, [`zdeck_core::xray::MAX_VARS`].
 pub const MAX_VARS: usize = zdeck_core::xray::MAX_VARS;
+
+/// Environment variable that marks a hosted shell still running startup files.
+///
+/// The host sets it, and both shims unset it right after the user's startup
+/// files. An interactive `zdeck` that finds it was started from such a file and
+/// would otherwise start itself again without end.
+pub const BOOTSTRAP_GUARD_ENV: &str = "ZDECK_BOOTSTRAP_GUARD";
+
+/// Longest `$VISUAL`, `$EDITOR`, or `$MANPATH` the shell reports, in bytes.
+///
+/// The bridge sends an empty field for anything longer, which decodes as
+/// absent, just as the decoder treats an oversized value.
+const MAX_ENV_VALUE_BYTES: usize = crate::codec::MAX_ENV_VALUE_BYTES;
 
 /// Configuration used to template the Zsh integration script.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +134,27 @@ fi
 ZDOTDIR=$__zdeck_shim_zdotdir
 ";
 
+/// Postpones Apple's `/etc/zshrc` until the shim `.zshrc` restored `ZDOTDIR`.
+///
+/// Must run after the user's file, which may itself disable `GLOBAL_RCS`.
+const DEFER_ETC_ZSHRC: &str = r#"if [[ "$OSTYPE" == darwin* && -r /etc/zshrc && -o interactive && -o global_rcs ]]; then
+  typeset -gi __zdeck_defer_etc_zshrc=1
+  unsetopt global_rcs
+fi
+"#;
+
+/// Runs the postponed `/etc/zshrc` and moves a shim-local `HISTFILE` to the
+/// user's `ZDOTDIR`. Needs the user's `ZDOTDIR` to be restored already.
+const RUN_ETC_ZSHRC: &str = r#"if (( ${+__zdeck_defer_etc_zshrc} )); then
+  unset __zdeck_defer_etc_zshrc
+  setopt global_rcs
+  builtin source /etc/zshrc
+fi
+if [[ "${HISTFILE:-}" == "${__zdeck_shim_zdotdir}"/* ]]; then
+  HISTFILE="${ZDOTDIR:-$HOME}/${HISTFILE#"${__zdeck_shim_zdotdir}"/}"
+fi
+"#;
+
 /// Renders the shim `.zshenv` file preserving the user's real `ZDOTDIR`.
 #[must_use]
 pub fn render_zshenv() -> String {
@@ -128,6 +181,11 @@ fi
 ",
     );
     out.push_str(CAPTURE_USER_ZDOTDIR);
+    // A login shell still needs `GLOBAL_RCS` for `/etc/zprofile`, so its
+    // `.zprofile` postpones `/etc/zshrc` instead.
+    out.push_str("if [[ ! -o login ]]; then\n");
+    out.push_str(DEFER_ETC_ZSHRC);
+    out.push_str("fi\n");
     out
 }
 
@@ -143,6 +201,7 @@ fi
 ",
     );
     out.push_str(CAPTURE_USER_ZDOTDIR);
+    out.push_str(DEFER_ETC_ZSHRC);
     out
 }
 
@@ -151,6 +210,7 @@ fi
 pub fn render_zshrc(config: &ScriptConfig) -> String {
     let mut out = String::from("# zdeck shim .zshrc (generated; do not edit)\n");
     out.push_str(RESTORE_USER_ZDOTDIR);
+    out.push_str(RUN_ETC_ZSHRC);
     out.push_str(
         r"if (( ! ${+__zdeck_user_zshrc_done} )); then
   typeset -g __zdeck_user_zshrc_done=1
@@ -165,8 +225,10 @@ fi
             .replace("@NONCE@", &zsh_quote(&config.nonce))
             .replace("@REQ_FIFO@", &zsh_quote(&config.req_fifo))
             .replace("@RSP_FIFO@", &zsh_quote(&config.rsp_fifo))
+            .replace("@BOOTSTRAP_GUARD@", BOOTSTRAP_GUARD_ENV)
             .replace("@MAX_COMMANDS@", &MAX_COMMANDS.to_string())
-            .replace("@MAX_VARS@", &MAX_VARS.to_string()),
+            .replace("@MAX_VARS@", &MAX_VARS.to_string())
+            .replace("@MAX_ENV_VALUE_BYTES@", &MAX_ENV_VALUE_BYTES.to_string()),
     );
     out
 }
@@ -180,7 +242,9 @@ fi
 zmodload zsh/system zsh/datetime zsh/parameter zsh/zutil zsh/zleparameter || return 0
 typeset -gr __zdeck_nonce=@NONCE@
 typeset -gi __zdeck_seq=0 __zdeck_names_stamp=0
-typeset -g __zdeck_names_sig= __zdeck_rid=0
+typeset -gi __zdeck_last_ec=0 __zdeck_jobs=0 __zdeck_user_hooks=0
+typeset -g __zdeck_names_sig= __zdeck_rid=0 __zdeck_last_ps= __zdeck_state=
+typeset -ga __zdeck_ev=()
 sysopen -rw -o cloexec -u __zdeck_req @REQ_FIFO@ || return 0
 sysopen -rw -o cloexec -u __zdeck_rsp @RSP_FIFO@ || return 0
 typeset -gr __zdeck_req __zdeck_rsp
@@ -258,16 +322,31 @@ __zdeck_strip_hooks() {
   done
 }
 
-__zdeck_end() {
-  local -a __zdeck_st=($? $pipestatus)
+# Sets __zdeck_ev to the live $VISUAL, $EDITOR, and $MANPATH. A value longer
+# than @MAX_ENV_VALUE_BYTES@ bytes becomes empty, because cutting it would
+# change its meaning.
+__zdeck_env() {
   emulate -L zsh
-  local -i ec=${__zdeck_st[1]}
-  local ps=${(j: :)__zdeck_st[2,-1]}
-  local venv= sig
-  (( ++__zdeck_seq ))
+  setopt no_multibyte noxtrace
+  local v
+  __zdeck_ev=()
+  for v in "${VISUAL-}" "${EDITOR-}" "${MANPATH-}"; do
+    (( ${#v} > @MAX_ENV_VALUE_BYTES@ )) && v=
+    __zdeck_ev+=("$v")
+  done
+}
+
+# Sends the `state` frame of the current prompt. Sends nothing when the
+# directory, virtual environment, and names match the last frame of the prompt.
+__zdeck_report() {
+  emulate -L zsh
+  setopt noxtrace
+  local venv= sig state
+  __zdeck_env
   # $PATH and the size of the command hash table catch PATH edits,
   # `rehash`, and binaries Zsh hashed after running them.
   sig="${(j: :)${(ok)aliases}}|${(j: :)${(ok)functions}}|${(j: :)${(ok)nameddirs}}|${#commands}|$PATH"
+  sig+=$'\0'"${(pj:\0:)__zdeck_ev}"
   if [[ $sig != $__zdeck_names_sig ]]; then
     __zdeck_names_sig=$sig
     (( ++__zdeck_names_stamp ))
@@ -277,12 +356,32 @@ __zdeck_end() {
   elif [[ -n ${CONDA_DEFAULT_ENV-} ]]; then
     venv=$CONDA_DEFAULT_ENV
   fi
-  __zdeck_send state $__zdeck_seq "$PWD" $ec "$ps" ${#jobstates} "$venv" $__zdeck_names_stamp
+  state="$__zdeck_seq"$'\0'"$PWD"$'\0'"$venv"$'\0'"$__zdeck_names_stamp"
+  [[ "$state" == "$__zdeck_state" ]] && return 0
+  __zdeck_state=$state
+  __zdeck_send state $__zdeck_seq "$PWD" $__zdeck_last_ec "$__zdeck_last_ps" $__zdeck_jobs "$venv" $__zdeck_names_stamp
+}
+
+__zdeck_end() {
+  local -a __zdeck_st=($? $pipestatus)
+  emulate -L zsh
+  (( ${+@BOOTSTRAP_GUARD@} )) && builtin unset @BOOTSTRAP_GUARD@
+  local -i ec=${__zdeck_st[1]}
+  (( ++__zdeck_seq ))
+  __zdeck_last_ec=$ec
+  __zdeck_last_ps=${(j: :)__zdeck_st[2,-1]}
+  # Counted here, so jobs that user hooks start in the background stay out.
+  __zdeck_jobs=${#jobstates}
+  # Also counted here, because a hook may remove itself while it runs.
+  __zdeck_user_hooks=$(( $#precmd_functions > 2 ))
+  __zdeck_report
   __zdeck_osc end $__zdeck_seq $ec $EPOCHREALTIME
   return $ec
 }
 
 __zdeck_prompt() {
+  # User hooks such as direnv ran after __zdeck_end and may have changed $PATH.
+  (( __zdeck_user_hooks )) && __zdeck_report
   PROMPT="%{"$'\e]7734;'"${__zdeck_nonce};ready;${__zdeck_seq}"$'\a'"%}"
   RPROMPT=
   RPS2=
@@ -404,7 +503,8 @@ __zdeck_names() {
   # External commands from the in-memory hash table, capped by array slicing.
   cm=(${(ko)commands})
   cm=(${cm[1,@MAX_COMMANDS@]})
-  __zdeck_send names 0 "${(pj:\0:)a}" "${(pj:\0:)f}" "${(pj:\0:)b}" "${(pj:\0:)d}" "${(pj:\0:)av}" "${(pj:\0:)cm}" "$PATH"
+  __zdeck_env
+  __zdeck_send names 0 "${(pj:\0:)a}" "${(pj:\0:)f}" "${(pj:\0:)b}" "${(pj:\0:)d}" "${(pj:\0:)av}" "${(pj:\0:)cm}" "$PATH" "${__zdeck_ev[@]}"
 }
 
 # Sends the last $1 history events, oldest first, NUL-separated.
@@ -579,6 +679,86 @@ mod tests {
         assert!(rc.contains(r#""${(pj:\0:)av}" "${(pj:\0:)cm}""#));
         assert!(rc.contains("|${#commands}|$PATH\""));
         assert!(!rc.contains("@MAX_COMMANDS@"));
+    }
+
+    #[test]
+    fn names_reports_bounded_editor_and_manpath_after_path() {
+        let rc = render_zshrc(&config());
+        assert!(rc.contains(r#""${(pj:\0:)cm}" "$PATH" "${__zdeck_ev[@]}""#));
+        assert!(rc.contains(r#"in "${VISUAL-}" "${EDITOR-}" "${MANPATH-}"; do"#));
+        assert!(rc.contains(&format!("(( ${{#v}} > {MAX_ENV_VALUE_BYTES} )) && v=")));
+        assert!(!rc.contains("@MAX_ENV_VALUE_BYTES@"));
+    }
+
+    /// Asserts that `text` contains all `needles` in the given order.
+    fn assert_in_order(text: &str, needles: &[&str]) {
+        let mut from = 0;
+        for needle in needles {
+            let at = text
+                .get(from..)
+                .and_then(|tail| tail.find(needle))
+                .unwrap_or_else(|| panic!("`{needle}` missing or out of order in:\n{text}"));
+            from = from.saturating_add(at).saturating_add(needle.len());
+        }
+    }
+
+    #[test]
+    fn etc_zshrc_is_deferred_on_macos_until_zdotdir_is_restored() {
+        let condition = r#"if [[ "$OSTYPE" == darwin* && -r /etc/zshrc && -o interactive && -o global_rcs ]]; then"#;
+        let back = "ZDOTDIR=$__zdeck_shim_zdotdir\n";
+        assert_in_order(
+            &render_zshenv(),
+            &[
+                "source ${ZDOTDIR:-$HOME}/.zshenv",
+                back,
+                "if [[ ! -o login ]]; then",
+                condition,
+                "__zdeck_defer_etc_zshrc=1",
+                "unsetopt global_rcs",
+            ],
+        );
+        assert_in_order(
+            &render_zprofile(),
+            &[
+                "source ${ZDOTDIR:-$HOME}/.zprofile",
+                back,
+                condition,
+                "__zdeck_defer_etc_zshrc=1",
+                "unsetopt global_rcs",
+            ],
+        );
+        let rc = render_zshrc(&config());
+        assert_in_order(
+            &rc,
+            &[
+                "unset ZDOTDIR",
+                "if (( ${+__zdeck_defer_etc_zshrc} )); then",
+                "unset __zdeck_defer_etc_zshrc",
+                "setopt global_rcs",
+                "builtin source /etc/zshrc\n",
+                r#"== "${__zdeck_shim_zdotdir}"/* ]]; then"#,
+                "HISTFILE=",
+                "source ${ZDOTDIR:-$HOME}/.zshrc",
+            ],
+        );
+        assert_eq!(rc.matches("source /etc/zshrc").count(), 1);
+    }
+
+    #[test]
+    fn bootstrap_guard_ends_at_first_prompt_after_all_startup_files() {
+        let rc = render_zshrc(&config());
+        assert_in_order(
+            &rc,
+            &[
+                "source ${ZDOTDIR:-$HOME}/.zshrc",
+                "__zdeck_end() {",
+                "(( ${+ZDECK_BOOTSTRAP_GUARD} )) && builtin unset ZDECK_BOOTSTRAP_GUARD",
+                "__zdeck_osc end",
+            ],
+        );
+        for earlier in [render_zshenv(), render_zprofile()] {
+            assert!(!earlier.contains(BOOTSTRAP_GUARD_ENV));
+        }
     }
 
     #[test]

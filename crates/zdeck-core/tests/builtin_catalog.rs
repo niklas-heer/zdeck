@@ -77,6 +77,9 @@ fn expanded_catalog_covers_all_added_high_value_tools_and_aliases() {
         ("fd", "fd"),
         ("jq", "jq"),
         ("tmux", "tmux"),
+        ("brew", "brew"),
+        ("/opt/homebrew/bin/brew", "brew"),
+        ("/home/linuxbrew/.linuxbrew/bin/brew", "brew"),
     ];
 
     for (query, canonical) in expected {
@@ -214,6 +217,55 @@ fn build_modern_cli_and_infra_completions_work_offline() {
 }
 
 #[test]
+fn brew_covers_major_subcommands_aliases_and_flags() {
+    let brew = lookup("brew").expect("brew spec");
+    for name in [
+        "install",
+        "uninstall",
+        "upgrade",
+        "update",
+        "search",
+        "info",
+        "list",
+        "outdated",
+        "cleanup",
+        "doctor",
+        "tap",
+        "untap",
+        "bundle",
+        "services",
+        "reinstall",
+        "pin",
+        "unpin",
+        "link",
+        "deps",
+        "autoremove",
+        "leaves",
+    ] {
+        let sub = brew
+            .subcommand(name)
+            .unwrap_or_else(|| panic!("missing brew {name}"));
+        assert_eq!(sub.name, name);
+        assert!(!sub.examples.is_empty(), "no examples for brew {name}");
+        // Global flags work after every subcommand.
+        let flags = values_for(&format!("brew {name} -"));
+        for flag in ["-q", "--quiet", "-v", "--verbose"] {
+            assert!(flags.contains(&flag.to_owned()), "brew {name} {flag}");
+        }
+    }
+    for (alias, name) in [("rm", "uninstall"), ("remove", "uninstall"), ("ls", "list")] {
+        assert_eq!(brew.subcommand(alias).map(|sub| sub.name), Some(name));
+    }
+    assert!(values_for("brew rm --").contains(&"--zap".to_owned()));
+    assert!(values_for("brew ls --").contains(&"--versions".to_owned()));
+    assert!(values_for("brew upgrade --g").contains(&"--greedy".to_owned()));
+    assert!(values_for("brew bundle dump --").contains(&"--global".to_owned()));
+    assert!(values_for("brew services ").contains(&"restart".to_owned()));
+    // `--json` never swallows the package name that follows it.
+    assert!(values_for("brew info --json ripgrep --").contains(&"--cask".to_owned()));
+}
+
+#[test]
 fn info_panel_resolves_flags_and_ranks_matching_examples_for_new_tools() {
     let cases = [
         ("uv run --with", "uv run", "--with <pkg>"),
@@ -224,6 +276,8 @@ fn info_panel_resolves_flags_and_ranks_matching_examples_for_new_tools() {
         ("gpg --detach-sign", "gpg", "-b, --detach-sign"),
         ("openssl x509 -dates", "openssl x509", "-dates"),
         ("tmux capture-pane -p", "tmux capture-pane", "-p"),
+        ("brew install --cask", "brew install", "--cask"),
+        ("brew bundle --file", "brew bundle", "--file <path>"),
     ];
 
     for (line, expected_title, expected_flag_prefix) in cases {

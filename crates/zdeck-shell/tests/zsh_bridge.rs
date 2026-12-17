@@ -39,7 +39,8 @@ struct Marker {
 
 struct Shell {
     home: tempfile::TempDir,
-    runtime: RuntimeDir,
+    /// Taken by [`Shell::exit_and_clean_up`].
+    runtime: Option<RuntimeDir>,
     nonce: String,
     pty_out: Arc<Mutex<Vec<u8>>>,
     rsp_in: Arc<Mutex<Vec<u8>>>,
@@ -86,11 +87,18 @@ impl Shell {
     /// Boots Zsh with an empty `$HOME`, after `setup` populates it.
     ///
     /// `setup` returns the user `ZDOTDIR` to pass through, if any.
-    fn spawn(setup: impl FnOnce(&Path) -> Option<PathBuf>) -> Self {
+    /// `patch` then receives the shim `ZDOTDIR` and `$HOME`, and may edit the
+    /// generated shim files to stand in for system files Zsh would read.
+    fn spawn(
+        login: bool,
+        setup: impl FnOnce(&Path) -> Option<PathBuf>,
+        patch: impl FnOnce(&Path, &Path),
+    ) -> Self {
         let home = tempfile::tempdir().unwrap();
         let user_zdotdir = setup(home.path());
         let nonce = nonce();
         let runtime = RuntimeDir::create(&nonce).unwrap();
+        patch(runtime.zdot_dir(), home.path());
 
         let pty = native_pty_system()
             .openpty(PtySize {
@@ -102,6 +110,9 @@ impl Shell {
             .unwrap();
         let mut cmd = CommandBuilder::new("zsh");
         cmd.arg("-i");
+        if login {
+            cmd.arg("-l");
+        }
         cmd.env_clear();
         cmd.env("HOME", home.path());
         cmd.env("PATH", std::env::var_os("PATH").unwrap());
@@ -130,7 +141,7 @@ impl Shell {
 
         Self {
             home,
-            runtime,
+            runtime: Some(runtime),
             nonce,
             pty_out,
             rsp_in,
@@ -145,7 +156,16 @@ impl Shell {
 
     /// Boots and waits for the first prompt; returns the boot state frame.
     fn boot(setup: impl FnOnce(&Path) -> Option<PathBuf>) -> (Self, ShellMeta) {
-        let mut shell = Self::spawn(setup);
+        Self::boot_with(false, setup, |_, _| {})
+    }
+
+    /// Like [`Shell::boot`], with the options of [`Shell::spawn`].
+    fn boot_with(
+        login: bool,
+        setup: impl FnOnce(&Path) -> Option<PathBuf>,
+        patch: impl FnOnce(&Path, &Path),
+    ) -> (Self, ShellMeta) {
+        let mut shell = Self::spawn(login, setup, patch);
         let state = shell.state();
         let end = shell.marker("end");
         assert_eq!(end.args[0], state.seq.0.to_string());
@@ -279,6 +299,25 @@ impl Shell {
             ShellFrame::Sync { typeahead } => typeahead,
             other => panic!("expected sync frame, got {other:?}"),
         }
+    }
+}
+
+impl Shell {
+    /// Exits Zsh through the bridge, waits for it, and removes the runtime
+    /// directory the way the host does.
+    fn exit_and_clean_up(&mut self) {
+        self.request(&ShellRequest::Submit {
+            text: "exit".to_owned(),
+        });
+        let deadline = Instant::now() + TIMEOUT;
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "zsh did not exit");
+            thread::sleep(POLL);
+        }
+        let runtime = self.runtime.take().unwrap();
+        let root = runtime.root().to_path_buf();
+        runtime.cleanup().unwrap();
+        assert!(!root.exists());
     }
 }
 
@@ -569,11 +608,10 @@ fn nonce_and_control_fds_do_not_reach_children() {
     assert!(!env.contains("ZDECK_USER_ZDOTDIR"));
     assert!(!env.contains("ZDOTDIR="), "shim ZDOTDIR leaked: {env}");
     let fds = fs::read_to_string(home.join("fds.txt")).unwrap();
-    let runtime = fs::canonicalize(shell.runtime.root())
-        .unwrap_or_else(|_| shell.runtime.root().to_path_buf());
+    let root = shell.runtime.as_ref().unwrap().root().to_path_buf();
+    let runtime = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     assert!(
-        !fds.contains(shell.runtime.root().to_str().unwrap())
-            && !fds.contains(runtime.to_str().unwrap()),
+        !fds.contains(root.to_str().unwrap()) && !fds.contains(runtime.to_str().unwrap()),
         "control fd leaked: {fds}"
     );
     assert!(!fds.contains("pipe:"), "pipe fd leaked: {fds}");
@@ -878,4 +916,290 @@ fn vars_under_xtrace_never_leaks_secret_value_and_reads_real_reply() {
         !after.contains(XTRACE_SECRET),
         "secret leaked under set -x: {after:?}"
     );
+}
+
+/// What Apple's `/etc/zshrc` does with the history.
+const GLOBAL_HISTORY: &str =
+    "HISTFILE=${ZDOTDIR:-$HOME}/.zsh_history\nHISTSIZE=2000\nSAVEHIST=1000\n";
+
+fn append(path: &Path, text: &str) {
+    let mut file = OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(text.as_bytes()).unwrap();
+}
+
+/// Creates the user's own `ZDOTDIR` when `custom`; `$HOME` serves otherwise.
+fn user_zdotdir(home: &Path, custom: bool) -> Option<PathBuf> {
+    custom.then(|| {
+        let dir = home.join("zd");
+        fs::create_dir(&dir).unwrap();
+        dir
+    })
+}
+
+/// Every combination of login shell and custom `ZDOTDIR`.
+const STARTUPS: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
+
+#[test]
+fn history_placed_in_the_shim_by_a_global_file_survives_cleanup() {
+    for (login, custom) in STARTUPS {
+        let (mut shell, _) = Shell::boot_with(
+            login,
+            |home| user_zdotdir(home, custom),
+            // Runs where Zsh reads the global `zshrc`: after the last shim
+            // file before `.zshrc`, with `ZDOTDIR` still naming the shim.
+            |shim, _| {
+                let last = if login { ".zprofile" } else { ".zshenv" };
+                append(&shim.join(last), GLOBAL_HISTORY);
+            },
+        );
+        let real = if custom {
+            shell.home().join("zd")
+        } else {
+            shell.home().to_path_buf()
+        };
+        shell.run("print -r -- $HISTFILE > $HOME/histfile; : zdeck-persisted");
+        assert_eq!(
+            fs::read_to_string(shell.home().join("histfile")).unwrap(),
+            format!("{}/.zsh_history\n", real.display()),
+            "login={login} custom={custom}"
+        );
+        shell.exit_and_clean_up();
+        let saved = fs::read_to_string(real.join(".zsh_history")).unwrap();
+        assert!(saved.contains(": zdeck-persisted"), "{saved:?}");
+    }
+}
+
+// macOS reads its real `/etc/zshrc`, which replaces this choice.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn histfile_chosen_by_the_user_is_left_alone() {
+    let (mut shell, _) = Shell::boot(|home| {
+        fs::write(home.join(".zshenv"), "HISTFILE=$HOME/mine/.history\n").unwrap();
+        None
+    });
+    let home = shell.home().to_path_buf();
+    shell.run("print -r -- $HISTFILE > $HOME/histfile");
+    assert_eq!(
+        fs::read_to_string(home.join("histfile")).unwrap(),
+        format!("{}/mine/.history\n", home.display())
+    );
+}
+
+/// Boots Zsh as if on macOS, with `$HOME/etc-zshrc` in place of `/etc/zshrc`.
+///
+/// Each startup file logs the state it runs in to `$HOME/log`. `zshenv` is
+/// added to the user's `.zshenv`.
+fn boot_like_macos(login: bool, custom: bool, zshenv: &str) -> Shell {
+    let (shell, _) = Shell::boot_with(
+        login,
+        |home| {
+            let zdotdir = user_zdotdir(home, custom);
+            let dir = zdotdir.as_deref().unwrap_or(home);
+            fs::write(
+                home.join("etc-zshrc"),
+                format!(
+                    "print -r -- \"global $options[globalrcs] ${{ZDOTDIR-unset}}\" >> $HOME/log\n\
+                     SHELL_SESSION_DIR=${{ZDOTDIR:-$HOME}}/.zsh_sessions\n{GLOBAL_HISTORY}"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                dir.join(".zshenv"),
+                format!("OSTYPE=darwin24.0\n{zshenv}\n"),
+            )
+            .unwrap();
+            for (file, vars) in [
+                (
+                    ".zshrc",
+                    "${ZDOTDIR-unset} ${SHELL_SESSION_DIR-unset} ${+__zdeck_defer_etc_zshrc}",
+                ),
+                (".zlogin", "${ZDOTDIR-unset}"),
+            ] {
+                fs::write(
+                    dir.join(file),
+                    format!("print -r -- \"{file} $options[globalrcs] {vars}\" >> $HOME/log\n"),
+                )
+                .unwrap();
+            }
+            zdotdir
+        },
+        |shim, home| {
+            let fake = home.join("etc-zshrc");
+            for file in [".zshenv", ".zprofile", ".zshrc"] {
+                let path = shim.join(file);
+                let text = fs::read_to_string(&path).unwrap();
+                fs::write(&path, text.replace("/etc/zshrc", fake.to_str().unwrap())).unwrap();
+            }
+            // The state in which Zsh decides about its next global file.
+            for file in [".zshenv", ".zprofile"] {
+                append(
+                    &shim.join(file),
+                    &format!("print -r -- \"after-{file} $options[globalrcs]\" >> $HOME/log\n"),
+                );
+            }
+        },
+    );
+    shell
+}
+
+#[test]
+fn macos_global_zshrc_runs_once_with_the_users_zdotdir() {
+    for (login, custom) in STARTUPS {
+        let mut shell = boot_like_macos(login, custom, "");
+        let home = shell.home().to_path_buf();
+        let real = if custom {
+            home.join("zd")
+        } else {
+            home.clone()
+        };
+        let zdotdir = if custom {
+            real.display().to_string()
+        } else {
+            "unset".to_owned()
+        };
+        let zshrc = format!(".zshrc on {zdotdir} {}/.zsh_sessions 0", real.display());
+        let global = format!("global on {zdotdir}");
+        let zlogin = format!(".zlogin on {zdotdir}");
+        // `off` right before `.zshrc` keeps Zsh from reading the global file
+        // itself; `/etc/zprofile` and `/etc/zlogin` still see `on`.
+        let expected = if login {
+            vec![
+                "after-.zshenv on",
+                "after-.zprofile off",
+                &global,
+                &zshrc,
+                &zlogin,
+            ]
+        } else {
+            vec!["after-.zshenv off", &global, &zshrc]
+        };
+        let log = fs::read_to_string(home.join("log")).unwrap();
+        assert_eq!(log.lines().collect::<Vec<_>>(), expected);
+
+        shell.run(": zdeck-persisted");
+        shell.exit_and_clean_up();
+        let saved = fs::read_to_string(real.join(".zsh_history")).unwrap();
+        assert!(saved.contains(": zdeck-persisted"), "{saved:?}");
+    }
+}
+
+#[test]
+fn global_zshrc_is_not_forced_on_users_or_other_systems() {
+    for login in [false, true] {
+        // A user who disabled global files stays without them.
+        let shell = boot_like_macos(login, false, "unsetopt global_rcs");
+        let log = fs::read_to_string(shell.home().join("log")).unwrap();
+        assert!(!log.contains("global "), "{log}");
+        assert!(log.contains(".zshrc off unset unset 0"), "{log}");
+        assert!(!log.contains(" on"), "{log}");
+
+        // Elsewhere Zsh keeps reading its own global file, wherever that is.
+        let shell = boot_like_macos(login, false, "OSTYPE=linux-gnu");
+        let log = fs::read_to_string(shell.home().join("log")).unwrap();
+        assert!(!log.contains("global "), "{log}");
+        assert!(!log.contains(" off"), "{log}");
+    }
+}
+
+#[test]
+fn names_report_editor_variables_and_stamp_their_changes() {
+    let (mut shell, boot) = Shell::boot(|home| {
+        fs::write(
+            home.join(".zshrc"),
+            "export VISUAL='code --wait' EDITOR=vim MANPATH=/opt/man:\n",
+        )
+        .unwrap();
+        None
+    });
+    let first = names(&mut shell);
+    assert_eq!(first.visual.as_deref(), Some("code --wait"));
+    assert_eq!(first.editor.as_deref(), Some("vim"));
+    assert_eq!(first.manpath.as_deref(), Some("/opt/man:"));
+    assert!(first.path.is_some());
+
+    let mut stamp = boot.names_stamp;
+    for change in [
+        "export EDITOR=nvim",
+        "unset VISUAL",
+        "export MANPATH=/opt/other",
+    ] {
+        let (_, _, changed) = shell.run(change);
+        assert!(changed.names_stamp > stamp, "{change}");
+        let (_, _, same) = shell.run("true");
+        assert_eq!(same.names_stamp, changed.names_stamp);
+        stamp = changed.names_stamp;
+    }
+    let second = names(&mut shell);
+    assert_eq!(second.visual, None);
+    assert_eq!(second.editor.as_deref(), Some("nvim"));
+    assert_eq!(second.manpath.as_deref(), Some("/opt/other"));
+
+    // The limit counts bytes: 20,000 two-byte characters are too long.
+    shell.run("export EDITOR=${(l:20000::\u{00fc}:)}");
+    let third = names(&mut shell);
+    assert_eq!(third.editor, None);
+    assert_eq!(third.manpath.as_deref(), Some("/opt/other"));
+    let wire = shell.rsp_in.lock().unwrap().clone();
+    assert!(
+        !String::from_utf8_lossy(&wire).contains("\u{00fc}"),
+        "oversized value crossed the wire"
+    );
+}
+
+#[test]
+fn user_precmd_changes_reach_the_same_prompt() {
+    // Works like direnv: the hook edits the environment after a `cd`.
+    let (mut shell, boot) = Shell::boot(|home| {
+        let bin = home.join("proj/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("zdeck-probe-tool"), "#!/bin/sh\n").unwrap();
+        fs::write(
+            home.join(".zshrc"),
+            "_envhook() {\n\
+               if [[ $PWD == $HOME/proj && $path[1] != $PWD/bin ]]; then\n\
+                 path=($PWD/bin $path)\n\
+                 export EDITOR=proj-editor VIRTUAL_ENV=$PWD/venv\n\
+               fi\n\
+               return 7\n\
+             }\n\
+             precmd_functions=(_envhook)\n",
+        )
+        .unwrap();
+        None
+    });
+    let (_, end, before) = shell.run("cd proj; (exit 3)");
+    // The first report precedes the hook, the second follows it.
+    let after = shell.state();
+    assert_eq!(end.args[1], "3");
+    assert_eq!(after.seq, before.seq);
+    assert_eq!((after.exit_code, &after.pipestatus), (3, &vec![3]));
+    assert_eq!(after.cwd, before.cwd);
+    assert_eq!(before.venv, None);
+    assert_eq!(after.venv.as_deref(), Some("venv"));
+    assert!(before.names_stamp >= boot.names_stamp);
+    assert!(after.names_stamp > before.names_stamp);
+    let names = names(&mut shell);
+    assert!(names.path.unwrap().contains("/proj/bin:"));
+    assert_eq!(names.editor.as_deref(), Some("proj-editor"));
+    assert!(names.commands.iter().any(|c| c == "zdeck-probe-tool"));
+
+    // An idle hook causes no second report: the next frame answers `sync`.
+    let (_, _, idle) = shell.run("true");
+    assert_eq!(idle.names_stamp, after.names_stamp);
+    assert_eq!(shell.sync(), b"");
+}
+
+#[test]
+fn precmd_report_precedes_the_prompt_and_survives_one_shot_hooks() {
+    let (mut shell, _) = Shell::boot(no_user_files);
+    shell.run(
+        "_once() { PATH=$HOME/once:$PATH; precmd_functions=(__zdeck_end __zdeck_prompt) }; \
+         precmd_functions=(__zdeck_end _once __zdeck_prompt)",
+    );
+    // `ready` was seen, so the second report is already in the FIFO, ahead of
+    // the answer to a request the host sends after it.
+    shell.request(&ShellRequest::Sync);
+    assert!(matches!(shell.frame(), ShellFrame::State(_)));
+    assert!(matches!(shell.frame(), ShellFrame::Sync { .. }));
+    assert!(names(&mut shell).path.unwrap().contains("/once:"));
 }

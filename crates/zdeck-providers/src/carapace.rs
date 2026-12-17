@@ -2,8 +2,8 @@
 //!
 //! Completions come from `carapace <cmd> export <cmd> <args...>`, which prints
 //! a JSON document describing the candidates for the words typed so far. The
-//! set of completer names is discovered once with `carapace --list`, so unknown
-//! commands never spawn Carapace on every keystroke.
+//! set of completer names is discovered once per live `PATH` with
+//! `carapace --list`, so unknown commands never spawn Carapace on every keystroke.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -16,11 +16,15 @@ use zdeck_core::{
     QueryReply, QueryRequest, SourceId, Suffix,
 };
 
-use crate::pool::run_subprocess_bounded;
+use crate::knowledge::shared_path::SharedPath;
+use crate::pool::BoundedCommand;
+use crate::tool_path::{LocatedTool, ToolLocator};
 use crate::{CancelToken, Provider};
 
 /// Binary looked up on `PATH` when no explicit path is configured.
 const DEFAULT_BINARY: &str = "carapace";
+/// Discovery runs tried by one query while the live `PATH` keeps changing.
+const MAX_DISCOVERY_ATTEMPTS: usize = 3;
 /// Deadline for one `export` query, keeping completion responsive.
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(300);
 /// Deadline for the one-time `--list` discovery, which is slower on cold start.
@@ -31,11 +35,19 @@ const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 /// Provider invoking the local `carapace` binary.
 #[derive(Debug)]
 pub struct CarapaceProvider {
-    binary: PathBuf,
+    binary: ToolLocator,
     timeout: Duration,
     /// Lazily discovered completer names. Only deterministic outcomes are
     /// stored; timeouts and cancellations are retried on the next query.
-    discovered: Mutex<Option<Discovery>>,
+    discovered: Mutex<Option<(DiscoveryKey, Discovery)>>,
+}
+
+/// What a cached [`Discovery`] is about. Any difference makes it stale.
+#[derive(Debug, PartialEq, Eq)]
+struct DiscoveryKey {
+    program: PathBuf,
+    /// Live `PATH` generation, `None` without a [`SharedPath`].
+    generation: Option<u64>,
 }
 
 /// Cached result of `carapace --list`.
@@ -87,8 +99,8 @@ impl Default for CarapaceProvider {
 impl CarapaceProvider {
     /// Creates a provider that runs `carapace` from `PATH` with the default timeout.
     #[must_use]
-    pub fn new() -> Self {
-        Self::with_binary_and_timeout(DEFAULT_BINARY, DEFAULT_TIMEOUT)
+    pub const fn new() -> Self {
+        Self::with_timeout(DEFAULT_TIMEOUT)
     }
 
     /// Creates a provider that runs the Carapace binary at `binary`.
@@ -99,49 +111,79 @@ impl CarapaceProvider {
 
     /// Creates a provider that bounds each `export` query by `timeout`.
     #[must_use]
-    pub fn with_timeout(timeout: Duration) -> Self {
-        Self::with_binary_and_timeout(DEFAULT_BINARY, timeout)
-    }
-
-    /// Creates a provider with both an explicit binary path and query timeout.
-    #[must_use]
-    pub fn with_binary_and_timeout(binary: impl Into<PathBuf>, timeout: Duration) -> Self {
+    pub const fn with_timeout(timeout: Duration) -> Self {
         Self {
-            binary: binary.into(),
+            binary: ToolLocator::new(DEFAULT_BINARY),
             timeout,
             discovered: Mutex::new(None),
         }
     }
 
-    /// Returns whether `command` is a completer Carapace reports.
+    /// Creates a provider with both an explicit binary path and query timeout.
+    #[must_use]
+    pub fn with_binary_and_timeout(binary: impl Into<PathBuf>, timeout: Duration) -> Self {
+        let mut provider = Self::with_timeout(timeout);
+        provider.binary.inject(binary);
+        provider
+    }
+
+    /// Runs the first trusted `carapace` on the live `shared_path` and hands
+    /// it that `PATH`, unless an explicit binary was set.
     ///
-    /// The first call runs `carapace --list` and caches the result.
-    fn is_known_command(&self, command: &str, cancel: &CancelToken) -> Result<bool, QueryError> {
+    /// The discovered completer names, or the fact that Carapace is missing,
+    /// are looked up again whenever the live `PATH` changes.
+    #[must_use]
+    pub fn with_shared_path(mut self, shared_path: SharedPath) -> Self {
+        self.binary.attach(shared_path);
+        self
+    }
+
+    /// Returns the Carapace binary if it has a completer for `command`.
+    ///
+    /// The first call per live `PATH` runs `carapace --list` and caches the
+    /// result. A result that was overtaken by a `PATH` change is discarded.
+    fn tool_for(
+        &self,
+        command: &str,
+        cwd: Option<&str>,
+        cancel: &CancelToken,
+    ) -> Result<Option<LocatedTool>, QueryError> {
         let mut slot = self
             .discovered
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if slot.is_none() {
-            *slot = Some(match self.discover(cancel) {
+        for _ in 0..MAX_DISCOVERY_ATTEMPTS {
+            let tool = self.binary.locate(cwd).ok_or(QueryError::Unavailable)?;
+            let key = DiscoveryKey {
+                program: tool.program.clone(),
+                generation: tool.generation,
+            };
+            if let Some((cached, discovery)) = slot.as_ref()
+                && *cached == key
+            {
+                return match discovery {
+                    Discovery::Known(names) => Ok(names.contains(command).then_some(tool)),
+                    Discovery::Missing => Err(QueryError::Unavailable),
+                };
+            }
+            let discovery = match discover(&tool, cancel) {
                 Ok(names) => Discovery::Known(names),
                 Err(QueryError::Unavailable) => Discovery::Missing,
                 Err(error) => return Err(error),
-            });
+            };
+            // The next round answers from the cache unless `PATH` moved on.
+            if self.binary.generation() == key.generation {
+                *slot = Some((key, discovery));
+            }
         }
-        match slot.as_ref() {
-            Some(Discovery::Known(names)) => Ok(names.contains(command)),
-            Some(Discovery::Missing) | None => Err(QueryError::Unavailable),
-        }
-    }
-
-    fn discover(&self, cancel: &CancelToken) -> Result<BTreeSet<String>, QueryError> {
-        let json = self.run_binary(&["--list"], None, DISCOVERY_TIMEOUT, cancel)?;
-        parse_carapace_list(&json)
+        drop(slot);
+        Err(QueryError::Timeout)
     }
 
     /// Runs `carapace <command> export <command> <args...>` in `cwd` when it is a directory.
     fn export(
         &self,
+        tool: &LocatedTool,
         command: &str,
         args: &[String],
         cwd: Option<&str>,
@@ -150,25 +192,7 @@ impl CarapaceProvider {
         let mut invocation = vec![command, "export", command];
         invocation.extend(args.iter().map(String::as_str));
         let dir = cwd.map(Path::new).filter(|dir| dir.is_dir());
-        self.run_binary(&invocation, dir, self.timeout, cancel)
-    }
-
-    /// Runs the Carapace binary through the bounded runner, so a cancelled or
-    /// timed-out query also kills and reaps any children Carapace spawned.
-    fn run_binary(
-        &self,
-        args: &[&str],
-        cwd: Option<&Path>,
-        timeout: Duration,
-        cancel: &CancelToken,
-    ) -> Result<String, QueryError> {
-        let program = self
-            .binary
-            .to_str()
-            .ok_or_else(|| QueryError::Io("carapace binary path is not valid UTF-8".to_owned()))?;
-        let bytes =
-            run_subprocess_bounded(program, args, cwd, &[], timeout, MAX_OUTPUT_BYTES, cancel)?;
-        String::from_utf8(bytes).map_err(|error| QueryError::InvalidOutput(error.to_string()))
+        run_binary(tool, &invocation, dir, self.timeout, cancel)
     }
 
     fn complete(
@@ -180,11 +204,14 @@ impl CarapaceProvider {
         let Some(command) = context.command.as_deref() else {
             return Ok(Vec::new());
         };
-        if context.word_index == 0 || !self.is_known_command(command, cancel)? {
+        if context.word_index == 0 {
             return Ok(Vec::new());
         }
+        let Some(tool) = self.tool_for(command, Some(cwd), cancel)? else {
+            return Ok(Vec::new());
+        };
         let args = export_args(context);
-        let json = self.export(command, &args, Some(cwd), cancel)?;
+        let json = self.export(&tool, command, &args, Some(cwd), cancel)?;
         Ok(parse_carapace_export(&json, context.word_index)?.candidates)
     }
 
@@ -195,12 +222,12 @@ impl CarapaceProvider {
         flag: Option<&str>,
         cancel: &CancelToken,
     ) -> Result<Option<CommandInfoData>, QueryError> {
-        if !self.is_known_command(command, cancel)? {
+        let Some(tool) = self.tool_for(command, None, cancel)? else {
             return Ok(None);
-        }
+        };
         let mut args = subcommands.to_vec();
         args.push(flag.unwrap_or_default().to_owned());
-        let json = self.export(command, &args, None, cancel)?;
+        let json = self.export(&tool, command, &args, None, cancel)?;
         let parsed = parse_carapace_export(&json, args.len())?;
 
         let active_flag = flag.and_then(|name| {
@@ -214,7 +241,7 @@ impl CarapaceProvider {
             Some((last, parents)) => {
                 let mut parent_args = parents.to_vec();
                 parent_args.push(String::new());
-                let json = self.export(command, &parent_args, None, cancel)?;
+                let json = self.export(&tool, command, &parent_args, None, cancel)?;
                 parse_carapace_export(&json, parent_args.len())?
                     .candidates
                     .into_iter()
@@ -271,6 +298,28 @@ impl Provider for CarapaceProvider {
             outcome: self.execute(&request.kind, cancel),
         }
     }
+}
+
+/// Lists the completer names Carapace knows.
+fn discover(tool: &LocatedTool, cancel: &CancelToken) -> Result<BTreeSet<String>, QueryError> {
+    let json = run_binary(tool, &["--list"], None, DISCOVERY_TIMEOUT, cancel)?;
+    parse_carapace_list(&json)
+}
+
+/// Runs the Carapace binary through the bounded runner, so a cancelled or
+/// timed-out query also kills and reaps any children Carapace spawned.
+fn run_binary(
+    tool: &LocatedTool,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> Result<String, QueryError> {
+    let bytes = BoundedCommand::new(tool.program.as_os_str(), args, timeout, MAX_OUTPUT_BYTES)
+        .cwd(cwd)
+        .path(tool.child_path())
+        .stdout(cancel)?;
+    String::from_utf8(bytes).map_err(|error| QueryError::InvalidOutput(error.to_string()))
 }
 
 /// Builds the words passed after `<cmd> export <cmd>`.

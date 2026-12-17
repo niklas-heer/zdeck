@@ -59,6 +59,7 @@ pub static BUILTIN_SPECS: &[&CommandSpec] = &[
     &tools::GH,
     &tools::MISE,
     &tools::JQ,
+    &tools::BREW,
     &shell::CD,
     &shell::EXPORT,
     &shell::CHMOD,

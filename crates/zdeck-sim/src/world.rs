@@ -921,7 +921,7 @@ impl SimWorld {
                     }
                 }
                 ZshOutput::Frame(frame) => {
-                    self.schedule(Channel::Fifo, Event::Shell(frame), Micros(0));
+                    self.schedule(Channel::Fifo, Event::Shell(*frame), Micros(0));
                 }
                 ZshOutput::Closed { exit_code } => {
                     self.schedule(Channel::Pty, Event::PtyClosed { exit_code }, Micros(0));

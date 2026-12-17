@@ -572,6 +572,46 @@ fn offline_tab_lcp_and_accept_workflow_for_git_checkout_and_tar_bundle() {
 }
 
 #[test]
+fn brew_completes_subcommands_flags_and_contextual_examples() {
+    assert_eq!(values_for("brew inst"), ["install"]);
+    assert_eq!(values_for("brew bun"), ["bundle"]);
+
+    let flags = values_for("brew install --");
+    for flag in ["--cask", "--formula", "--dry-run", "--quiet", "--verbose"] {
+        assert!(flags.contains(&flag.to_owned()), "missing {flag}");
+    }
+    assert!(!flags.contains(&"--greedy".to_owned()));
+    // Package names are never guessed.
+    assert_eq!(values_for("brew install "), EMPTY);
+    // The Brewfile path belongs to `--file`.
+    assert_eq!(values_for("brew bundle --file "), EMPTY);
+
+    let mut h = H::default_prompt();
+    h.stdin(b"brew inst");
+    h.debounce();
+    assert_eq!(menu_values(&h), ["install"]);
+    h.stdin(b"\x1b[B");
+    assert_eq!(submits(&h.stdin(b"\r")), EMPTY);
+    assert_eq!(h.deck.editor_text(), "brew install ");
+
+    h.stdin(b"--ca");
+    h.debounce();
+    assert_eq!(menu_values(&h), ["--cask"]);
+    h.stdin(b"\x1b[B");
+    let DrawerView::Completion {
+        info: Some(info), ..
+    } = &h.deck.view().drawer
+    else {
+        panic!("expected completion info panel for brew install");
+    };
+    assert_eq!(info.title, "brew install");
+    assert_eq!(
+        info.examples.first().map(String::as_str),
+        Some("brew install --cask firefox")
+    );
+}
+
+#[test]
 fn every_builtin_example_and_cursor_position_produces_well_formed_unique_candidates() {
     use zdeck_core::info::builtin::BUILTIN_SPECS;
 

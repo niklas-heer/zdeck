@@ -276,7 +276,7 @@ impl Deck {
                 id: TimerId::COMPLETION_DEBOUNCE,
                 after: self.config.completion_debounce,
             });
-            if !text.contains('\n') {
+            if !text.contains('\n') && !self.names_pending() {
                 effects.push(Effect::StartQuery(QueryRequest {
                     generation: self.generation,
                     source: SourceId::Atuin,

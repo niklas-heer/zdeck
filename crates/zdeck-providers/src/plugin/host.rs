@@ -13,7 +13,9 @@ use std::time::Duration;
 use morrow::{HostError, HostValue, IntoValue};
 
 use crate::CancelToken;
-use crate::pool::run_subprocess_bounded_with_status;
+use crate::knowledge::shared_path::SharedPath;
+use crate::pool::BoundedCommand;
+use crate::tool_path::ToolLocator;
 
 use super::bindings::ExternCall;
 use super::capabilities::CapabilityPolicy;
@@ -256,6 +258,7 @@ pub fn dispatch_host_call(
 /// the confined project-file reader, and the safe SSH config parser.
 #[derive(Debug)]
 pub struct SystemPluginHost {
+    git: ToolLocator,
     git_timeout: Duration,
     /// Overrides the SSH directory (default `$HOME/.ssh`), mainly for tests.
     ssh_dir: Option<PathBuf>,
@@ -267,6 +270,7 @@ impl Clone for SystemPluginHost {
     /// Clones the configuration; the clone starts with an empty file cache.
     fn clone(&self) -> Self {
         Self {
+            git: self.git.clone(),
             git_timeout: self.git_timeout,
             ssh_dir: self.ssh_dir.clone(),
             project_files: ProjectFileCache::new(),
@@ -285,6 +289,7 @@ impl SystemPluginHost {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            git: ToolLocator::new("git"),
             git_timeout: DEFAULT_GIT_TIMEOUT,
             ssh_dir: None,
             project_files: ProjectFileCache::new(),
@@ -295,6 +300,14 @@ impl SystemPluginHost {
     #[must_use]
     pub const fn with_git_timeout(mut self, timeout: Duration) -> Self {
         self.git_timeout = timeout;
+        self
+    }
+
+    /// Runs the first trusted `git` on the live `shared_path`, never one from
+    /// the queried repository, instead of the one on `zdeck`'s own `PATH`.
+    #[must_use]
+    pub fn with_shared_path(mut self, shared_path: SharedPath) -> Self {
+        self.git.attach(shared_path);
         self
     }
 
@@ -315,6 +328,9 @@ impl SystemPluginHost {
         if cwd.is_empty() {
             return Vec::new();
         }
+        let Some(git) = self.git.locate(Some(cwd)) else {
+            return Vec::new();
+        };
         let mut args = Vec::with_capacity(
             2_usize
                 .saturating_add(SAFE_GIT_CONFIG.len())
@@ -327,15 +343,15 @@ impl SystemPluginHost {
         args.push("--no-optional-locks");
         args.extend_from_slice(subcommand);
 
-        let output = run_subprocess_bounded_with_status(
-            "git",
+        let output = BoundedCommand::new(
+            git.program.as_os_str(),
             &args,
-            None,
-            &[("LC_ALL", "C"), ("GIT_TERMINAL_PROMPT", "0")],
             self.git_timeout,
             MAX_GIT_STDOUT_BYTES,
-            cancel,
-        );
+        )
+        .path(git.child_path())
+        .env(&[("LC_ALL", "C"), ("GIT_TERMINAL_PROMPT", "0")])
+        .output(cancel);
         match output {
             Ok(out) if out.status.success() => {
                 let text = String::from_utf8_lossy(&out.stdout);

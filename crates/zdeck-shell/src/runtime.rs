@@ -10,6 +10,9 @@
 //! └── rsp              response FIFO, shell -> host (mode 0600)
 //! ```
 //!
+//! When `$XDG_RUNTIME_DIR` exists but cannot hold the directory, for example
+//! because it is read-only, the system temporary directory takes its place.
+//!
 //! The directory is removed on [`Drop`] or by [`RuntimeDir::cleanup`].
 
 use std::ffi::{OsStr, OsString};
@@ -46,8 +49,9 @@ pub struct RuntimeDir {
 }
 
 impl RuntimeDir {
-    /// Creates the runtime directory under `$XDG_RUNTIME_DIR` (or `/tmp`),
-    /// writes the shim scripts, and creates both FIFOs with `mkfifo -m 0600`.
+    /// Creates the runtime directory under `$XDG_RUNTIME_DIR` (or a temporary
+    /// directory when that is unset or unusable), writes the shim scripts, and
+    /// creates both FIFOs with `mkfifo -m 0600`.
     ///
     /// # Errors
     /// Returns an `io::Error` if the nonce is not 1–64 hex digits or any
@@ -58,7 +62,8 @@ impl RuntimeDir {
 
     /// Like [`RuntimeDir::create`], but creates each FIFO with `make_fifo`.
     ///
-    /// `make_fifo` receives the FIFO path and must create it with mode 0600.
+    /// `make_fifo` receives the FIFO path and must create it with mode 0600. It
+    /// runs again for another path when `$XDG_RUNTIME_DIR` turns out unusable.
     ///
     /// # Errors
     /// Returns an `io::Error` if the nonce is invalid, creation fails, or
@@ -67,8 +72,7 @@ impl RuntimeDir {
     where
         F: FnMut(&Path) -> io::Result<()>,
     {
-        let (parent, prefix) = default_parent();
-        Self::create_in(&parent, prefix, nonce, make_fifo)
+        Self::create_for_shell(ShellKind::Zsh, nonce, false, make_fifo)
     }
 
     /// Like [`RuntimeDir::create_with_fifos`], but writes the shim files for
@@ -89,8 +93,39 @@ impl RuntimeDir {
     where
         F: FnMut(&Path) -> io::Result<()>,
     {
-        let (parent, prefix) = default_parent();
-        Self::create_in_for_shell(&parent, prefix, kind, nonce, login, make_fifo)
+        let candidates = default_parents();
+        Self::create_in_first_usable(&candidates, kind, nonce, login, make_fifo)
+    }
+
+    /// Creates the runtime directory under the first of `candidates`, given as
+    /// `(parent, prefix)` pairs, where every step succeeds.
+    fn create_in_first_usable<F>(
+        candidates: &[(PathBuf, &str)],
+        kind: ShellKind,
+        nonce: &str,
+        login: bool,
+        mut make_fifo: F,
+    ) -> io::Result<Self>
+    where
+        F: FnMut(&Path) -> io::Result<()>,
+    {
+        // No candidate can fix a bad nonce.
+        validate_nonce(nonce)?;
+        let mut failures = Vec::new();
+        let mut last_kind = io::ErrorKind::NotFound;
+        for (parent, prefix) in candidates {
+            match Self::create_in_for_shell(parent, prefix, kind, nonce, login, &mut make_fifo) {
+                Ok(dir) => return Ok(dir),
+                Err(err) => {
+                    last_kind = err.kind();
+                    failures.push(format!("{}: {err}", parent.display()));
+                }
+            }
+        }
+        Err(io::Error::new(
+            last_kind,
+            format!("no usable runtime directory ({})", failures.join("; ")),
+        ))
     }
 
     /// Creates the runtime directory as `<parent>/<prefix><pid>-<n>`.
@@ -280,12 +315,17 @@ fn remove(root: &Path) -> io::Result<()> {
     }
 }
 
-/// Chooses `$XDG_RUNTIME_DIR/zdeck-` when usable, else `/tmp/zd-`.
-fn default_parent() -> (PathBuf, &'static str) {
+/// Lists where to create the runtime directory, best place first:
+/// `$XDG_RUNTIME_DIR/zdeck-` and then the system temporary directory as a
+/// fallback, or only `/tmp/zd-` without a `$XDG_RUNTIME_DIR` directory.
+fn default_parents() -> Vec<(PathBuf, &'static str)> {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute() && dir.is_dir())
-        .map_or_else(|| (PathBuf::from("/tmp"), "zd-"), |dir| (dir, "zdeck-"))
+        .map_or_else(
+            || vec![(PathBuf::from("/tmp"), "zd-")],
+            |dir| vec![(dir, "zdeck-"), (std::env::temp_dir(), "zd-")],
+        )
 }
 
 fn create_unique_dir(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
@@ -296,7 +336,11 @@ fn create_unique_dir(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
         match DirBuilder::new().mode(0o700).create(&path) {
             Ok(()) => {
                 // Guard against a permissive umask-independent mode on exotic filesystems.
-                fs::set_permissions(&path, Permissions::from_mode(0o700))?;
+                if let Err(err) = fs::set_permissions(&path, Permissions::from_mode(0o700)) {
+                    // Best effort: the permission error is the one worth reporting.
+                    let _ignored = fs::remove_dir(&path);
+                    return Err(err);
+                }
                 return Ok(path);
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
@@ -418,6 +462,67 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("not a FIFO"));
         assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn unusable_first_parent_falls_back_to_the_next_one() {
+        let base = tempfile::tempdir().unwrap();
+        let good = base.path().join("good");
+        fs::create_dir(&good).unwrap();
+        let candidates = [
+            (base.path().join("missing"), "zdeck-"),
+            (good.clone(), "zd-"),
+        ];
+        let create = |candidates: &[(PathBuf, &str)], nonce: &str| {
+            RuntimeDir::create_in_first_usable(
+                candidates,
+                ShellKind::Zsh,
+                nonce,
+                false,
+                mkfifo_command,
+            )
+        };
+        let dir = create(&candidates, NONCE).unwrap();
+        assert_eq!(dir.root().parent(), Some(good.as_path()));
+        assert_eq!(mode(dir.root()), 0o700);
+
+        // A failure after `mkdir` falls back too and leaves nothing behind.
+        let other = base.path().join("other");
+        fs::create_dir(&other).unwrap();
+        let mut calls = 0_u32;
+        let moved = RuntimeDir::create_in_first_usable(
+            &[(other.clone(), "zdeck-"), (good.clone(), "zd-")],
+            ShellKind::Zsh,
+            NONCE,
+            false,
+            |path: &Path| {
+                calls = calls.saturating_add(1);
+                if path.starts_with(&other) {
+                    return Err(io::Error::from(io::ErrorKind::Unsupported));
+                }
+                mkfifo_command(path)
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(moved.root().parent(), Some(good.as_path()));
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+
+        // When nothing works, the error names every place that was tried.
+        let gone = [
+            (base.path().join("missing"), "zdeck-"),
+            (base.path().join("absent"), "zd-"),
+        ];
+        let err = create(&gone, NONCE).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        let text = err.to_string();
+        assert!(
+            text.contains("missing") && text.contains("absent"),
+            "{text}"
+        );
+        // A bad nonce is the caller's mistake, not the directory's.
+        let err = create(&candidates, "xyz").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

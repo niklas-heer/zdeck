@@ -11,6 +11,8 @@ use zdeck_core::{
     QueryReply, QueryRequest, SourceId, Suffix,
 };
 
+use crate::knowledge::shared_path::SharedPath;
+use crate::tool_path::ToolLocator;
 use crate::{CancelToken, Provider};
 
 /// Default deadline for one `zoxide query` subprocess.
@@ -28,7 +30,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(2);
 /// Provider querying the local `zoxide` database.
 #[derive(Debug, Clone)]
 pub struct ZoxideProvider {
-    binary: PathBuf,
+    binary: ToolLocator,
     data_dir: Option<PathBuf>,
     timeout: Duration,
 }
@@ -43,9 +45,9 @@ impl ZoxideProvider {
     /// Creates a provider that runs `zoxide` from `PATH` with the default
     /// data directory and a 300 ms deadline.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            binary: PathBuf::from("zoxide"),
+            binary: ToolLocator::new("zoxide"),
             data_dir: None,
             timeout: DEFAULT_TIMEOUT,
         }
@@ -54,7 +56,15 @@ impl ZoxideProvider {
     /// Uses the `zoxide` executable at `path` instead of the one on `PATH`.
     #[must_use]
     pub fn with_binary(mut self, path: impl Into<PathBuf>) -> Self {
-        self.binary = path.into();
+        self.binary.inject(path);
+        self
+    }
+
+    /// Runs the first trusted `zoxide` on the live `shared_path` and hands it
+    /// that `PATH`, unless [`Self::with_binary`] set another executable.
+    #[must_use]
+    pub fn with_shared_path(mut self, shared_path: SharedPath) -> Self {
+        self.binary.attach(shared_path);
         self
     }
 
@@ -75,14 +85,18 @@ impl ZoxideProvider {
     fn execute(&self, kind: &QueryKind, cancel: &CancelToken) -> Result<QueryData, QueryError> {
         match kind {
             QueryKind::Directories { query, limit } => {
-                let entries = self.query_directories(query, *limit, cancel)?;
+                let entries = self.query_directories(query, None, *limit, cancel)?;
                 Ok(QueryData::Directories(entries))
             }
-            QueryKind::Complete { context, .. }
+            QueryKind::Complete { context, cwd, .. }
                 if context.position_kind == CursorPositionKind::DirectoryArg =>
             {
-                let entries =
-                    self.query_directories(&context.current_word, COMPLETION_LIMIT, cancel)?;
+                let entries = self.query_directories(
+                    &context.current_word,
+                    Some(cwd),
+                    COMPLETION_LIMIT,
+                    cancel,
+                )?;
                 Ok(QueryData::Candidates(
                     entries.into_iter().map(candidate_from_entry).collect(),
                 ))
@@ -95,30 +109,40 @@ impl ZoxideProvider {
     fn query_directories(
         &self,
         query: &str,
+        cwd: Option<&str>,
         limit: usize,
         cancel: &CancelToken,
     ) -> Result<Vec<DirectoryEntry>, QueryError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let output = self.run_query(query, cancel)?;
+        let output = self.run_query(query, cwd, cancel)?;
         let mut entries = parse_zoxide_scores(&output);
         entries.truncate(limit);
         Ok(entries)
     }
 
-    fn run_query(&self, query: &str, cancel: &CancelToken) -> Result<String, QueryError> {
+    fn run_query(
+        &self,
+        query: &str,
+        cwd: Option<&str>,
+        cancel: &CancelToken,
+    ) -> Result<String, QueryError> {
         if cancel.is_cancelled() {
             return Err(QueryError::Cancelled);
         }
 
-        let mut command = Command::new(&self.binary);
+        let tool = self.binary.locate(cwd).ok_or(QueryError::Unavailable)?;
+        let mut command = Command::new(&tool.program);
         command
             .args(["query", "--list", "--score", "--"])
             .args(query.split_whitespace())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if let Some(path) = tool.child_path() {
+            command.env("PATH", path);
+        }
         if let Some(dir) = &self.data_dir {
             command.env("_ZO_DATA_DIR", dir);
         }

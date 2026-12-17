@@ -687,3 +687,330 @@ pub static JQ: CommandSpec = CommandSpec::new("jq", "Command-line JSON processor
         "jq -c '.[] | {id, name}' data.json",
         "jq -S '.' config.json",
     ]);
+
+/// `brew` (Homebrew).
+///
+/// `--json` takes its optional version attached (`--json=v2`), so it never
+/// consumes the following word.
+pub static BREW: CommandSpec =
+    CommandSpec::new("brew", "Install and manage packages with Homebrew")
+        .args("<command> [<formula | cask>...]")
+        .flags(&[
+            FlagSpec::both("-q", "--quiet", "Make some output quieter"),
+            FlagSpec::both("-v", "--verbose", "Make some output more verbose"),
+            FlagSpec::both("-d", "--debug", "Show debugging information"),
+        ])
+        .inherit_flags()
+        .subcommands(&[
+            CommandSpec::new("install", "Install formulae or casks")
+                .args("<formula | cask>...")
+                .flags(&[
+                    BREW_FORMULA,
+                    BREW_CASK,
+                    FlagSpec::both("-n", "--dry-run", "Show what would be installed"),
+                    FlagSpec::both("-y", "--no-ask", "Do not ask for confirmation"),
+                    FlagSpec::both("-f", "--force", "Overwrite existing files or versions"),
+                    FlagSpec::both(
+                        "-s",
+                        "--build-from-source",
+                        "Compile instead of using a bottle",
+                    ),
+                    FlagSpec::long("--HEAD", "Install the latest development version"),
+                    FlagSpec::long("--only-dependencies", "Install only the dependencies"),
+                    FlagSpec::long("--overwrite", "Delete conflicting files while linking"),
+                    FlagSpec::long("--adopt", "Take over an app that is already installed"),
+                ])
+                .examples(&[
+                    "brew install ripgrep",
+                    "brew install --cask firefox",
+                    "brew install --dry-run ffmpeg",
+                ]),
+            CommandSpec::new("uninstall", "Uninstall formulae or casks")
+                .aliases(&["remove", "rm"])
+                .args("<installed formula | cask>...")
+                .flags(&[
+                    BREW_FORMULA,
+                    BREW_CASK,
+                    FlagSpec::both("-n", "--dry-run", "Show what would be uninstalled"),
+                    FlagSpec::both("-f", "--force", "Delete every installed version"),
+                    FlagSpec::long("--zap", "Remove all files associated with a cask"),
+                    FlagSpec::long(
+                        "--ignore-dependencies",
+                        "Uninstall even when other formulae need it",
+                    ),
+                ])
+                .examples(&[
+                    "brew uninstall ripgrep",
+                    "brew uninstall --cask firefox",
+                    "brew uninstall --zap --cask firefox",
+                ]),
+            CommandSpec::new("upgrade", "Upgrade outdated formulae and casks")
+                .args("[<installed formula | cask>...]")
+                .flags(&[
+                    BREW_FORMULA,
+                    BREW_CASK,
+                    BREW_GREEDY,
+                    FlagSpec::both("-n", "--dry-run", "Show what would be upgraded"),
+                    FlagSpec::both("-y", "--no-ask", "Do not ask for confirmation"),
+                    FlagSpec::both("-f", "--force", "Overwrite existing files or versions"),
+                    FlagSpec::both(
+                        "-s",
+                        "--build-from-source",
+                        "Compile instead of using a bottle",
+                    ),
+                ])
+                .examples(&[
+                    "brew upgrade",
+                    "brew upgrade --dry-run",
+                    "brew upgrade --cask --greedy",
+                ]),
+            CommandSpec::new(
+                "update",
+                "Fetch the newest Homebrew and package definitions",
+            )
+            .aliases(&["up"])
+            .flags(&[FlagSpec::both(
+                "-f",
+                "--force",
+                "Always do a slower, full update check",
+            )])
+            .examples(&["brew update", "brew update && brew upgrade"]),
+            CommandSpec::new("search", "Search for formulae and casks by name")
+                .args("<text | /regex/>...")
+                .flags(&[
+                    BREW_FORMULA,
+                    BREW_CASK,
+                    FlagSpec::long("--desc", "Search descriptions as well as names"),
+                ])
+                .examples(&["brew search postgres", "brew search --cask '/^visual/'"]),
+            CommandSpec::new("info", "Show details about formulae, casks, or Homebrew")
+                .aliases(&["abv"])
+                .args("[<formula | cask>...]")
+                .flags(&[
+                    BREW_FORMULA,
+                    BREW_CASK,
+                    FlagSpec::long("--json", "Print JSON (--json=v2 includes casks)"),
+                    FlagSpec::long("--installed", "Limit output to installed packages"),
+                    FlagSpec::long("--analytics", "Show install statistics"),
+                    FlagSpec::long("--github", "Open the package source on GitHub"),
+                ])
+                .examples(&["brew info ripgrep", "brew info --json=v2 ripgrep"]),
+            CommandSpec::new("list", "List installed packages or the files of one")
+                .aliases(&["ls"])
+                .args("[<installed formula | cask>...]")
+                .flags(&[
+                    BREW_FORMULA,
+                    BREW_CASK,
+                    FlagSpec::long("--versions", "Show installed version numbers"),
+                    FlagSpec::long("--pinned", "List only pinned packages"),
+                    FlagSpec::long("--full-name", "Print fully-qualified names"),
+                    FlagSpec::long("--json", "Print installed packages as JSON"),
+                    FlagSpec::short("-1", "Print one entry per line"),
+                ])
+                .examples(&[
+                    "brew list --versions",
+                    "brew list --cask",
+                    "brew list ripgrep",
+                ]),
+            CommandSpec::new("outdated", "List packages that have a newer version")
+                .args("[<formula | cask>...]")
+                .flags(&[
+                    BREW_FORMULA,
+                    BREW_CASK,
+                    BREW_GREEDY,
+                    FlagSpec::long("--json", "Print JSON (--json=v2)"),
+                ])
+                .examples(&["brew outdated", "brew outdated --greedy"]),
+            CommandSpec::new("cleanup", "Remove old versions and stale downloads")
+                .args("[<formula | cask>...]")
+                .flags(&[
+                    FlagSpec::both("-n", "--dry-run", "Show what would be removed"),
+                    FlagSpec::both("-s", "--scrub", "Also remove the latest downloads"),
+                    FlagSpec::long("--prune", "Remove cache files older than <days>")
+                        .arg("<days | all>"),
+                ])
+                .examples(&["brew cleanup --dry-run", "brew cleanup --prune=all"]),
+            CommandSpec::new("doctor", "Check the system for potential problems")
+                .aliases(&["dr"])
+                .flags(&[FlagSpec::long(
+                    "--list-checks",
+                    "List all diagnostic checks",
+                )])
+                .examples(&["brew doctor"]),
+            CommandSpec::new("tap", "Add a package repository, or list added ones")
+                .args("[<user>/<repo>] [<url>]")
+                .flags(&[
+                    FlagSpec::long("--custom-remote", "Change the URL of an existing tap"),
+                    FlagSpec::long("--repair", "Repair a tap's links and remote branches"),
+                ])
+                .examples(&["brew tap", "brew tap user/repo"]),
+            CommandSpec::new("untap", "Remove a package repository")
+                .args("<user>/<repo>...")
+                .flags(&[FlagSpec::both(
+                    "-f",
+                    "--force",
+                    "Untap even when its packages are installed",
+                )])
+                .examples(&["brew untap user/repo"]),
+            CommandSpec::new("bundle", "Install or record packages with a Brewfile")
+                .flags(&[
+                    FlagSpec::long("--file", "Use the Brewfile at <path>").arg("<path>"),
+                    FlagSpec::both("-g", "--global", "Use the global Brewfile"),
+                ])
+                .inherit_flags()
+                .subcommands(&[
+                    CommandSpec::new("install", "Install everything in the Brewfile")
+                        .flags(&[FlagSpec::long(
+                            "--no-upgrade",
+                            "Do not upgrade outdated packages",
+                        )])
+                        .examples(&["brew bundle install --file ./Brewfile"]),
+                    CommandSpec::new("dump", "Write installed packages to a Brewfile")
+                        .flags(&[FlagSpec::both(
+                            "-f",
+                            "--force",
+                            "Overwrite an existing Brewfile",
+                        )])
+                        .examples(&["brew bundle dump --global --force"]),
+                    CommandSpec::new("check", "Check that the Brewfile is fully installed")
+                        .examples(&["brew bundle check --verbose"]),
+                    CommandSpec::new("cleanup", "Uninstall packages missing from the Brewfile")
+                        .flags(&[
+                            FlagSpec::both("-f", "--force", "Actually uninstall the packages"),
+                            FlagSpec::long("--zap", "Zap casks instead of uninstalling them"),
+                        ])
+                        .examples(&["brew bundle cleanup"]),
+                    CommandSpec::new("list", "List the entries in the Brewfile")
+                        .flags(&[
+                            FlagSpec::long("--all", "List every kind of entry"),
+                            FlagSpec::long("--formula", "List formulae"),
+                            FlagSpec::long("--cask", "List casks"),
+                        ])
+                        .examples(&["brew bundle list --all"]),
+                    CommandSpec::new("edit", "Open the Brewfile in your editor")
+                        .examples(&["brew bundle edit --global"]),
+                ])
+                .examples(&[
+                    "brew bundle",
+                    "brew bundle --file ./Brewfile",
+                    "brew bundle dump --global --force",
+                ]),
+            CommandSpec::new("services", "Manage background services")
+                .subcommands(&[
+                    CommandSpec::new("list", "List managed services")
+                        .flags(&[BREW_SERVICES_JSON])
+                        .examples(&["brew services list"]),
+                    CommandSpec::new("info", "Show the state of a service")
+                        .args("<formula>")
+                        .flags(&[BREW_SERVICES_ALL, BREW_SERVICES_JSON])
+                        .examples(&["brew services info postgresql@17"]),
+                    CommandSpec::new("start", "Start a service now and at login")
+                        .args("<formula>")
+                        .flags(&[BREW_SERVICES_ALL, BREW_SERVICES_FILE])
+                        .examples(&["brew services start postgresql@17"]),
+                    CommandSpec::new("run", "Start a service without starting it at login")
+                        .args("<formula>")
+                        .flags(&[BREW_SERVICES_ALL, BREW_SERVICES_FILE])
+                        .examples(&["brew services run redis"]),
+                    CommandSpec::new("stop", "Stop a service and its start at login")
+                        .args("<formula>")
+                        .flags(&[
+                            BREW_SERVICES_ALL,
+                            FlagSpec::long("--keep", "Keep starting the service at login"),
+                        ])
+                        .examples(&["brew services stop redis"]),
+                    CommandSpec::new("restart", "Restart a service now and start it at login")
+                        .args("<formula>")
+                        .flags(&[BREW_SERVICES_ALL, BREW_SERVICES_FILE])
+                        .examples(&["brew services restart redis"]),
+                    CommandSpec::new("kill", "Stop a service but keep its start at login")
+                        .args("<formula>")
+                        .flags(&[BREW_SERVICES_ALL])
+                        .examples(&["brew services kill redis"]),
+                    CommandSpec::new("cleanup", "Remove all unused services")
+                        .examples(&["brew services cleanup"]),
+                ])
+                .examples(&["brew services list", "brew services restart postgresql@17"]),
+            CommandSpec::new("reinstall", "Uninstall and install a package again")
+                .args("<formula | cask>...")
+                .flags(&[
+                    BREW_FORMULA,
+                    BREW_CASK,
+                    FlagSpec::both("-y", "--no-ask", "Do not ask for confirmation"),
+                    FlagSpec::both("-f", "--force", "Overwrite existing files or versions"),
+                    FlagSpec::both(
+                        "-s",
+                        "--build-from-source",
+                        "Compile instead of using a bottle",
+                    ),
+                    FlagSpec::long("--zap", "Remove all files associated with a cask"),
+                ])
+                .examples(&["brew reinstall ripgrep", "brew reinstall --cask firefox"]),
+            CommandSpec::new("pin", "Hold packages back from upgrades")
+                .args("<installed formula | cask>...")
+                .flags(&[BREW_FORMULA, BREW_CASK])
+                .examples(&["brew pin node"]),
+            CommandSpec::new("unpin", "Allow pinned packages to be upgraded again")
+                .args("<installed formula | cask>...")
+                .flags(&[BREW_FORMULA, BREW_CASK])
+                .examples(&["brew unpin node"]),
+            CommandSpec::new("link", "Link an installed package into Homebrew's prefix")
+                .aliases(&["ln"])
+                .args("<installed formula | cask>...")
+                .flags(&[
+                    BREW_FORMULA,
+                    BREW_CASK,
+                    FlagSpec::both("-n", "--dry-run", "Show what would be linked"),
+                    FlagSpec::both("-f", "--force", "Allow linking keg-only formulae"),
+                    FlagSpec::long("--overwrite", "Delete conflicting files while linking"),
+                ])
+                .examples(&["brew link --overwrite node", "brew link --dry-run node"]),
+            CommandSpec::new("deps", "Show the dependencies of packages")
+                .args("[<formula | cask>...]")
+                .flags(&[
+                    BREW_FORMULA,
+                    BREW_CASK,
+                    FlagSpec::long("--tree", "Show dependencies as a tree"),
+                    FlagSpec::both("-1", "--direct", "Show only direct dependencies"),
+                    FlagSpec::long("--installed", "Show dependencies of installed packages"),
+                    FlagSpec::long("--missing", "Show only missing dependencies"),
+                    FlagSpec::long("--include-build", "Include build dependencies"),
+                ])
+                .examples(&["brew deps --tree ffmpeg", "brew deps --installed"]),
+            CommandSpec::new("autoremove", "Uninstall dependencies nothing needs anymore")
+                .flags(&[FlagSpec::both(
+                    "-n",
+                    "--dry-run",
+                    "Show what would be uninstalled",
+                )])
+                .examples(&["brew autoremove --dry-run"]),
+            CommandSpec::new("leaves", "List formulae nothing else depends on")
+                .flags(&[
+                    FlagSpec::both(
+                        "-r",
+                        "--installed-on-request",
+                        "Only list formulae you installed yourself",
+                    ),
+                    FlagSpec::both(
+                        "-p",
+                        "--installed-as-dependency",
+                        "Only list formulae installed as dependencies",
+                    ),
+                ])
+                .examples(&["brew leaves --installed-on-request"]),
+        ])
+        .examples(&[
+            "brew install ripgrep",
+            "brew update && brew upgrade",
+            "brew search postgres",
+            "brew bundle --file ./Brewfile",
+        ]);
+
+const BREW_FORMULA: FlagSpec = FlagSpec::long("--formula", "Treat names as formulae only");
+const BREW_CASK: FlagSpec = FlagSpec::long("--cask", "Treat names as casks only");
+const BREW_GREEDY: FlagSpec =
+    FlagSpec::both("-g", "--greedy", "Include casks that update themselves");
+const BREW_SERVICES_ALL: FlagSpec = FlagSpec::long("--all", "Act on all services");
+const BREW_SERVICES_JSON: FlagSpec = FlagSpec::long("--json", "Print JSON");
+const BREW_SERVICES_FILE: FlagSpec =
+    FlagSpec::long("--file", "Use the service file at <path>").arg("<path>");

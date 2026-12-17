@@ -30,7 +30,7 @@ fn frames(outputs: &[ZshOutput]) -> Vec<ShellFrame> {
     outputs
         .iter()
         .filter_map(|o| match o {
-            ZshOutput::Frame(f) => Some(f.clone()),
+            ZshOutput::Frame(f) => Some((**f).clone()),
             _ => None,
         })
         .collect()
@@ -399,7 +399,7 @@ fn boot_emits_state_then_end_then_ready() {
     let out = zsh.boot(Micros(1_500_000));
     assert_eq!(out.len(), 3);
     assert!(
-        matches!(&out[0], ZshOutput::Frame(ShellFrame::State(m)) if m.seq.0 == 1 && m.cwd == "/home/sim")
+        matches!(&out[0], ZshOutput::Frame(f) if matches!(&**f, ShellFrame::State(m) if m.seq.0 == 1 && m.cwd == "/home/sim"))
     );
     assert_eq!(out[1], ZshOutput::Pty(marker("end;1;0;1700000001.500000")));
     assert_eq!(out[2], ZshOutput::Pty(marker("ready;1")));

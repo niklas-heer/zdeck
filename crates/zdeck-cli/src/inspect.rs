@@ -15,19 +15,21 @@
 //!   manual review before submission.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use zdeck_core::output::{is_invisible, quote_literal_word, sensitive_script};
 use zdeck_core::{ProjectTask, Role, StyledSpan, TaskPreview};
-use zdeck_providers::CancelToken;
+use zdeck_providers::knowledge::shared_path::SharedPath;
 use zdeck_providers::plugin::fs_safe::{
     Probe, is_denied_component, open_confined_regular, open_dir,
 };
-use zdeck_providers::pool::run_subprocess_bounded_with_status;
+use zdeck_providers::pool::BoundedCommand;
+use zdeck_providers::{CancelToken, resolve_trusted_tool, trusted_child_path};
 
 /// Maximum total preview lines returned by [`file`], including the title row.
 const MAX_PREVIEW_LINES: usize = 40;
@@ -216,27 +218,26 @@ pub(crate) fn file(root: &str, relative: &str) -> Vec<Vec<StyledSpan>> {
 /// commit inspection tasks. Every task carries `workspace: None` and only
 /// stages an editable shell command at the prompt for manual review before
 /// submission. Returns an empty vector when `cwd` is outside a Git worktree or
-/// when `git` is unavailable.
+/// when the live `$PATH` in `shared_path` has no trusted `git`.
 #[must_use]
 #[allow(clippy::redundant_pub_crate)]
-pub(crate) fn git(cwd: &str) -> Vec<ProjectTask> {
+pub(crate) fn git(cwd: &str, shared_path: &SharedPath) -> Vec<ProjectTask> {
     if cwd.is_empty() || cwd.contains('\0') {
         return Vec::new();
     }
-    let cancel = CancelToken::new();
-    let started = Instant::now();
-
-    let Some(repo) = resolve_repo(cwd, started, &cancel) else {
+    let Some(git) = GitRunner::locate(shared_path, Path::new(cwd)) else {
         return Vec::new();
     };
-    let Some(status) = fetch_status(&repo.toplevel, started, &cancel) else {
+    let Some(repo) = resolve_repo(cwd, &git) else {
+        return Vec::new();
+    };
+    let Some(status) = fetch_status(&repo.toplevel, &git) else {
         return Vec::new();
     };
     let ctx = GitCtx {
         repo: &repo,
         status: &status,
-        started,
-        cancel: &cancel,
+        git: &git,
     };
 
     let mut tasks = Vec::new();
@@ -1300,8 +1301,7 @@ impl ChangeKind {
 struct GitCtx<'a> {
     repo: &'a RepoInfo,
     status: &'a RepoStatus,
-    started: Instant,
-    cancel: &'a CancelToken,
+    git: &'a GitRunner,
 }
 
 /// One changed path reported by `git status`.
@@ -1349,19 +1349,36 @@ enum GitOutput {
     Failed,
 }
 
+/// The `git` used for one discovery, with its environment and time budget.
+struct GitRunner {
+    program: PathBuf,
+    /// Live `$PATH` without entries the repository could control.
+    child_path: OsString,
+    started: Instant,
+    cancel: CancelToken,
+}
+
+impl GitRunner {
+    /// Finds the first trusted `git` on the live `$PATH` for a query about
+    /// `cwd`, never one planted in the repository around it.
+    fn locate(shared_path: &SharedPath, cwd: &Path) -> Option<Self> {
+        let snapshot = shared_path.snapshot();
+        Some(Self {
+            program: resolve_trusted_tool("git", &snapshot, Some(cwd))?,
+            child_path: trusted_child_path(&snapshot, Some(cwd)),
+            started: Instant::now(),
+            cancel: CancelToken::new(),
+        })
+    }
+}
+
 fn remaining_budget(started: Instant) -> Option<Duration> {
     let left = GIT_TOTAL_BUDGET.saturating_sub(started.elapsed());
     (!left.is_zero()).then(|| left.min(GIT_CALL_TIMEOUT))
 }
 
-fn run_git(
-    dir: &str,
-    subcommand: &[&str],
-    max_bytes: usize,
-    started: Instant,
-    cancel: &CancelToken,
-) -> GitOutput {
-    let Some(timeout) = remaining_budget(started) else {
+fn run_git(dir: &str, subcommand: &[&str], max_bytes: usize, git: &GitRunner) -> GitOutput {
+    let Some(timeout) = remaining_budget(git.started) else {
         return GitOutput::Failed;
     };
     let mut args = Vec::with_capacity(
@@ -1376,22 +1393,23 @@ fn run_git(
     args.push("--no-optional-locks");
     args.extend_from_slice(subcommand);
 
-    match run_subprocess_bounded_with_status(
-        "git", &args, None, GIT_ENV, timeout, max_bytes, cancel,
-    ) {
+    let output = BoundedCommand::new(git.program.as_os_str(), &args, timeout, max_bytes)
+        .env(GIT_ENV)
+        .path(Some(&git.child_path))
+        .output(&git.cancel);
+    match output {
         Ok(out) if out.status.success() => GitOutput::Ok(out.stdout),
         Err(zdeck_core::QueryError::OutputLimit) => GitOutput::Overflow,
         Ok(_) | Err(_) => GitOutput::Failed,
     }
 }
 
-fn resolve_repo(cwd: &str, started: Instant, cancel: &CancelToken) -> Option<RepoInfo> {
+fn resolve_repo(cwd: &str, git: &GitRunner) -> Option<RepoInfo> {
     let GitOutput::Ok(bytes) = run_git(
         cwd,
         &["rev-parse", "--show-toplevel", "--show-prefix"],
         MAX_GIT_STDOUT_BYTES,
-        started,
-        cancel,
+        git,
     ) else {
         return None;
     };
@@ -1409,13 +1427,12 @@ fn resolve_repo(cwd: &str, started: Instant, cancel: &CancelToken) -> Option<Rep
     Some(RepoInfo { toplevel, prefix })
 }
 
-fn fetch_status(toplevel: &str, started: Instant, cancel: &CancelToken) -> Option<RepoStatus> {
+fn fetch_status(toplevel: &str, git: &GitRunner) -> Option<RepoStatus> {
     let GitOutput::Ok(bytes) = run_git(
         toplevel,
         &["status", "--porcelain=v2", "--branch", "-z"],
         MAX_GIT_STDOUT_BYTES,
-        started,
-        cancel,
+        git,
     ) else {
         return None;
     };
@@ -1632,8 +1649,7 @@ fn push_change_summary_tasks(
                 "--staged",
                 "--stat",
             ],
-            ctx.started,
-            ctx.cancel,
+            ctx.git,
             "staged changes",
         )
     });
@@ -1708,8 +1724,7 @@ fn build_status_overview(ctx: &GitCtx<'_>) -> String {
         &ctx.repo.toplevel,
         &["diff", "--no-ext-diff", "--no-textconv", "--stat"],
         MAX_DIFF_STDOUT_BYTES,
-        ctx.started,
-        ctx.cancel,
+        ctx.git,
     ) {
         let stat = sanitize_bounded_text(&String::from_utf8_lossy(&bytes), 20, 1024);
         if !stat.is_empty() {
@@ -1825,7 +1840,7 @@ fn fetch_path_diff_or_hidden(
     }
     args.push("--");
     args.push(&path_ctx.repo_pathspec);
-    fetch_diff_preview(&ctx.repo.toplevel, &args, ctx.started, ctx.cancel, fallback)
+    fetch_diff_preview(&ctx.repo.toplevel, &args, ctx.git, fallback)
 }
 
 fn push_unstaged_path_tasks(
@@ -2062,11 +2077,10 @@ fn push_conflict_path_tasks(
 fn fetch_diff_preview(
     toplevel: &str,
     subcommand: &[&str],
-    started: Instant,
-    cancel: &CancelToken,
+    git: &GitRunner,
     empty_fallback: &str,
 ) -> String {
-    match run_git(toplevel, subcommand, MAX_DIFF_STDOUT_BYTES, started, cancel) {
+    match run_git(toplevel, subcommand, MAX_DIFF_STDOUT_BYTES, git) {
         GitOutput::Ok(bytes) => {
             if looks_binary(&bytes) {
                 return String::from("[binary diff omitted]");
@@ -2132,11 +2146,11 @@ fn build_untracked_preview(toplevel: &str, repo_path: &str) -> String {
 }
 
 fn push_branch_tasks(ctx: &GitCtx<'_>, seen: &mut BTreeSet<String>, tasks: &mut Vec<ProjectTask>) {
-    let branches = fetch_recent_branches(&ctx.repo.toplevel, ctx.started, ctx.cancel);
+    let branches = fetch_recent_branches(&ctx.repo.toplevel, ctx.git);
     let merged = if ctx.status.unborn {
         BTreeSet::new()
     } else {
-        fetch_merged_branches(&ctx.repo.toplevel, ctx.started, ctx.cancel)
+        fetch_merged_branches(&ctx.repo.toplevel, ctx.git)
     };
     let previous = if ctx.status.unborn {
         None
@@ -2259,13 +2273,7 @@ fn cached_local_branch_log(
     let subject = safe_commit_subject(&branch.subject);
     let fallback = format!("{} ({}) {subject}", branch.short_hash, branch.rel_date);
     let full_ref = format!("refs/heads/{}", branch.name);
-    let log = fetch_ref_log_preview(
-        &ctx.repo.toplevel,
-        &full_ref,
-        &fallback,
-        ctx.started,
-        ctx.cancel,
-    );
+    let log = fetch_ref_log_preview(&ctx.repo.toplevel, &full_ref, &fallback, ctx.git);
     cache.insert(branch.name.clone(), log.clone());
     log
 }
@@ -2284,13 +2292,7 @@ fn push_previous_branch_task(
     let log_preview = branches.iter().find(|b| b.name == prev_name).map_or_else(
         || {
             let full_ref = format!("refs/heads/{prev_name}");
-            fetch_ref_log_preview(
-                &ctx.repo.toplevel,
-                &full_ref,
-                prev_name,
-                ctx.started,
-                ctx.cancel,
-            )
+            fetch_ref_log_preview(&ctx.repo.toplevel, &full_ref, prev_name, ctx.git)
         },
         |branch| cached_local_branch_log(ctx, branch, log_cache),
     );
@@ -2440,13 +2442,7 @@ fn push_remote_track_tasks(
         let subject = safe_commit_subject(&remote.subject);
         let fallback = format!("{} ({}) {subject}", remote.short_hash, remote.rel_date);
         let full_ref = format!("refs/remotes/{}", remote.full_name);
-        let log_preview = fetch_ref_log_preview(
-            &ctx.repo.toplevel,
-            &full_ref,
-            &fallback,
-            ctx.started,
-            ctx.cancel,
-        );
+        let log_preview = fetch_ref_log_preview(&ctx.repo.toplevel, &full_ref, &fallback, ctx.git);
         let preview = build_switch_preview(
             ctx,
             &format!(
@@ -2522,11 +2518,7 @@ fn push_merged_delete_tasks(
     }
 }
 
-fn fetch_recent_branches(
-    toplevel: &str,
-    started: Instant,
-    cancel: &CancelToken,
-) -> Vec<BranchSummary> {
+fn fetch_recent_branches(toplevel: &str, git: &GitRunner) -> Vec<BranchSummary> {
     let count_arg = format!("--count={MAX_RECENT_BRANCHES}");
     let GitOutput::Ok(bytes) = run_git(
         toplevel,
@@ -2538,8 +2530,7 @@ fn fetch_recent_branches(
             "refs/heads",
         ],
         MAX_GIT_STDOUT_BYTES,
-        started,
-        cancel,
+        git,
     ) else {
         return Vec::new();
     };
@@ -2576,11 +2567,7 @@ fn fetch_recent_branches(
     out
 }
 
-fn fetch_merged_branches(
-    toplevel: &str,
-    started: Instant,
-    cancel: &CancelToken,
-) -> BTreeSet<String> {
+fn fetch_merged_branches(toplevel: &str, git: &GitRunner) -> BTreeSet<String> {
     let GitOutput::Ok(bytes) = run_git(
         toplevel,
         &[
@@ -2591,8 +2578,7 @@ fn fetch_merged_branches(
             "refs/heads",
         ],
         MAX_GIT_STDOUT_BYTES,
-        started,
-        cancel,
+        git,
     ) else {
         return BTreeSet::new();
     };
@@ -2615,8 +2601,7 @@ fn fetch_previous_branch(ctx: &GitCtx<'_>, branches: &[BranchSummary]) -> Option
             "@{-1}",
         ],
         MAX_GIT_STDOUT_BYTES,
-        ctx.started,
-        ctx.cancel,
+        ctx.git,
     ) else {
         return None;
     };
@@ -2654,8 +2639,7 @@ fn fetch_untracked_remote_branches(
             "refs/remotes",
         ],
         MAX_GIT_STDOUT_BYTES,
-        ctx.started,
-        ctx.cancel,
+        ctx.git,
     ) else {
         return Vec::new();
     };
@@ -2693,15 +2677,13 @@ fn fetch_ref_log_preview(
     toplevel: &str,
     full_ref: &str,
     fallback: &str,
-    started: Instant,
-    cancel: &CancelToken,
+    git: &GitRunner,
 ) -> String {
     match run_git(
         toplevel,
         &["log", "-n", "8", "--format=%h %cs %s", full_ref, "--"],
         MAX_DIFF_STDOUT_BYTES,
-        started,
-        cancel,
+        git,
     ) {
         GitOutput::Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
@@ -2721,7 +2703,7 @@ fn push_commit_tasks(ctx: &GitCtx<'_>, seen: &mut BTreeSet<String>, tasks: &mut 
     if ctx.status.unborn {
         return;
     }
-    let commits = fetch_recent_commits(&ctx.repo.toplevel, ctx.started, ctx.cancel);
+    let commits = fetch_recent_commits(&ctx.repo.toplevel, ctx.git);
     if commits.is_empty() {
         return;
     }
@@ -2763,8 +2745,7 @@ fn push_commit_tasks(ctx: &GitCtx<'_>, seen: &mut BTreeSet<String>, tasks: &mut 
                 "--format=medium",
                 "HEAD",
             ],
-            ctx.started,
-            ctx.cancel,
+            ctx.git,
             &format!("{} {head_subject}", head.short_hash),
         );
         push_unique_task(
@@ -2780,17 +2761,12 @@ fn push_commit_tasks(ctx: &GitCtx<'_>, seen: &mut BTreeSet<String>, tasks: &mut 
     }
 }
 
-fn fetch_recent_commits(
-    toplevel: &str,
-    started: Instant,
-    cancel: &CancelToken,
-) -> Vec<CommitSummary> {
+fn fetch_recent_commits(toplevel: &str, git: &GitRunner) -> Vec<CommitSummary> {
     let GitOutput::Ok(bytes) = run_git(
         toplevel,
         &["log", "-n", "10", "--format=%h%x1f%cs%x1f%s"],
         MAX_GIT_STDOUT_BYTES,
-        started,
-        cancel,
+        git,
     ) else {
         return Vec::new();
     };
@@ -2948,6 +2924,8 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
 
+    use std::os::unix::fs::PermissionsExt as _;
+
     use tempfile::TempDir;
 
     use super::*;
@@ -2982,6 +2960,11 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// Runs the discovery with the `PATH` the tests were started with.
+    fn git_tasks(cwd: &str) -> Vec<ProjectTask> {
+        git(cwd, &SharedPath::new())
     }
 
     fn init_repo() -> TempDir {
@@ -3165,10 +3148,10 @@ mod tests {
     fn git_returns_empty_outside_repository() {
         let dir = TempDir::new().expect("tempdir");
         assert_eq!(
-            git(dir.path().to_str().expect("utf8")),
+            git_tasks(dir.path().to_str().expect("utf8")),
             Vec::<ProjectTask>::new()
         );
-        assert_eq!(git(""), Vec::<ProjectTask>::new());
+        assert_eq!(git_tasks(""), Vec::<ProjectTask>::new());
     }
 
     fn run_git_stdout(dir: &Path, args: &[&str]) -> String {
@@ -3268,7 +3251,7 @@ mod tests {
         let head_before = run_git_stdout(root, &["rev-parse", "HEAD"]);
         let branches_before = run_git_stdout(root, &["branch", "--list"]);
 
-        let tasks = git(root.to_str().expect("utf8"));
+        let tasks = git_tasks(root.to_str().expect("utf8"));
         assert_ne!(tasks, Vec::<ProjectTask>::new());
 
         assert_eq!(
@@ -3310,7 +3293,7 @@ mod tests {
     #[test]
     fn git_emits_hunk_staging_per_path_and_branch_switch_rows() {
         let dir = init_mixed_changes_repo();
-        let tasks = git(dir.path().to_str().expect("utf8"));
+        let tasks = git_tasks(dir.path().to_str().expect("utf8"));
 
         // Repo-wide interactive hunk staging and unstaging.
         assert!(tasks.iter().any(|t| t.command == "git add -p"));
@@ -3432,9 +3415,49 @@ mod tests {
         fs::write(root.join(".gitattributes"), "*.rs diff=evil\n").expect("write attrs");
         fs::write(root.join("lib.rs"), "pub fn answer() -> u32 {\n    99\n}\n").expect("modify");
 
-        let tasks = git(root.to_str().expect("utf8"));
+        let tasks = git_tasks(root.to_str().expect("utf8"));
         assert_ne!(tasks, Vec::<ProjectTask>::new());
         assert!(!marker.exists(), "untrusted git config executed!");
+    }
+
+    /// Installs a `git` in `dir` that only writes its `PATH` to `log`.
+    fn install_fake_git(dir: &Path, log: &Path) {
+        fs::create_dir_all(dir).expect("create bin");
+        let path = dir.join("git");
+        let script = format!("#!/bin/sh\nprintf '%s' \"$PATH\" > '{}'\n", log.display());
+        fs::write(&path, script).expect("write git");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    #[test]
+    fn git_follows_the_live_path_but_never_into_the_repository() {
+        let repo = init_repo();
+        let cwd = repo.path().to_str().expect("utf8");
+        let planted = repo.path().join("bin");
+        let planted_log = repo.path().join("planted");
+        install_fake_git(&planted, &planted_log);
+        let mut dirs = vec![planted.clone()];
+        dirs.extend(SharedPath::new().dirs());
+        let shared = SharedPath::with_dirs(dirs);
+        assert_ne!(git(cwd, &shared), Vec::<ProjectTask>::new());
+
+        // The shell's new `PATH` applies without a restart.
+        let tools = TempDir::new().expect("tempdir");
+        let tools_bin = tools.path().join("bin");
+        let log = tools.path().join("log");
+        install_fake_git(&tools_bin, &log);
+        let live = format!("{}:relative:{}", planted.display(), tools_bin.display());
+        shared.update_from_shell(&live, None);
+        assert_eq!(git(cwd, &shared), Vec::<ProjectTask>::new());
+        assert_eq!(
+            fs::read_to_string(&log).expect("live git ran"),
+            tools_bin.display().to_string(),
+            "the child must not search the repository"
+        );
+        assert!(!planted_log.exists(), "ran git from the repository");
+
+        shared.update_from_shell("/nonexistent", None);
+        assert_eq!(git(cwd, &shared), Vec::<ProjectTask>::new());
     }
 
     #[test]
@@ -3511,7 +3534,7 @@ mod tests {
         // Renamed file record (`2 R... new\0old\0`).
         run_git_ok(root, &["mv", "lib.rs", "renamed.rs"]);
 
-        let tasks = git(root.to_str().expect("utf8"));
+        let tasks = git_tasks(root.to_str().expect("utf8"));
         let readme = tasks
             .iter()
             .find(|t| t.command == "git diff -- ':(literal)README.md'")
@@ -3552,7 +3575,7 @@ mod tests {
     #[test]
     fn git_works_on_clean_and_unborn_repositories() {
         let clean = init_repo();
-        let clean_tasks = git(clean.path().to_str().expect("utf8"));
+        let clean_tasks = git_tasks(clean.path().to_str().expect("utf8"));
         assert_ne!(clean_tasks, Vec::<ProjectTask>::new());
         assert!(clean_tasks.iter().all(|t| t.workspace.is_none()));
         assert!(clean_tasks.iter().any(|t| t.command == "git switch -c "));
@@ -3572,7 +3595,7 @@ mod tests {
         run_git_ok(unborn.path(), &["init", "-b", "main"]);
         fs::write(unborn.path().join("first.rs"), "fn main() {}\n").expect("write");
         run_git_ok(unborn.path(), &["add", "first.rs"]);
-        let unborn_tasks = git(unborn.path().to_str().expect("utf8"));
+        let unborn_tasks = git_tasks(unborn.path().to_str().expect("utf8"));
         assert!(
             unborn_tasks
                 .iter()
@@ -3608,7 +3631,7 @@ mod tests {
         fs::write(root.join("lib.rs"), "pub fn answer() -> u32 {\n    7\n}\n")
             .expect("modify root");
 
-        let tasks = git(sub.to_str().expect("utf8"));
+        let tasks = git_tasks(sub.to_str().expect("utf8"));
         assert!(
             tasks
                 .iter()
@@ -3659,7 +3682,7 @@ mod tests {
             fs::write(root.join(tricky), "v1\nv2\n").expect("modify tricky");
         }
 
-        let tasks = git(sub.to_str().expect("utf8"));
+        let tasks = git_tasks(sub.to_str().expect("utf8"));
         let expected_add_cmds = [
             "git add -- ':(literal)../src_[id].txt'",
             "git add -- ':(literal)../star*.txt'",
@@ -3697,7 +3720,7 @@ mod tests {
         }
 
         // Now all tricky files are staged; inspect again and verify unstage commands execute cleanly.
-        let staged_tasks = git(sub.to_str().expect("utf8"));
+        let staged_tasks = git_tasks(sub.to_str().expect("utf8"));
         for cmd in [
             "git restore --staged -- ':(literal)../src_[id].txt'",
             "git restore --staged -- ':(literal)../:(exclude)magic.txt'",
@@ -3767,7 +3790,7 @@ mod tests {
             ],
         );
 
-        let tasks = git(root.to_str().expect("utf8"));
+        let tasks = git_tasks(root.to_str().expect("utf8"));
         for task in &tasks {
             assert_safe_staged_command(&task.command);
         }
@@ -3816,7 +3839,7 @@ mod tests {
         run_git_ok(root, &["commit", "-m", "wip commit"]);
 
         // Protected `main` is merged into `wip/unmerged`, yet must never be offered for `-d`.
-        let wip_tasks = git(root.to_str().expect("utf8"));
+        let wip_tasks = git_tasks(root.to_str().expect("utf8"));
         assert!(
             !wip_tasks
                 .iter()
@@ -3840,7 +3863,7 @@ mod tests {
 
         // Detached HEAD hides `git branch -m ` while keeping `git switch -c ` and `git switch -- main`.
         run_git_ok(root, &["switch", "--detach", "HEAD"]);
-        let detached_tasks = git(root.to_str().expect("utf8"));
+        let detached_tasks = git_tasks(root.to_str().expect("utf8"));
         assert!(!detached_tasks.iter().any(|t| t.command == "git branch -m "));
         assert!(detached_tasks.iter().any(|t| t.command == "git switch -c "));
         assert!(
@@ -3857,7 +3880,7 @@ mod tests {
         fs::write(root.join(".env"), "API_TOKEN=super_secret_token_value\n").expect("write env");
         run_git_ok(root, &["add", ".env"]);
 
-        let tasks = git(root.to_str().expect("utf8"));
+        let tasks = git_tasks(root.to_str().expect("utf8"));
         let unstage_env = tasks
             .iter()
             .find(|t| t.command == "git restore --staged -- ':(literal).env'")
@@ -3914,7 +3937,7 @@ mod tests {
             "expected a real merge conflict: {merge:?}"
         );
 
-        let tasks = git(root.to_str().expect("utf8"));
+        let tasks = git_tasks(root.to_str().expect("utf8"));
         for task in &tasks {
             assert_safe_staged_command(&task.command);
         }

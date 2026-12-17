@@ -108,6 +108,7 @@ impl H {
     fn boot(&mut self) -> Vec<Effect> {
         let mut all = self.meta("/home/me");
         all.extend(self.cycle(0, "1000.000000"));
+        all.extend(self.feed(Event::Shell(ShellFrame::Names(ShellNames::default()))));
         all
     }
 
@@ -254,6 +255,7 @@ fn full_lifecycle_cycle() {
             ..
         }
     )));
+    h.feed(Event::Shell(ShellFrame::Names(ShellNames::default())));
 
     let fx = h.stdin(b"\x1b[10;1R");
     assert_eq!(h.deck.mode(), Mode::Prompt);
@@ -1509,6 +1511,9 @@ fn command_position_offers_shell_names() {
         alias_values: std::collections::BTreeMap::from([("ll".into(), "ls -la".into())]),
         commands: vec![],
         path: None,
+        visual: None,
+        editor: None,
+        manpath: None,
     })));
     h.stdin(b"l");
     h.stdin(b"\t");

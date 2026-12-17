@@ -9,7 +9,9 @@ use zdeck_core::{
     GitStatusInfo, QueryData, QueryError, QueryKind, QueryReply, QueryRequest, SourceId,
 };
 
-use crate::pool::run_subprocess_bounded_with_status;
+use crate::knowledge::shared_path::SharedPath;
+use crate::pool::BoundedCommand;
+use crate::tool_path::ToolLocator;
 use crate::{CancelToken, Provider};
 
 /// Default wall-clock budget for one `git status` invocation.
@@ -39,8 +41,9 @@ const SAFE_CONFIG: &[&str] = &[
 ];
 
 /// Provider inspecting Git branch, dirty counts, and upstream ahead/behind counts.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct GitProvider {
+    git: ToolLocator,
     timeout: Duration,
 }
 
@@ -55,6 +58,7 @@ impl GitProvider {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            git: ToolLocator::new("git"),
             timeout: DEFAULT_TIMEOUT,
         }
     }
@@ -66,8 +70,17 @@ impl GitProvider {
         self
     }
 
+    /// Runs the first trusted `git` on the live `shared_path`, never one from
+    /// the inspected repository, instead of the one on `zdeck`'s own `PATH`.
+    #[must_use]
+    pub fn with_shared_path(mut self, shared_path: SharedPath) -> Self {
+        self.git.attach(shared_path);
+        self
+    }
+
     /// Runs `git status` for `cwd` and parses its porcelain v2 output.
     fn status(&self, cwd: &str, cancel: &CancelToken) -> Result<Option<GitStatusInfo>, QueryError> {
+        let git = self.git.locate(Some(cwd)).ok_or(QueryError::Unavailable)?;
         let mut args = vec!["-C", cwd];
         args.extend_from_slice(SAFE_CONFIG);
         args.extend_from_slice(&[
@@ -77,15 +90,15 @@ impl GitProvider {
             "--branch",
         ]);
 
-        let output = run_subprocess_bounded_with_status(
-            "git",
+        let output = BoundedCommand::new(
+            git.program.as_os_str(),
             &args,
-            None,
-            &[("LC_ALL", "C")],
             self.timeout,
             STDOUT_CAP_BYTES,
-            cancel,
-        )?;
+        )
+        .path(git.child_path())
+        .env(&[("LC_ALL", "C")])
+        .output(cancel)?;
         if output.status.success() {
             let text = String::from_utf8_lossy(&output.stdout);
             return Ok(Some(parse_porcelain_v2(&text)));

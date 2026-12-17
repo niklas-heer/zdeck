@@ -609,6 +609,83 @@ static CURATED_COMMANDS: &[CuratedCommand] = &[
             "Manage background services with launchctl or systemd",
             &["brew services list", "brew services restart <service>"],
         ),
+        CuratedSubcommand::new(
+            "update",
+            "Fetch the newest version of Homebrew and all formulae",
+            &["brew update", "brew update && brew upgrade"],
+        )
+        .aliases(&["up"]),
+        CuratedSubcommand::new(
+            "outdated",
+            "List installed formulae and casks with updates available",
+            &["brew outdated", "brew outdated --cask --greedy"],
+        ),
+        CuratedSubcommand::new(
+            "cleanup",
+            "Remove old versions and stale downloads",
+            &["brew cleanup --dry-run", "brew cleanup --prune=all"],
+        ),
+        CuratedSubcommand::new(
+            "doctor",
+            "Check the system for potential problems",
+            &["brew doctor", "brew doctor --verbose"],
+        )
+        .aliases(&["dr"]),
+        CuratedSubcommand::new(
+            "tap",
+            "List taps or add a third-party formula repository",
+            &["brew tap", "brew tap <user>/<repo>"],
+        ),
+        CuratedSubcommand::new(
+            "untap",
+            "Remove a tapped formula repository",
+            &["brew untap <user>/<repo>"],
+        ),
+        CuratedSubcommand::new(
+            "bundle",
+            "Install or record dependencies listed in a Brewfile",
+            &[
+                "brew bundle",
+                "brew bundle dump --file=<Brewfile>",
+                "brew bundle check",
+            ],
+        ),
+        CuratedSubcommand::new(
+            "reinstall",
+            "Uninstall and install a formula or cask again",
+            &["brew reinstall <formula>", "brew reinstall --cask <app>"],
+        ),
+        CuratedSubcommand::new(
+            "pin",
+            "Keep a formula at its installed version during upgrades",
+            &["brew pin <formula>", "brew list --pinned"],
+        ),
+        CuratedSubcommand::new(
+            "unpin",
+            "Allow a pinned formula to be upgraded again",
+            &["brew unpin <formula>"],
+        ),
+        CuratedSubcommand::new(
+            "link",
+            "Symlink an installed formula into the Homebrew prefix",
+            &["brew link <formula>", "brew link --overwrite <formula>"],
+        )
+        .aliases(&["ln"]),
+        CuratedSubcommand::new(
+            "deps",
+            "Show the dependencies of a formula",
+            &["brew deps --tree <formula>", "brew deps --installed"],
+        ),
+        CuratedSubcommand::new(
+            "autoremove",
+            "Uninstall dependencies that are no longer needed",
+            &["brew autoremove --dry-run", "brew autoremove"],
+        ),
+        CuratedSubcommand::new(
+            "leaves",
+            "List installed formulae that nothing else depends on",
+            &["brew leaves", "brew leaves --installed-on-request"],
+        ),
     ]),
     CuratedCommand::new(
         "apt",

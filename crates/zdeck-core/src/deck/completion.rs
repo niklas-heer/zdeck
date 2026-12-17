@@ -126,21 +126,26 @@ impl Deck {
         effects.push(Effect::CancelTimer(TimerId::COMPLETION_DEBOUNCE));
         self.raw_candidates.clear();
         let cwd = self.last_meta.cwd.clone();
-        let mut sources = vec![
-            SourceId::Filesystem,
-            SourceId::PathCommands,
-            SourceId::Carapace,
-        ];
-        if self.config.plugins_enabled {
-            sources.push(SourceId::Plugin);
-        }
-        if ctx.position_kind == CursorPositionKind::DirectoryArg {
-            sources.push(SourceId::Zoxide);
-        }
-        // Cobra runs the command binary itself, so only an explicit Tab on an
-        // argument of a real external command may probe it.
-        if explicit && self.cobra_applies(&ctx) {
-            sources.push(SourceId::Cobra);
+        let mut sources = vec![SourceId::Filesystem, SourceId::PathCommands];
+        if self.names_pending() {
+            // Defer external tool lookups (Carapace, plugins, Zoxide, Cobra) until
+            // the matching `Names` frame arrives so a new `cwd` never runs against
+            // a previous repository's `$PATH`.
+            self.deferred_completion = Some((self.generation, explicit));
+        } else {
+            self.deferred_completion = None;
+            sources.push(SourceId::Carapace);
+            if self.config.plugins_enabled {
+                sources.push(SourceId::Plugin);
+            }
+            if ctx.position_kind == CursorPositionKind::DirectoryArg {
+                sources.push(SourceId::Zoxide);
+            }
+            // Cobra runs the command binary itself, so only an explicit Tab on an
+            // argument of a real external command may probe it.
+            if explicit && self.cobra_applies(&ctx) {
+                sources.push(SourceId::Cobra);
+            }
         }
         for source in sources {
             effects.push(Effect::StartQuery(QueryRequest {
@@ -271,11 +276,13 @@ impl Deck {
             subcommands,
             flag,
         };
-        effects.push(Effect::StartQuery(QueryRequest {
-            generation: self.generation,
-            source: SourceId::Carapace,
-            kind: kind.clone(),
-        }));
+        if !self.names_pending() {
+            effects.push(Effect::StartQuery(QueryRequest {
+                generation: self.generation,
+                source: SourceId::Carapace,
+                kind: kind.clone(),
+            }));
+        }
         if self.config.command_knowledge {
             effects.push(Effect::StartQuery(QueryRequest {
                 generation: self.generation,
@@ -283,6 +290,45 @@ impl Deck {
                 kind,
             }));
         }
+    }
+
+    /// Dispatches external completion queries that waited for a pending `Names` frame.
+    pub(super) fn flush_deferred_completion(&mut self, effects: &mut Vec<Effect>) {
+        let Some((generation, explicit)) = self.deferred_completion.take() else {
+            return;
+        };
+        if generation != self.generation
+            || self.session.mode() != crate::proto::Mode::Prompt
+            || self.overlay.is_some()
+        {
+            return;
+        }
+        let Some(ctx) = self.completion_ctx.clone() else {
+            return;
+        };
+        let cwd = self.last_meta.cwd.clone();
+        let mut sources = vec![SourceId::Carapace];
+        if self.config.plugins_enabled {
+            sources.push(SourceId::Plugin);
+        }
+        if ctx.position_kind == CursorPositionKind::DirectoryArg {
+            sources.push(SourceId::Zoxide);
+        }
+        if explicit && self.cobra_applies(&ctx) {
+            sources.push(SourceId::Cobra);
+        }
+        for source in sources {
+            effects.push(Effect::StartQuery(QueryRequest {
+                generation: self.generation,
+                source,
+                kind: QueryKind::Complete {
+                    context: ctx.clone(),
+                    cwd: cwd.clone(),
+                    explicit,
+                },
+            }));
+        }
+        self.start_info_query(effects);
     }
 
     pub(super) fn accept_selected(&mut self, effects: &mut Vec<Effect>) {

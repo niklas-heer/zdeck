@@ -59,7 +59,7 @@
 use std::fmt::Write as _;
 
 use crate::bash::complete::COMPLETE;
-use crate::script::ScriptConfig;
+use crate::script::{BOOTSTRAP_GUARD_ENV, ScriptConfig};
 
 /// Environment variable that caps the bridge tier (`1` to `4`) for tests.
 ///
@@ -107,6 +107,11 @@ pub fn render_bashrc(config: &ScriptConfig, login: bool) -> String {
     let user_rc = if login { LOGIN_RC } else { INTERACTIVE_RC };
     let mut out = String::from(BOOT);
     out.push_str(user_rc);
+    // Grouped, so a user's `set -x` does not trace it.
+    let _ = writeln!(
+        out,
+        "{{ \\builtin unset {BOOTSTRAP_GUARD_ENV}; }} 2>/dev/null"
+    );
     out.push_str(BRIDGE);
     out.push_str(COMPLETE);
     out.push_str(INSTALL);
@@ -126,6 +131,10 @@ pub fn render_bashrc(config: &ScriptConfig, login: bool) -> String {
         .replace("@T1_SUBMIT_MACRO@", &tier1_submit_macro())
         .replace("@MAX_CANDIDATES@", &MAX_CANDIDATES.to_string())
         .replace("@MAX_VARS@", &crate::script::MAX_VARS.to_string())
+        .replace(
+            "@MAX_ENV_VALUE_BYTES@",
+            &crate::codec::MAX_ENV_VALUE_BYTES.to_string(),
+        )
 }
 
 /// Readline macro text that types [`SUBMIT_LINE`] on tier 1.
@@ -200,12 +209,19 @@ __zdeck_names_stamp=0
 __zdeck_names_sig=
 __zdeck_names_dirty=0
 __zdeck_last_ec=0
+__zdeck_last_ps=
+__zdeck_last_jobs=0
+__zdeck_state_seq=
+__zdeck_state_pwd=
+__zdeck_state_venv=
+__zdeck_state_stamp=
 __zdeck_cmd=
 __zdeck_staged=0
 __zdeck_in_cmd=0
 __zdeck_herr=
 __zdeck_ps=()
 __zdeck_rf=()
+__zdeck_ev=()
 
 __zdeck_tier=1
 if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
@@ -495,9 +511,44 @@ __zdeck_note_cmd() {
   esac
 }
 
-# Runs as the last prompt hook: authenticated prompts and the headless keymap.
+# Sends the `state` frame of the current prompt. Sends nothing when the
+# directory, virtual environment, and names match the last frame of the prompt.
+__zdeck_report() {
+  local venv= sig
+  # Listing aliases or functions here would cost a scratch-file round trip
+  # per prompt (and BASH_ALIASES hangs Bash 4.0), so $PATH, the reported
+  # variables, and the submitted-line heuristic in __zdeck_note_cmd decide.
+  __zdeck_env
+  sig=$PATH$'\n'${__zdeck_ev[0]}$'\n'${__zdeck_ev[1]}$'\n'${__zdeck_ev[2]}
+  if [[ $sig != "$__zdeck_names_sig" || $__zdeck_names_dirty == 1 ]]; then
+    __zdeck_names_sig=$sig
+    __zdeck_names_dirty=0
+    __zdeck_names_stamp=$(( __zdeck_names_stamp + 1 ))
+  fi
+  if [[ -n ${VIRTUAL_ENV-} ]]; then
+    venv=${VIRTUAL_ENV##*/}
+  elif [[ -n ${CONDA_DEFAULT_ENV-} ]]; then
+    venv=$CONDA_DEFAULT_ENV
+  fi
+  if [[ $__zdeck_state_seq == "$__zdeck_seq" \
+     && $__zdeck_state_pwd == "$PWD" \
+     && $__zdeck_state_venv == "$venv" \
+     && $__zdeck_state_stamp == "$__zdeck_names_stamp" ]]; then
+    return 0
+  fi
+  __zdeck_state_seq=$__zdeck_seq
+  __zdeck_state_pwd=$PWD
+  __zdeck_state_venv=$venv
+  __zdeck_state_stamp=$__zdeck_names_stamp
+  __zdeck_send state "$__zdeck_seq" "$PWD" "$__zdeck_last_ec" "$__zdeck_last_ps" "$__zdeck_last_jobs" "$venv" "$__zdeck_names_stamp"
+}
+
+# Runs as the last prompt hook: reports changes from user PROMPT_COMMAND hooks,
+# then installs authenticated prompts and the headless keymap.
 __zdeck_prompt() {
   { __zdeck_o=$-; set +xeua; builtin export -n __zdeck_o; } 2>/dev/null
+  # User hooks such as direnv ran after __zdeck_end and may have changed $PATH or $PWD.
+  __zdeck_report
   PS1="\\[\\e]7734;${__zdeck_nonce};ready;${__zdeck_seq}\\a\\]"
   PS2="\\[\\e]7734;${__zdeck_nonce};cont\\a\\]"
   builtin export -n PS1 PS2 __zdeck_nonce __zdeck_cmd __zdeck_req_path __zdeck_rsp_path
@@ -511,11 +562,25 @@ __zdeck_prompt() {
   __zdeck_leave
 }
 
+# Sets __zdeck_ev to the live $VISUAL, $EDITOR, and $MANPATH. A value longer
+# than @MAX_ENV_VALUE_BYTES@ bytes becomes empty, because cutting it would
+# change its meaning.
+__zdeck_env() {
+  local LC_ALL=C x
+  __zdeck_ev=()
+  for x in "${VISUAL-}" "${EDITOR-}" "${MANPATH-}"; do
+    if (( ${#x} > @MAX_ENV_VALUE_BYTES@ )); then
+      x=
+    fi
+    __zdeck_ev+=("$x")
+  done
+}
+
 # Runs as the first prompt hook: reports the finished command.
 __zdeck_end() {
   __zdeck_st=("$?" "${PIPESTATUS[@]}")
   { __zdeck_o=$-; set +xeua; builtin export -n __zdeck_o; } 2>/dev/null
-  local ec ps= jobs=0 venv= sig i
+  local ec ps= jobs=0 i
   if (( ${#__zdeck_ps[@]} > 0 )); then
     __zdeck_st=("${__zdeck_ps[@]}")
   elif [[ $__zdeck_in_cmd == 1 && ${__zdeck_st[0]} == 0 ]]; then
@@ -531,6 +596,7 @@ __zdeck_end() {
     i=$(( i + 1 ))
   done
   __zdeck_last_ec=$ec
+  __zdeck_last_ps=$ps
   # The editing mode only reflects the user's choice after a command (pre
   # switched it back) or at boot; a bare prompt redraw keeps vi-insert.
   if [[ $__zdeck_in_cmd == 1 || $__zdeck_seq == 0 ]]; then
@@ -547,22 +613,9 @@ __zdeck_end() {
   jobs=${#__zdeck_l[@]}
   __zdeck_capture builtin jobs -ps
   jobs=$(( jobs + ${#__zdeck_l[@]} ))
-  # Listing aliases or functions here would cost a scratch-file round trip
-  # per prompt (and BASH_ALIASES hangs Bash 4.0), so $PATH plus the
-  # submitted-line heuristic in __zdeck_note_cmd decide.
-  sig=$PATH
-  if [[ $sig != "$__zdeck_names_sig" || $__zdeck_names_dirty == 1 ]]; then
-    __zdeck_names_sig=$sig
-    __zdeck_names_dirty=0
-    __zdeck_names_stamp=$(( __zdeck_names_stamp + 1 ))
-  fi
-  if [[ -n ${VIRTUAL_ENV-} ]]; then
-    venv=${VIRTUAL_ENV##*/}
-  elif [[ -n ${CONDA_DEFAULT_ENV-} ]]; then
-    venv=$CONDA_DEFAULT_ENV
-  fi
+  __zdeck_last_jobs=$jobs
+  __zdeck_report
   __zdeck_now
-  __zdeck_send state "$__zdeck_seq" "$PWD" "$ec" "$ps" "$jobs" "$venv" "$__zdeck_names_stamp"
   __zdeck_osc end "$__zdeck_seq" "$ec" "$__zdeck_ts"
   __zdeck_leave
   return "$ec"
@@ -707,7 +760,9 @@ __zdeck_alias_cb() {
   __zdeck_av+=("$1")
 }
 
-# Sends aliases, functions, builtins, alias bodies, and $PATH.
+# Sends aliases, functions, builtins, alias bodies, $PATH, and the editor
+# variables. $PATH travels in the `commands` field, so the plain `path` field
+# before the editor variables stays empty.
 __zdeck_names() {
   local -a f b
   local x all
@@ -731,14 +786,19 @@ __zdeck_names() {
   done
   __zdeck_capture builtin compgen -b
   b=(${__zdeck_l[@]+"${__zdeck_l[@]}"})
+  __zdeck_env
   {
-    builtin printf 'names 0 6\n'
+    builtin printf 'names 0 10\n'
     __zdeck_put_list ${__zdeck_an[@]+"${__zdeck_an[@]}"}
     __zdeck_put_list ${f[@]+"${f[@]}"}
     __zdeck_put_list ${b[@]+"${b[@]}"}
     __zdeck_put_list
     __zdeck_put_list ${__zdeck_av[@]+"${__zdeck_av[@]}"}
     __zdeck_put_list "@PATH@:$PATH"
+    __zdeck_put_list
+    for x in "${__zdeck_ev[@]}"; do
+      __zdeck_put_list "$x"
+    done
   } 1<> "$__zdeck_rsp_path"
   __zdeck_an=()
   __zdeck_av=()
@@ -889,6 +949,7 @@ mod tests {
             "@T1_SUBMIT_MACRO@",
             "@MAX_CANDIDATES@",
             "@MAX_VARS@",
+            "@MAX_ENV_VALUE_BYTES@",
         ] {
             assert!(!rc.contains(placeholder), "{placeholder} left in shim");
         }
@@ -903,6 +964,20 @@ mod tests {
         // The tier cap leaves the environment before user files run.
         let unset = rc.find("unset ZDECK_BASH_MAX_TIER");
         assert!(matches!((unset, user), (Some(s), Some(u)) if s < u));
+    }
+
+    #[test]
+    fn bootstrap_guard_ends_right_after_the_user_files() {
+        for (login, last_user_file) in [(false, ". ~/.bashrc"), (true, ". ~/.profile")] {
+            let rc = render_bashrc(&config(), login);
+            let user = rc.find(last_user_file);
+            let unset = rc.find("builtin unset ZDECK_BOOTSTRAP_GUARD;");
+            let bridge = rc.find("zdeck Readline bridge");
+            assert!(
+                matches!((user, unset, bridge), (Some(u), Some(g), Some(b)) if u < g && g < b),
+                "{rc}"
+            );
+        }
     }
 
     #[test]

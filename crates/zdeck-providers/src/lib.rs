@@ -12,9 +12,12 @@ pub mod knowledge;
 pub mod plugin;
 pub mod pool;
 pub mod registry;
+pub mod tool_path;
 pub mod widgets;
 pub mod xray;
 pub mod zoxide;
+
+pub use tool_path::{resolve_trusted_tool, trusted_child_path};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

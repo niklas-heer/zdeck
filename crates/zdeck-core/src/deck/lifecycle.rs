@@ -320,16 +320,23 @@ impl Deck {
         }
     }
 
-    /// Emits `OSC 7` once the state report matches the latest `end` marker.
+    /// Emits `OSC 7` once the state report matches the latest `end` marker,
+    /// re-emitting if a later state frame for the same sequence corrects `cwd`.
     pub(super) fn maybe_emit_osc7(&mut self, effects: &mut Vec<Effect>) {
         let Some(seq) = self.last_end_seq else {
             return;
         };
-        if self.last_meta.seq != seq || self.osc7_seq == Some(seq) || self.last_meta.cwd.is_empty()
+        if self.last_meta.seq != seq || self.last_meta.cwd.is_empty() {
+            return;
+        }
+        if self
+            .osc7_sent
+            .as_ref()
+            .is_some_and(|(sent_seq, sent_cwd)| *sent_seq == seq && sent_cwd == &self.last_meta.cwd)
         {
             return;
         }
-        self.osc7_seq = Some(seq);
+        self.osc7_sent = Some((seq, self.last_meta.cwd.clone()));
         effects.push(Effect::WriteTerminal(term::osc7_cwd(
             "",
             &self.last_meta.cwd,
@@ -337,10 +344,14 @@ impl Deck {
     }
 
     /// Starts a Git status query for the current prompt once the state report
-    /// matches the latest `end` marker, at most once per `(seq, cwd)`.
+    /// matches the latest `end` marker and no `Names` update is in flight, at
+    /// most once per `(seq, cwd)`.
     pub(super) fn maybe_refresh_git(&mut self, effects: &mut Vec<Effect>) {
         let seq = self.last_meta.seq;
-        if self.session.mode() != Mode::Prompt || self.last_end_seq != Some(seq) {
+        if self.session.mode() != Mode::Prompt
+            || self.last_end_seq != Some(seq)
+            || self.names_pending()
+        {
             return;
         }
         let key = (seq, self.last_meta.cwd.clone());
@@ -469,12 +480,12 @@ impl Deck {
                 let changed_dir = meta.cwd != self.last_meta.cwd;
                 if changed_dir {
                     self.note_directory(&meta.cwd);
-                    if self.git_queried.take().is_some() {
+                    if self.git_queried.take().is_some() || !self.last_meta.cwd.is_empty() {
                         self.git_generation = self.git_generation.next();
                     }
                     self.git = None;
                     self.status_segments.clear();
-                    self.osc7_seq = None;
+                    self.osc7_sent = None;
                     self.xray.set_task(None);
                     if self.overlay.as_ref().is_some_and(|o| {
                         matches!(
@@ -498,8 +509,9 @@ impl Deck {
                         self.requery_overlay(effects);
                     }
                 }
-                if self.session.mode() == Mode::Syncing
-                    && (!self.config.defer_sync_to_ready || self.session.sync_requested_for_cycle)
+                if (self.session.mode() == Mode::Syncing
+                    && (!self.config.defer_sync_to_ready || self.session.sync_requested_for_cycle))
+                    || self.session.mode() == Mode::Prompt
                 {
                     self.maybe_request_names(effects);
                 }
@@ -520,8 +532,14 @@ impl Deck {
                 }
             }
             ShellFrame::Names(names) => {
+                self.session.names_stamp_received = self
+                    .session
+                    .names_stamp_requested
+                    .or(Some(self.last_meta.names_stamp));
                 self.names = names;
                 self.xray.invalidate_risk();
+                self.maybe_refresh_git(effects);
+                self.flush_deferred_completion(effects);
                 if self.session.mode() == Mode::Prompt
                     && self.overlay.is_none()
                     && self

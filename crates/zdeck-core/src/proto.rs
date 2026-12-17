@@ -590,6 +590,14 @@ pub struct ShellNames {
     pub commands: Vec<String>,
     /// Live `$PATH` reported by the shell, used to keep host command lookups in sync.
     pub path: Option<String>,
+    /// Live `$VISUAL` reported by the shell, bounded by the frame codec.
+    ///
+    /// `None` when it is unset, empty, oversized, or not reported.
+    pub visual: Option<String>,
+    /// Live `$EDITOR` reported by the shell, with the same rules as `visual`.
+    pub editor: Option<String>,
+    /// Live `$MANPATH` reported by the shell, with the same rules as `visual`.
+    pub manpath: Option<String>,
 }
 
 /// Response frame received from Zsh over the response FIFO.
@@ -1408,6 +1416,14 @@ pub enum Event {
     },
     /// Updated plugin status snapshot (hot reload or repo discovery).
     Plugins(PluginStatus),
+    /// Newly resolved output editor command, after the live `$PATH`, `$VISUAL`,
+    /// or `$EDITOR` changed. Empty when no supported editor was found.
+    OutputEditor(String),
+    /// External command names from a fresh `$PATH` scan, in any order.
+    ///
+    /// Replaces [`ShellNames::commands`]. An empty list means the scan found
+    /// nothing usable and leaves the known commands untouched.
+    ExternalCommands(Vec<String>),
 }
 
 /// Presenter operation targeting the inline Ratatui viewport.

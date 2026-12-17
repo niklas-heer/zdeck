@@ -5,6 +5,7 @@ use std::io;
 use std::sync::mpsc::{self, SyncSender};
 use zdeck_core::deck::{InspectData, InspectKind, InspectRequest, SavedOutput};
 use zdeck_core::{Deck, Generation, WorkspacePage as Page};
+use zdeck_providers::knowledge::shared_path::SharedPath;
 
 enum Job {
     CheckJobs(String),
@@ -29,6 +30,7 @@ impl Inspector {
         out: SyncSender<ReactorMsg>,
         parsers: Option<std::path::PathBuf>,
         plugins: zdeck_providers::plugin::PluginConfig,
+        shared_path: SharedPath,
     ) -> io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel(2);
         std::thread::Builder::new()
@@ -43,7 +45,8 @@ impl Inspector {
                             Reply::JobNotice(notice)
                         }
                         Job::Inspect(request) => {
-                            let data = inspect(&request, parsers.as_deref(), &plugins);
+                            let data =
+                                inspect(&request, parsers.as_deref(), &plugins, &shared_path);
                             Reply::Inspection(request, data)
                         }
                         Job::Save(generation, snapshot) => {
@@ -91,6 +94,7 @@ fn inspect(
     request: &InspectRequest,
     parsers: Option<&std::path::Path>,
     plugins: &zdeck_providers::plugin::PluginConfig,
+    shared_path: &SharedPath,
 ) -> InspectData {
     let cwd = &request.cwd;
     let rows = match &request.kind {
@@ -118,7 +122,7 @@ fn inspect(
         InspectKind::Page(Page::Saved) => crate::snapshots::list(cwd),
         InspectKind::Page(Page::Extensions) => extensions(plugins),
         InspectKind::Page(Page::Jobs) => crate::jobs::actions(cwd),
-        InspectKind::Page(Page::Git) => crate::inspect::git(cwd),
+        InspectKind::Page(Page::Git) => crate::inspect::git(cwd, shared_path),
         InspectKind::Page(_) => Vec::new(),
         InspectKind::Ask { query, context } => {
             if query.trim().is_empty() {

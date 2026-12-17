@@ -14,6 +14,7 @@
 //! reaped by a detached thread, so a stuck pipe or an unkillable process
 //! cannot hold the caller past its deadline.
 
+use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -68,6 +69,171 @@ pub struct SubprocessOutput {
     pub stderr: Vec<u8>,
 }
 
+/// A bounded external command whose environment may hold non-UTF-8 values.
+///
+/// The child inherits `zdeck`'s environment, adjusted by the builder methods;
+/// `zdeck`'s own environment is never changed. See
+/// [`run_subprocess_bounded_with_status`] for how a run is bounded.
+#[derive(Debug, Clone, Copy)]
+pub struct BoundedCommand<'a> {
+    program: &'a OsStr,
+    args: &'a [&'a str],
+    cwd: Option<&'a Path>,
+    env: &'a [(&'a str, &'a str)],
+    env_remove: &'a [&'a str],
+    path: Option<&'a OsStr>,
+    timeout: Duration,
+    max_bytes: usize,
+}
+
+impl<'a> BoundedCommand<'a> {
+    /// Describes a run of `program` limited to `timeout` and `max_bytes` of stdout.
+    #[must_use]
+    pub const fn new(
+        program: &'a OsStr,
+        args: &'a [&'a str],
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Self {
+        Self {
+            program,
+            args,
+            cwd: None,
+            env: &[],
+            env_remove: &[],
+            path: None,
+            timeout,
+            max_bytes,
+        }
+    }
+
+    /// Runs the child in `cwd`; `None` keeps `zdeck`'s working directory.
+    #[must_use]
+    pub const fn cwd(mut self, cwd: Option<&'a Path>) -> Self {
+        self.cwd = cwd;
+        self
+    }
+
+    /// Sets these variables for the child.
+    #[must_use]
+    pub const fn env(mut self, env: &'a [(&'a str, &'a str)]) -> Self {
+        self.env = env;
+        self
+    }
+
+    /// Hides these inherited variables from the child.
+    #[must_use]
+    pub const fn env_remove(mut self, names: &'a [&'a str]) -> Self {
+        self.env_remove = names;
+        self
+    }
+
+    /// Sets the child's `PATH`; `None` inherits `zdeck`'s. An entry passed to
+    /// [`Self::env`] still wins.
+    #[must_use]
+    pub const fn path(mut self, path: Option<&'a OsStr>) -> Self {
+        self.path = path;
+        self
+    }
+
+    /// Runs the command and returns its stdout if it exits successfully.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`run_subprocess_bounded`].
+    pub fn stdout(&self, cancel: &CancelToken) -> Result<Vec<u8>, QueryError> {
+        let output = self.output(cancel)?;
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            Err(QueryError::Io(format!(
+                "{} exited with {}",
+                self.program.display(),
+                output.status
+            )))
+        }
+    }
+
+    /// Runs the command and returns its exit status and captured output.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`run_subprocess_bounded_with_status`].
+    pub fn output(&self, cancel: &CancelToken) -> Result<SubprocessOutput, QueryError> {
+        if cancel.is_cancelled() {
+            return Err(QueryError::Cancelled);
+        }
+
+        let program = self.program.display();
+        let budget = Budget::start(self.timeout);
+        let mut child = self
+            .command()
+            .spawn()
+            .map_err(|err| spawn_error(self.program, &err))?;
+        let group = Pid::from_child(&child);
+
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            stop_group(child, group, budget.cleanup_window());
+            return Err(QueryError::Io(format!("{program}: output pipes missing")));
+        };
+        let reader = match spawn_reader(stdout, self.max_bytes) {
+            Ok(reader) => reader,
+            Err(err) => {
+                stop_group(child, group, budget.cleanup_window());
+                return Err(QueryError::Io(format!("{program}: {err}")));
+            }
+        };
+        let stderr_reader = match spawn_stderr_reader(stderr) {
+            Ok(reader) => reader,
+            Err(err) => {
+                stop_group(child, group, budget.cleanup_window());
+                return Err(QueryError::Io(format!("{program}: {err}")));
+            }
+        };
+
+        let stdout = match supervise(&reader, group, &budget, cancel) {
+            Ok(stdout) => stdout,
+            Err(err) => {
+                // The readers are detached; a failed run never waits for them.
+                stop_group(child, group, budget.cleanup_window());
+                return Err(err);
+            }
+        };
+        let status = reap_group(&mut child, group);
+        let stderr_wait = budget.remaining().min(STDERR_GRACE).max(STDERR_FLOOR);
+        let stderr = stderr_reader.recv_timeout(stderr_wait).unwrap_or_default();
+        let status = status.map_err(|err| QueryError::Io(format!("{program}: {err}")))?;
+        Ok(SubprocessOutput {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(self.program);
+        command
+            .args(self.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        if let Some(dir) = self.cwd {
+            command.current_dir(dir);
+        }
+        for name in self.env_remove {
+            command.env_remove(name);
+        }
+        if let Some(path) = self.path {
+            command.env("PATH", path);
+        }
+        for (key, value) in self.env {
+            command.env(key, value);
+        }
+        command
+    }
+}
+
 /// Runs `program` and returns its stdout if it exits successfully.
 ///
 /// This is [`run_subprocess_bounded_with_status`] followed by a status check:
@@ -88,16 +254,10 @@ pub fn run_subprocess_bounded(
     max_bytes: usize,
     cancel: &CancelToken,
 ) -> Result<Vec<u8>, QueryError> {
-    let output =
-        run_subprocess_bounded_with_status(program, args, cwd, env, timeout, max_bytes, cancel)?;
-    if output.status.success() {
-        Ok(output.stdout)
-    } else {
-        Err(QueryError::Io(format!(
-            "{program} exited with {}",
-            output.status
-        )))
-    }
+    BoundedCommand::new(OsStr::new(program), args, timeout, max_bytes)
+        .cwd(cwd)
+        .env(env)
+        .stdout(cancel)
 }
 
 /// Runs `program` in its own process group with a deadline and an output cap.
@@ -127,64 +287,10 @@ pub fn run_subprocess_bounded_with_status(
     max_bytes: usize,
     cancel: &CancelToken,
 ) -> Result<SubprocessOutput, QueryError> {
-    if cancel.is_cancelled() {
-        return Err(QueryError::Cancelled);
-    }
-
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    if let Some(dir) = cwd {
-        command.current_dir(dir);
-    }
-    for (key, value) in env {
-        command.env(key, value);
-    }
-
-    let budget = Budget::start(timeout);
-    let mut child = command.spawn().map_err(|err| spawn_error(program, &err))?;
-    let group = Pid::from_child(&child);
-
-    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        stop_group(child, group, budget.cleanup_window());
-        return Err(QueryError::Io(format!("{program}: output pipes missing")));
-    };
-    let reader = match spawn_reader(stdout, max_bytes) {
-        Ok(reader) => reader,
-        Err(err) => {
-            stop_group(child, group, budget.cleanup_window());
-            return Err(QueryError::Io(format!("{program}: {err}")));
-        }
-    };
-    let stderr_reader = match spawn_stderr_reader(stderr) {
-        Ok(reader) => reader,
-        Err(err) => {
-            stop_group(child, group, budget.cleanup_window());
-            return Err(QueryError::Io(format!("{program}: {err}")));
-        }
-    };
-
-    let stdout = match supervise(&reader, group, &budget, cancel) {
-        Ok(stdout) => stdout,
-        Err(err) => {
-            // The readers are detached; a failed run never waits for them.
-            stop_group(child, group, budget.cleanup_window());
-            return Err(err);
-        }
-    };
-    let status = reap_group(&mut child, group);
-    let stderr_wait = budget.remaining().min(STDERR_GRACE).max(STDERR_FLOOR);
-    let stderr = stderr_reader.recv_timeout(stderr_wait).unwrap_or_default();
-    let status = status.map_err(|err| QueryError::Io(format!("{program}: {err}")))?;
-    Ok(SubprocessOutput {
-        status,
-        stdout,
-        stderr,
-    })
+    BoundedCommand::new(OsStr::new(program), args, timeout, max_bytes)
+        .cwd(cwd)
+        .env(env)
+        .output(cancel)
 }
 
 /// Time accounting for one bounded run.
@@ -423,11 +529,11 @@ fn drain(source: &mut impl Read, max_bytes: usize) -> ReaderEvent {
 }
 
 /// Maps a spawn failure to a provider error.
-fn spawn_error(program: &str, err: &io::Error) -> QueryError {
+fn spawn_error(program: &OsStr, err: &io::Error) -> QueryError {
     if err.kind() == io::ErrorKind::NotFound {
         QueryError::Unavailable
     } else {
-        QueryError::Io(format!("{program}: {err}"))
+        QueryError::Io(format!("{}: {err}", program.display()))
     }
 }
 

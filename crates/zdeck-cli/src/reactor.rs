@@ -20,21 +20,22 @@ use std::fs::File;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use zdeck_core::term::PtyScanner;
 use zdeck_core::{
-    Deck, Effect, Event, Mode, PluginStatus, PresentOp, QueryReply, ShellFrame, ShellRequest,
-    SignalKind, Size, SourceId, TimerId, TrustDecision,
+    Deck, Effect, Event, Mode, PluginStatus, PresentOp, QueryReply, ShellFrame, ShellNames,
+    ShellRequest, SignalKind, Size, SourceId, TimerId, TrustDecision,
 };
+use zdeck_providers::CancelToken;
 use zdeck_providers::atuin::AtuinProvider;
 use zdeck_providers::carapace::CarapaceProvider;
 use zdeck_providers::cobra::{CobraConfig, CobraProvider};
 use zdeck_providers::files::FileWalkProvider;
-use zdeck_providers::fs::{FilesystemProvider, PathCommandsProvider};
+use zdeck_providers::fs::{FilesystemProvider, PathCommandsProvider, PathDirectoryScanner};
 use zdeck_providers::git::GitProvider;
 use zdeck_providers::knowledge::shared_path::SharedPath;
 use zdeck_providers::knowledge::{CommandKnowledgeIndex, CommandKnowledgeProvider};
@@ -51,6 +52,7 @@ use zdeck_pty::host::{PtyHost, SpawnConfig};
 use zdeck_pty::signals::{SignalBridge, ignore_sigtstp};
 use zdeck_shell::codec::{CodecError, decode_frame, encode_bash_request, encode_request};
 use zdeck_shell::runtime::RuntimeDir;
+use zdeck_shell::script::BOOTSTRAP_GUARD_ENV;
 use zdeck_shell::{ResolvedShell, ShellKind};
 use zdeck_tui::{Presenter, Theme};
 
@@ -113,6 +115,12 @@ pub struct Options {
 enum ReactorMsg {
     /// Event for the deck (or the native passthrough loop).
     Event(Event),
+    /// Event produced by the background environment worker, stamped with the
+    /// `SharedPath` generation it was computed from so stale updates are dropped.
+    Environment {
+        generation: u64,
+        event: Event,
+    },
     /// The PTY master reached EOF; the main thread reaps the child.
     PtyEof,
     /// The theme watcher loaded a new valid theme.
@@ -303,31 +311,13 @@ fn run(options: &Options, draft: Option<&str>) -> io::Result<i32> {
     let (req_tx, req_rx) = mpsc::sync_channel::<Vec<u8>>(REQUEST_QUEUE);
     spawn_writer("zdeck-req-fifo", req_fifo, req_rx)?;
 
-    let (plugin_provider, repo_plugins) = build_plugins(&file_cfg, &tx)?;
-    deck_config.plugins_enabled = plugin_provider.is_active();
-    deck_config.task_picker_enabled = plugin_provider.tasks_enabled();
-    deck_config.task_prefixes = plugin_provider.task_prefixes();
-    crate::editor::resolve_editor()
-        .command_name()
-        .unwrap_or_default()
-        .clone_into(&mut deck_config.output_editor);
-
-    let (provider_tx, provider_rx) = mpsc::channel::<QueryReply>();
-    let (pool, shared_path) =
-        build_provider_pool(&file_cfg, &deck_config, plugin_provider, provider_tx);
-    spawn_forwarder("zdeck-providers-fwd", provider_rx, tx.clone(), |reply| {
-        ReactorMsg::Event(Event::Query(reply))
-    })?;
-    spawn_theme_watcher(reloaders.clone(), tx.clone());
-    let parsers = config_path
-        .as_deref()
-        .and_then(Path::parent)
-        .filter(|p| p.is_absolute() && file_cfg.plugins.enabled.unwrap_or(true))
-        .map(|p| p.join("diagnostics"));
-    let inspector = inspector::Inspector::spawn(tx.clone(), parsers, file_cfg.plugin_config())?;
-    let status = statusbar::Controller::new(&file_cfg, config_path.as_deref(), move |update| {
-        tx.send(ReactorMsg::Widgets(update)).is_ok()
-    });
+    let services = Services::start(
+        &file_cfg,
+        config_path.as_deref(),
+        &mut deck_config,
+        tx.clone(),
+    )?;
+    spawn_theme_watcher(reloaders.clone(), tx);
     let position = deck_config.status_bar.position;
     let transitions = picker_transitions(env, deck_config.low_distraction);
 
@@ -340,17 +330,13 @@ fn run(options: &Options, draft: Option<&str>) -> io::Result<i32> {
         deck.restore_draft(draft);
     }
     let reactor = Reactor {
-        inspector,
-        status,
+        services,
         journal,
         deck,
         presenter: Presenter::new(theme.clone(), size),
         session,
         shell_kind: shell.kind,
         req_tx,
-        pool,
-        shared_path,
-        repo_plugins,
         timers: Timers::default(),
         exit: ExitWatch::new(Instant::now()),
         theme: ThemeState {
@@ -361,6 +347,7 @@ fn run(options: &Options, draft: Option<&str>) -> io::Result<i32> {
             last_mode: Mode::Booting,
             redraw: false,
         },
+        pending_cwd: None,
     };
     let result = drive(reactor, &rx);
     // Report cleanup failures only when the session itself succeeded.
@@ -368,6 +355,83 @@ fn run(options: &Options, draft: Option<&str>) -> io::Result<i32> {
     let code = result?;
     cleanup?;
     Ok(code)
+}
+
+/// Background workers of a deck session. All of them look tools up through one
+/// [`SharedPath`], so they follow the `PATH` the hosted shell reports.
+struct Services {
+    /// Live directory, `$PATH`, and `$MANPATH` reported by the hosted shell.
+    shared_path: SharedPath,
+    pool: ProviderPool,
+    /// Command descriptions, refreshed when `$PATH` or `$MANPATH` changes.
+    knowledge: Arc<CommandKnowledgeIndex>,
+    /// Checks for new commands and the output editor.
+    environment: Environment,
+    inspector: inspector::Inspector,
+    status: statusbar::Controller,
+    /// Commands for the repository plugin thread (`None` when plugins are disabled).
+    repo_plugins: Option<Sender<PluginCmd>>,
+}
+
+impl Services {
+    /// Starts every worker and records in `deck_config` what they offer.
+    fn start(
+        file_cfg: &FileConfig,
+        config_path: Option<&Path>,
+        deck_config: &mut zdeck_core::DeckConfig,
+        tx: SyncSender<ReactorMsg>,
+    ) -> io::Result<Self> {
+        let shared_path = SharedPath::new();
+        let (plugin_provider, repo_plugins) = build_plugins(file_cfg, &shared_path, &tx)?;
+        deck_config.plugins_enabled = plugin_provider.is_active();
+        deck_config.task_picker_enabled = plugin_provider.tasks_enabled();
+        deck_config.task_prefixes = plugin_provider.task_prefixes();
+        crate::editor::resolve_editor()
+            .command_name()
+            .unwrap_or_default()
+            .clone_into(&mut deck_config.output_editor);
+
+        let (provider_tx, provider_rx) = mpsc::channel::<QueryReply>();
+        let (pool, knowledge) = build_provider_pool(
+            file_cfg,
+            deck_config,
+            &shared_path,
+            plugin_provider,
+            provider_tx,
+        );
+        spawn_forwarder("zdeck-providers-fwd", provider_rx, tx.clone(), |reply| {
+            ReactorMsg::Event(Event::Query(reply))
+        })?;
+        let environment = Environment::spawn(
+            shared_path.clone(),
+            Arc::clone(&knowledge),
+            deck_config.output_editor.clone(),
+            tx.clone(),
+        )?;
+        let parsers = config_path
+            .and_then(Path::parent)
+            .filter(|p| p.is_absolute() && file_cfg.plugins.enabled.unwrap_or(true))
+            .map(|p| p.join("diagnostics"));
+        let inspector = inspector::Inspector::spawn(
+            tx.clone(),
+            parsers,
+            file_cfg.plugin_config(),
+            shared_path.clone(),
+        )?;
+        let status =
+            statusbar::Controller::new(file_cfg, config_path, shared_path.clone(), move |update| {
+                tx.send(ReactorMsg::Widgets(update)).is_ok()
+            });
+        Ok(Self {
+            shared_path,
+            pool,
+            knowledge,
+            environment,
+            inspector,
+            status,
+            repo_plugins,
+        })
+    }
 }
 
 fn drive(mut reactor: Reactor, rx: &Receiver<ReactorMsg>) -> io::Result<i32> {
@@ -387,10 +451,12 @@ fn drive(mut reactor: Reactor, rx: &Receiver<ReactorMsg>) -> io::Result<i32> {
 /// plugin thread whose approved plugins join the provider's repo layer.
 fn build_plugins(
     file_cfg: &FileConfig,
+    shared_path: &SharedPath,
     tx: &SyncSender<ReactorMsg>,
 ) -> io::Result<(PluginProvider, Option<Sender<PluginCmd>>)> {
     let plugin_config = file_cfg.plugin_config();
-    let host: Arc<dyn PluginHost> = Arc::new(SystemPluginHost::new());
+    let host: Arc<dyn PluginHost> =
+        Arc::new(SystemPluginHost::new().with_shared_path(shared_path.clone()));
     let shared_builtins = Arc::new(BuiltinPlugins::new());
     let mut watcher = UserPluginWatcher::new().with_shared_builtins(Arc::clone(&shared_builtins));
     let initial = watcher.reload_if_changed(&plugin_config, &host);
@@ -425,21 +491,26 @@ fn build_plugins(
 }
 
 /// Creates the async provider worker pool and registers every built-in and plugin provider.
+///
+/// Also returns the command knowledge index, which the reactor keeps in step with
+/// the shell's `PATH`.
 fn build_provider_pool(
     file_cfg: &FileConfig,
     deck_config: &zdeck_core::DeckConfig,
+    shared_path: &SharedPath,
     plugin_provider: PluginProvider,
     provider_tx: mpsc::Sender<QueryReply>,
-) -> (ProviderPool, SharedPath) {
-    let shared_path = SharedPath::new();
+) -> (ProviderPool, Arc<CommandKnowledgeIndex>) {
     let home_dir = deck_config.home.as_deref().map(PathBuf::from);
     let knowledge = CommandKnowledgeIndex::new(shared_path.clone(), home_dir.clone());
     if deck_config.command_knowledge {
-        knowledge.warm_background();
+        knowledge.warm_or_refresh_background();
     }
 
     let mut pool = ProviderPool::new(PROVIDER_WORKERS, provider_tx);
-    pool.register(Arc::new(CarapaceProvider::new()));
+    pool.register(Arc::new(
+        CarapaceProvider::new().with_shared_path(shared_path.clone()),
+    ));
     pool.register(Arc::new(FilesystemProvider::new()));
     pool.register(Arc::new(PathCommandsProvider::with_live_knowledge(
         shared_path.clone(),
@@ -447,19 +518,30 @@ fn build_provider_pool(
         Arc::clone(&knowledge),
     )));
     if deck_config.command_knowledge {
-        pool.register(Arc::new(CommandKnowledgeProvider::new(knowledge)));
+        pool.register(Arc::new(CommandKnowledgeProvider::new(Arc::clone(
+            &knowledge,
+        ))));
     }
-    pool.register(Arc::new(ZoxideProvider::new()));
-    pool.register(Arc::new(AtuinProvider::new()));
-    pool.register(Arc::new(GitProvider::new()));
-    pool.register(Arc::new(FileWalkProvider::new()));
-    pool.register(Arc::new(CobraProvider::with_config(CobraConfig {
+    pool.register(Arc::new(
+        ZoxideProvider::new().with_shared_path(shared_path.clone()),
+    ));
+    pool.register(Arc::new(
+        AtuinProvider::new().with_shared_path(shared_path.clone()),
+    ));
+    pool.register(Arc::new(
+        GitProvider::new().with_shared_path(shared_path.clone()),
+    ));
+    pool.register(Arc::new(
+        FileWalkProvider::new().with_shared_path(shared_path.clone()),
+    ));
+    let cobra = CobraProvider::with_config(CobraConfig {
         mode: file_cfg.cobra_mode(),
         ..CobraConfig::default()
-    })));
+    });
+    pool.register(Arc::new(cobra.with_shared_path(shared_path.clone())));
     pool.register(Arc::new(XRayProvider::new()));
     pool.register(Arc::new(plugin_provider));
-    (pool, shared_path)
+    (pool, knowledge)
 }
 
 /// Starts the background theme watcher, if this platform has one.
@@ -604,6 +686,13 @@ fn spawn_config(
     spawn
         .extra_env
         .push((crate::daily::ACTIVE_ENV.into(), "1".into()));
+    // Only the shims unset the guard again, so a native shell must not get it: it
+    // would keep every later `zdeck` in that shell from starting.
+    if runtime.is_some() {
+        spawn
+            .extra_env
+            .push((BOOTSTRAP_GUARD_ENV.into(), "1".into()));
+    }
     spawn
 }
 
@@ -837,22 +926,19 @@ impl ExitWatch {
 
 /// Deck-mode reactor state owned by the main thread.
 struct Reactor {
-    inspector: inspector::Inspector,
+    services: Services,
     journal: Option<crate::history::Journal>,
-    status: statusbar::Controller,
     deck: Deck,
     presenter: Presenter,
     session: Session,
     shell_kind: ShellKind,
     req_tx: SyncSender<Vec<u8>>,
-    pool: ProviderPool,
-    /// Live `$PATH` reported by the hosted shell, shared with command providers.
-    shared_path: SharedPath,
-    /// Commands for the repository plugin thread (`None` when plugins are disabled).
-    repo_plugins: Option<Sender<PluginCmd>>,
     timers: Timers,
     exit: ExitWatch,
     theme: ThemeState,
+    /// Working directory held until the matching `Names` frame arrives so
+    /// `SharedPath` never pairs the new `cwd` with the previous repo's `$PATH`.
+    pending_cwd: Option<String>,
 }
 
 impl Reactor {
@@ -865,10 +951,8 @@ impl Reactor {
 
     /// Feeds `event` into the deck and executes every resulting effect in order.
     fn dispatch(&mut self, event: Event) -> io::Result<Option<i32>> {
-        if let Event::Shell(ShellFrame::Names(names)) = &event
-            && let Some(path) = names.path.as_deref()
-        {
-            self.shared_path.update_from_env(path);
+        if let Event::Shell(frame) = &event {
+            self.follow_shell(frame);
         }
         let mut effects = Vec::new();
         self.deck.handle(event, &mut effects);
@@ -878,6 +962,34 @@ impl Reactor {
             journal.record(entry);
         }
         self.execute_all(effects)
+    }
+
+    /// Passes the directory and environment the shell reported on to every tool lookup.
+    ///
+    /// Runs before the deck handles the frame, so the queries it starts already see
+    /// them. When `State` carries a new `names_stamp`, the working directory waits
+    /// until the matching `Names` frame arrives so both publish together in one
+    /// snapshot. Anything slow happens on background threads.
+    fn follow_shell(&mut self, frame: &ShellFrame) {
+        match frame {
+            ShellFrame::State(meta) => {
+                if self.deck.names_stamp_received() == Some(meta.names_stamp) {
+                    self.pending_cwd = None;
+                    self.services.shared_path.update_cwd(&meta.cwd);
+                } else {
+                    self.pending_cwd = Some(meta.cwd.clone());
+                }
+            }
+            ShellFrame::Names(names) => {
+                let pending_cwd = self.pending_cwd.take();
+                report_path(&self.services.shared_path, names, pending_cwd.as_deref());
+                if self.deck.config().command_knowledge {
+                    self.services.knowledge.warm_or_refresh_background();
+                }
+                self.services.environment.names_reported(names);
+            }
+            _ => {}
+        }
     }
 
     /// Executes `effects` in order and returns the first requested exit code.
@@ -902,14 +1014,18 @@ impl Reactor {
         let mode = self.deck.mode();
         let entered_prompt = mode == Mode::Prompt && self.theme.last_mode != Mode::Prompt;
         self.theme.last_mode = mode;
-        self.status.sync(&self.deck);
-        let mut feedback = Vec::new();
-        self.inspector.sync(&mut self.deck, &mut feedback);
-        for effect in feedback {
-            self.execute(effect)?;
+        if !self.deck.names_pending() {
+            self.services.status.sync(&self.deck);
+            let mut feedback = Vec::new();
+            self.services.inspector.sync(&mut self.deck, &mut feedback);
+            for effect in feedback {
+                self.execute(effect)?;
+            }
         }
         if entered_prompt {
-            self.inspector.poll_jobs(&self.deck);
+            // The command that just finished may have installed or removed tools.
+            self.services.environment.check_path();
+            self.services.inspector.poll_jobs(&self.deck);
             for index in 0..self.theme.reloaders.len() {
                 let Some(reloader) = self.theme.reloaders.get_mut(index) else {
                     continue;
@@ -1000,9 +1116,9 @@ impl Reactor {
                 self.session.pty.resize(size)?;
             }
             Effect::Present(op) => self.present(&op)?,
-            Effect::StartQuery(request) => self.pool.submit(request),
-            Effect::CancelQueries { before } => self.pool.cancel_before(before),
-            Effect::CancelSource(source) => self.pool.cancel_source(source),
+            Effect::StartQuery(request) => self.services.pool.submit(request),
+            Effect::CancelQueries { before } => self.services.pool.cancel_before(before),
+            Effect::CancelSource(source) => self.services.pool.cancel_source(source),
             Effect::PreviewTheme(_) | Effect::CommitTheme(_) | Effect::RevertTheme => {
                 self.theme_effect(effect);
             }
@@ -1022,7 +1138,7 @@ impl Reactor {
 
     /// Hands a plugin command to the repository plugin thread, if it runs.
     fn send_plugin_cmd(&self, cmd: PluginCmd) {
-        if let Some(tx) = &self.repo_plugins {
+        if let Some(tx) = &self.services.repo_plugins {
             // A stopped thread only means repo plugins stay as they are.
             let _ = tx.send(cmd);
         }
@@ -1059,7 +1175,9 @@ impl Reactor {
 
     /// Cancels in-flight queries and hangs up a still-running shell.
     fn shutdown(&mut self) {
-        self.pool.cancel_before(zdeck_core::Generation(u64::MAX));
+        self.services
+            .pool
+            .cancel_before(zdeck_core::Generation(u64::MAX));
         self.session.hang_up();
         if let Some(journal) = self.journal.take() {
             journal.finish();
@@ -1095,6 +1213,14 @@ impl LoopHandler for Reactor {
                 self.dispatch(Event::Pty(bytes))
             }
             ReactorMsg::Event(event) => self.dispatch(event),
+            ReactorMsg::Environment { generation, event } => {
+                if generation != self.services.shared_path.generation()
+                    || self.services.environment.names_pending()
+                {
+                    return Ok(None);
+                }
+                self.dispatch(event)
+            }
             ReactorMsg::Inspection(reply) => {
                 let mut effects = Vec::new();
                 match *reply {
@@ -1110,7 +1236,9 @@ impl LoopHandler for Reactor {
             }
             ReactorMsg::Widgets(update) => {
                 let mut effects = Vec::new();
-                self.status.apply(update, &mut self.deck, &mut effects);
+                self.services
+                    .status
+                    .apply(update, &mut self.deck, &mut effects);
                 self.execute_all(effects)
             }
             ReactorMsg::ThemeReload(source, theme) => {
@@ -1121,7 +1249,7 @@ impl LoopHandler for Reactor {
             ReactorMsg::PluginReload(provider, status) => {
                 self.deck
                     .set_task_providers(provider.tasks_enabled(), provider.task_prefixes());
-                self.pool.register(provider);
+                self.services.pool.register(provider);
                 // Preserve an open picker’s snapshot. Cancelling its
                 // single reply during a user plugin reload would strand the picker.
                 if !self
@@ -1129,7 +1257,7 @@ impl LoopHandler for Reactor {
                     .overlay()
                     .is_some_and(|overlay| overlay.kind() == zdeck_core::OverlayKind::Tasks)
                 {
-                    self.pool.cancel_source(SourceId::Plugin);
+                    self.services.pool.cancel_source(SourceId::Plugin);
                 }
                 self.dispatch(Event::Plugins(status))
             }
@@ -1200,6 +1328,7 @@ impl LoopHandler for Native {
                 return Ok(Some(code.unwrap_or(1)));
             }
             ReactorMsg::Event(_)
+            | ReactorMsg::Environment { .. }
             | ReactorMsg::ThemeReload(..)
             | ReactorMsg::PluginReload(..)
             | ReactorMsg::Inspection(_)
@@ -1238,6 +1367,201 @@ where
         .name(name.to_owned())
         .spawn(body)
         .map(drop)
+}
+
+/// Records the `$PATH`, `$MANPATH`, and optional pending `cwd` of a `names` frame.
+///
+/// Both shells report `$PATH`; Bash carries it in the `commands` field, which the
+/// codec decodes into the same value. A frame without one keeps the known `$PATH`.
+fn report_path(shared_path: &SharedPath, names: &ShellNames, pending_cwd: Option<&str>) {
+    let manpath = names.manpath.as_deref();
+    if let Some(path) = names.path.as_deref() {
+        shared_path.update_from_shell_with_cwd(path, manpath, pending_cwd);
+    } else if manpath.is_some() || pending_cwd.is_some() {
+        if let Some(path) = shared_path.snapshot().path_env().to_str() {
+            shared_path.update_from_shell_with_cwd(path, manpath, pending_cwd);
+        } else if let Some(cwd) = pending_cwd {
+            shared_path.update_cwd(cwd);
+        }
+    }
+}
+
+/// `$VISUAL` and `$EDITOR` as the shell last reported them.
+#[derive(Debug, Default)]
+struct ShellEditors {
+    visual: Option<String>,
+    editor: Option<String>,
+}
+
+/// Background thread that keeps the known commands and the output editor in step
+/// with the shell's live environment.
+///
+/// Requests never queue up: all that arrive while a check runs collapse into one
+/// more check. Asking for one never blocks the caller.
+struct Environment {
+    /// Editors of a `names` frame the thread has not handled yet.
+    reported: Arc<Mutex<Option<ShellEditors>>>,
+    wake: SyncSender<()>,
+    cancel: CancelToken,
+}
+
+impl Environment {
+    /// Starts the thread. `output_editor` is the editor the deck started with.
+    fn spawn(
+        shared_path: SharedPath,
+        knowledge: Arc<CommandKnowledgeIndex>,
+        output_editor: String,
+        tx: SyncSender<ReactorMsg>,
+    ) -> io::Result<Self> {
+        let (wake, wake_rx) = mpsc::sync_channel(1);
+        let reported = Arc::default();
+        let cancel = CancelToken::new();
+        let mut worker = EnvironmentWorker {
+            scanner: PathDirectoryScanner::new(shared_path.clone(), knowledge),
+            shared_path,
+            reported: Arc::clone(&reported),
+            cancel: cancel.clone(),
+            commands: Vec::new(),
+            editors: ShellEditors::default(),
+            output_editor,
+            tx,
+        };
+        spawn_named("zdeck-environment", move || {
+            for () in wake_rx {
+                if !worker.check() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self {
+            reported,
+            wake,
+            cancel,
+        })
+    }
+
+    /// Looks for commands that were installed or removed since the last check.
+    fn check_path(&self) {
+        // A full channel already holds a wake-up that will cover this request.
+        let _ = self.wake.try_send(());
+    }
+
+    /// Follows a `names` frame whose `$PATH` is already recorded.
+    fn names_reported(&self, names: &ShellNames) {
+        let editors = ShellEditors {
+            visual: names.visual.clone(),
+            editor: names.editor.clone(),
+        };
+        *self.reported.lock().unwrap_or_else(PoisonError::into_inner) = Some(editors);
+        self.check_path();
+    }
+
+    /// Whether a newer `names` frame has not been consumed by the worker yet.
+    fn names_pending(&self) -> bool {
+        self.reported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+}
+
+impl Drop for Environment {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// State owned by the [`Environment`] thread.
+struct EnvironmentWorker {
+    shared_path: SharedPath,
+    scanner: PathDirectoryScanner,
+    reported: Arc<Mutex<Option<ShellEditors>>>,
+    cancel: CancelToken,
+    /// Commands found by the last scan.
+    commands: Vec<String>,
+    /// Editors of the last handled `names` frame.
+    editors: ShellEditors,
+    /// Editor the deck uses.
+    output_editor: String,
+    tx: SyncSender<ReactorMsg>,
+}
+
+impl EnvironmentWorker {
+    /// Runs one check and reports what changed. Returns `false` once the reactor stopped.
+    fn check(&mut self) -> bool {
+        // Until the shell reports its `$PATH`, commands found on the one `zdeck` was
+        // started with could wrongly mark the user's own commands as unknown.
+        if !self.shared_path.is_reported() {
+            return true;
+        }
+        let editors = self
+            .reported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let names_changed = editors.is_some();
+        if let Some(editors) = editors {
+            self.editors = editors;
+        }
+        let scanned = self.scanner.refresh_if_changed(&self.cancel);
+        let path_changed = scanned.is_some();
+        if let Some(commands) = scanned {
+            self.commands = commands;
+        }
+        if !names_changed && !path_changed {
+            return true;
+        }
+        let generation = self.shared_path.generation();
+        // Zsh lists commands from its hash table, which misses new ones until a
+        // `rehash`. The scan therefore also has to follow a frame that replaced the
+        // names while `$PATH` stayed the same. The deck ignores an equal list.
+        self.report_editor() && self.report_commands(generation)
+    }
+
+    /// Reports the output editor if the live environment selects another one.
+    fn report_editor(&mut self) -> bool {
+        let snapshot = self.shared_path.snapshot();
+        let resolution = crate::editor::resolve_editor_from_shell(
+            self.editors.visual.as_deref(),
+            self.editors.editor.as_deref(),
+            &snapshot,
+        );
+        let editor = resolution.command_name().unwrap_or_default();
+        if editor == self.output_editor || self.superseded(snapshot.generation()) {
+            return true;
+        }
+        editor.clone_into(&mut self.output_editor);
+        self.send(
+            snapshot.generation(),
+            Event::OutputEditor(editor.to_owned()),
+        )
+    }
+
+    fn report_commands(&self, generation: u64) -> bool {
+        self.commands.is_empty()
+            || self.superseded(generation)
+            || self.send(generation, Event::ExternalCommands(self.commands.clone()))
+    }
+
+    /// Whether the shell reported something newer, which the next check covers.
+    fn superseded(&self, generation: u64) -> bool {
+        self.shared_path.generation() != generation || self.names_pending()
+    }
+
+    /// Whether a newer `names` frame waits. Never holds the lock past the call: the
+    /// reactor thread takes it too, and [`Self::send`] may wait for that thread.
+    fn names_pending(&self) -> bool {
+        self.reported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    fn send(&self, generation: u64, event: Event) -> bool {
+        self.tx
+            .send(ReactorMsg::Environment { generation, event })
+            .is_ok()
+    }
 }
 
 /// Command for the background plugin thread (user hot-reload + repository trust).
@@ -1637,6 +1961,137 @@ mod tests {
         let native = spawn_config(&options, &bash, None, Size::default());
         assert_eq!(native.zsh_path, PathBuf::from("/bin/bash"));
         assert_eq!(native.args(), ["-i", "-l"]);
+    }
+
+    #[test]
+    fn only_shells_with_a_shim_get_the_bootstrap_guard() {
+        let has_guard = |spawn: &SpawnConfig| {
+            spawn
+                .extra_env
+                .iter()
+                .any(|(name, value)| name == "ZDECK_BOOTSTRAP_GUARD" && value == "1")
+        };
+        for kind in [ShellKind::Zsh, ShellKind::Bash] {
+            let shell = ResolvedShell {
+                kind,
+                path: PathBuf::from("/bin/shell"),
+                source: zdeck_shell::ShellSource::Flag,
+            };
+            let runtime =
+                RuntimeDir::create_for_shell(kind, "00ff", false, create_fifo).expect("runtime");
+            let config =
+                |runtime| spawn_config(&Options::default(), &shell, runtime, Size::default());
+            assert!(has_guard(&config(Some(&runtime))), "{kind:?}");
+            // Nothing would unset it again in a native shell.
+            assert!(!has_guard(&config(None)), "{kind:?}");
+            runtime.cleanup().expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn names_frames_update_path_and_manpath_together() {
+        let shared = SharedPath::with_dirs(vec![PathBuf::from("/old")]);
+        let report = |path: Option<&str>, manpath: Option<&str>| {
+            report_path(
+                &shared,
+                &ShellNames {
+                    path: path.map(str::to_owned),
+                    manpath: manpath.map(str::to_owned),
+                    ..ShellNames::default()
+                },
+                None,
+            );
+            let now = shared.snapshot();
+            (now.dirs().to_vec(), now.manpath().map(str::to_owned))
+        };
+        let dir = |path: &str| vec![PathBuf::from(path)];
+        assert_eq!(
+            report(Some("/new"), Some("/man")),
+            (dir("/new"), Some("/man".to_owned()))
+        );
+        assert_eq!(
+            report(None, Some("/man2")),
+            (dir("/new"), Some("/man2".to_owned()))
+        );
+        assert_eq!(report(None, None).0, dir("/new"));
+        assert_eq!(report(Some("/new"), None), (dir("/new"), None));
+    }
+
+    fn install(dir: &Path, name: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join(name);
+        std::fs::write(&path, "#!/bin/sh\n").expect("write tool");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// Next event of the environment thread.
+    fn next_event(rx: &Receiver<ReactorMsg>) -> Event {
+        match rx.recv_timeout(TEST_TIMEOUT) {
+            Ok(ReactorMsg::Environment { event, .. } | ReactorMsg::Event(event)) => event,
+            other => panic!("expected an event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn environment_reports_new_commands_and_editors_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        install(dir.path(), "tool");
+        let commands = |names: &[&str]| {
+            Event::ExternalCommands(names.iter().map(|name| (*name).to_owned()).collect())
+        };
+        let shared = SharedPath::new();
+        let knowledge =
+            CommandKnowledgeIndex::for_tests(shared.clone(), None, BTreeMap::new(), Vec::new());
+        let (tx, rx) = mpsc::sync_channel(REACTOR_QUEUE);
+        let environment = Environment::spawn(shared.clone(), knowledge, "nano".to_owned(), tx)
+            .expect("spawn environment");
+        // Nothing is known about the shell's `PATH` yet.
+        environment.check_path();
+
+        let names = ShellNames {
+            path: dir.path().to_str().map(str::to_owned),
+            editor: Some("hx".to_owned()),
+            ..ShellNames::default()
+        };
+        report_path(&shared, &names, None);
+        environment.names_reported(&names);
+        assert_eq!(next_event(&rx), Event::OutputEditor(String::new()));
+        assert_eq!(next_event(&rx), commands(&["tool"]));
+
+        // A frame may carry the shell's outdated list, so the scan follows it.
+        environment.names_reported(&names);
+        assert_eq!(next_event(&rx), commands(&["tool"]));
+
+        // An unchanged `PATH` stays silent. The install shows up at the next prompt.
+        environment.check_path();
+        thread::sleep(Duration::from_millis(50));
+        install(dir.path(), "hx");
+        environment.check_path();
+        assert_eq!(next_event(&rx), Event::OutputEditor("hx".to_owned()));
+        assert_eq!(next_event(&rx), commands(&["hx", "tool"]));
+
+        drop(environment);
+        assert!(rx.recv_timeout(TEST_TIMEOUT).is_err(), "thread stopped");
+    }
+
+    #[test]
+    fn environment_checks_collapse_while_one_is_pending() {
+        let (wake, wake_rx) = mpsc::sync_channel(1);
+        let environment = Environment {
+            reported: Arc::default(),
+            wake,
+            cancel: CancelToken::new(),
+        };
+        for editor in ["vim", "hx"] {
+            environment.names_reported(&ShellNames {
+                editor: Some(editor.to_owned()),
+                ..ShellNames::default()
+            });
+            environment.check_path();
+        }
+        assert_eq!(wake_rx.try_iter().count(), 1);
+        let pending = environment.reported.lock().expect("lock").take();
+        assert_eq!(pending.and_then(|e| e.editor).as_deref(), Some("hx"));
     }
 
     #[test]

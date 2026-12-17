@@ -15,12 +15,12 @@
 //!   [`zdeck_core::output::SUPPORTED_EDITORS`] whose binary is actually
 //!   executable on an absolute directory of `PATH`.
 
-use std::ffi::OsString;
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use zdeck_core::output::canonical_editor_name;
+use zdeck_providers::knowledge::shared_path::PathSnapshot;
 
 /// Maximum bytes read from an Omarchy default editor state file.
 const OMARCHY_STATE_READ_LIMIT: usize = 256;
@@ -52,18 +52,29 @@ pub trait EditorHost {
     fn read_small_file(&self, path: &Path, limit: usize) -> Option<String>;
 }
 
-/// Real file system and `PATH` of the current process.
+/// Real file system with the `PATH` of this process or of the hosted shell.
 #[derive(Debug, Clone, Default)]
 pub struct SystemEditorHost {
-    path: Option<OsString>,
+    dirs: Vec<PathBuf>,
 }
 
 impl SystemEditorHost {
     /// Captures `PATH` from the process environment.
     #[must_use]
     pub fn from_env() -> Self {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        Self::with_dirs(std::env::split_paths(&path))
+    }
+
+    /// Uses the `PATH` the hosted shell reported.
+    #[must_use]
+    pub fn from_snapshot(snapshot: &PathSnapshot) -> Self {
+        Self::with_dirs(snapshot.dirs().iter().cloned())
+    }
+
+    fn with_dirs(dirs: impl Iterator<Item = PathBuf>) -> Self {
         Self {
-            path: std::env::var_os("PATH"),
+            dirs: dirs.filter(|dir| dir.is_absolute()).collect(),
         }
     }
 }
@@ -85,14 +96,7 @@ impl EditorHost for SystemEditorHost {
     }
 
     fn path_dirs(&self) -> Vec<PathBuf> {
-        self.path
-            .as_deref()
-            .map(|path| {
-                std::env::split_paths(path)
-                    .filter(|dir| dir.is_absolute())
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.dirs.clone()
     }
 
     fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
@@ -158,6 +162,23 @@ impl EditorEnv {
             has_display,
             is_ssh,
         }
+    }
+
+    /// Replaces both editor variables with the values the hosted shell reported.
+    ///
+    /// The pair changes as a whole: if the shell unsets both `$VISUAL` and
+    /// `$EDITOR`, the startup pair is cleared so resolution falls back to the
+    /// live `$PATH` instead of resurrecting stale startup values.
+    #[must_use]
+    pub fn with_shell_editors(mut self, visual: Option<&str>, editor: Option<&str>) -> Self {
+        let reported = |value: Option<&str>| {
+            value
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+        };
+        self.visual = reported(visual);
+        self.editor = reported(editor);
+        self
     }
 }
 
@@ -276,6 +297,23 @@ impl EditorResolution {
 #[must_use]
 pub fn resolve_editor() -> EditorResolution {
     resolve_editor_in(&EditorEnv::from_env(), &SystemEditorHost::from_env())
+}
+
+/// Resolves the active editor for the hosted shell's live `$VISUAL`, `$EDITOR`,
+/// and `$PATH`, with the same allowlist and precedence as [`resolve_editor`].
+///
+/// See [`EditorEnv::with_shell_editors`] for a shell that reports neither
+/// variable. Reads the file system, so call it off the UI thread.
+#[must_use]
+pub fn resolve_editor_from_shell(
+    visual: Option<&str>,
+    editor: Option<&str>,
+    snapshot: &PathSnapshot,
+) -> EditorResolution {
+    resolve_editor_in(
+        &EditorEnv::from_env().with_shell_editors(visual, editor),
+        &SystemEditorHost::from_snapshot(snapshot),
+    )
 }
 
 /// Resolves the active editor against an explicit [`EditorEnv`] and
@@ -981,5 +1019,49 @@ mod tests {
             ..desktop_env()
         };
         assert_eq!(resolve_editor_in(&ssh_env, &host).command_name(), None);
+    }
+
+    #[test]
+    fn shell_editors_replace_the_startup_pair_as_a_whole() {
+        let startup = EditorEnv {
+            visual: Some("code".to_owned()),
+            editor: Some("nano".to_owned()),
+            ..desktop_env()
+        };
+        let pair = |visual, editor| {
+            let env = startup.clone().with_shell_editors(visual, editor);
+            (env.visual, env.editor)
+        };
+        let some = |value: &str| Some(value.to_owned());
+        assert_eq!(pair(Some("hx"), Some("vim")), (some("hx"), some("vim")));
+        assert_eq!(pair(None, Some("vim")), (None, some("vim")));
+        assert_eq!(pair(Some("hx"), Some(" ")), (some("hx"), None));
+        assert_eq!(pair(None, None), (None, None));
+    }
+
+    #[test]
+    fn shell_editor_uses_only_absolute_live_path_entries() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use zdeck_providers::knowledge::shared_path::SharedPath;
+
+        let dir = tempfile::tempdir().unwrap();
+        let shared = SharedPath::with_dirs(vec![dir.path().to_path_buf()]);
+        let resolve = |visual, editor| {
+            resolve_editor_from_shell(visual, editor, &shared.snapshot()).command_name()
+        };
+        assert_eq!(resolve(None, Some("hx")), None);
+
+        for name in ["hx", "nano"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(resolve(None, Some("nano")), Some("nano"));
+        assert_eq!(resolve(Some("hx"), Some("nano")), Some("hx"));
+        assert_eq!(resolve(Some("rm -rf ~"), Some("nano")), Some("nano"));
+
+        shared.update_from_shell("bin:.", None);
+        assert_eq!(resolve(Some("hx"), Some("nano")), None);
     }
 }

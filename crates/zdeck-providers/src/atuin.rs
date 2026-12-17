@@ -13,10 +13,9 @@
 
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,6 +23,8 @@ use zdeck_core::{
     HistoryEntry, HistoryExit, QueryData, QueryError, QueryKind, QueryReply, QueryRequest, SourceId,
 };
 
+use crate::knowledge::shared_path::SharedPath;
+use crate::tool_path::{LocatedTool, ToolLocator};
 use crate::{CancelToken, Provider};
 
 /// Wall-clock budget shared by every `atuin` invocation serving one query.
@@ -65,6 +66,22 @@ impl<'a> Narrow<'a> {
     }
 }
 
+/// One `atuin search`, independent of the record format it prints.
+#[derive(Debug, Clone, Copy)]
+struct Search<'a> {
+    mode: SearchMode,
+    query: &'a str,
+    narrow: Narrow<'a>,
+    limit: usize,
+}
+
+impl Search<'_> {
+    fn args(&self, format: &str) -> Vec<String> {
+        let Narrow { cwd, exit } = self.narrow;
+        build_args_with_format(format, self.mode, self.query, cwd, exit, self.limit)
+    }
+}
+
 /// Search mode passed to `atuin search --search-mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchMode {
@@ -89,10 +106,11 @@ impl SearchMode {
 /// Provider querying the local `atuin` history database.
 #[derive(Debug, Clone)]
 pub struct AtuinProvider {
-    binary: PathBuf,
+    binary: ToolLocator,
     env: Vec<(String, String)>,
-    /// Set once the installed Atuin proved unable to print record ages.
-    legacy_format: Arc<AtomicBool>,
+    /// Executable that proved unable to print record ages. A live `PATH`
+    /// change may switch to a newer Atuin, which gets a fresh try.
+    legacy_program: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl AtuinProvider {
@@ -100,16 +118,24 @@ impl AtuinProvider {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            binary: PathBuf::from("atuin"),
+            binary: ToolLocator::new("atuin"),
             env: Vec::new(),
-            legacy_format: Arc::new(AtomicBool::new(false)),
+            legacy_program: Arc::new(Mutex::new(None)),
         }
     }
 
     /// Overrides the `atuin` executable path.
     #[must_use]
     pub fn with_binary(mut self, path: impl Into<PathBuf>) -> Self {
-        self.binary = path.into();
+        self.binary.inject(path);
+        self
+    }
+
+    /// Runs the first trusted `atuin` on the live `shared_path` and hands it
+    /// that `PATH`, unless [`Self::with_binary`] set another executable.
+    #[must_use]
+    pub fn with_shared_path(mut self, shared_path: SharedPath) -> Self {
+        self.binary.attach(shared_path);
         self
     }
 
@@ -131,6 +157,7 @@ impl AtuinProvider {
     /// A silent exit 1 is atuin's "no matches" answer and yields empty output.
     fn run_atuin(
         &self,
+        tool: &LocatedTool,
         args: &[String],
         deadline: Instant,
         cancel: &CancelToken,
@@ -139,7 +166,7 @@ impl AtuinProvider {
             return Err(QueryError::Cancelled);
         }
 
-        let mut command = Command::new(&self.binary);
+        let mut command = Command::new(&tool.program);
         command
             .args(args)
             .stdin(Stdio::null())
@@ -154,6 +181,9 @@ impl AtuinProvider {
         // terminal emulator before the child Zsh runs `atuin init zsh`.
         if std::env::var_os("ATUIN_SESSION").is_none() {
             command.env("ATUIN_SESSION", "zdeck");
+        }
+        if let Some(path) = tool.child_path() {
+            command.env("PATH", path);
         }
         for (key, val) in &self.env {
             command.env(key, val);
@@ -214,28 +244,40 @@ impl AtuinProvider {
     /// lacks `{relativetime}` and later searches use the legacy format directly.
     fn search_records(
         &self,
-        mode: SearchMode,
-        query: &str,
-        narrow: Narrow<'_>,
-        limit: usize,
+        tool: &LocatedTool,
+        search: &Search<'_>,
         deadline: Instant,
         cancel: &CancelToken,
     ) -> Result<Vec<HistoryEntry>, QueryError> {
-        let Narrow { cwd, exit } = narrow;
-        if !self.legacy_format.load(Ordering::Relaxed) {
-            let args = build_args_with_format(RECORD_FORMAT, mode, query, cwd, exit, limit);
-            match self.run_atuin(&args, deadline, cancel) {
+        if !self.is_legacy(&tool.program) {
+            let args = search.args(RECORD_FORMAT);
+            match self.run_atuin(tool, &args, deadline, cancel) {
                 Ok(bytes) => return parse_records(&bytes),
                 Err(QueryError::Io(_)) => {}
                 Err(err) => return Err(err),
             }
-            let args = build_args_with_format(LEGACY_RECORD_FORMAT, mode, query, cwd, exit, limit);
-            let bytes = self.run_atuin(&args, deadline, cancel)?;
-            self.legacy_format.store(true, Ordering::Relaxed);
+            let args = search.args(LEGACY_RECORD_FORMAT);
+            let bytes = self.run_atuin(tool, &args, deadline, cancel)?;
+            *self.lock_legacy() = Some(tool.program.clone());
             return parse_records(&bytes);
         }
-        let args = build_args_with_format(LEGACY_RECORD_FORMAT, mode, query, cwd, exit, limit);
-        parse_records(&self.run_atuin(&args, deadline, cancel)?)
+        let args = search.args(LEGACY_RECORD_FORMAT);
+        parse_records(&self.run_atuin(tool, &args, deadline, cancel)?)
+    }
+
+    fn is_legacy(&self, program: &Path) -> bool {
+        self.lock_legacy().as_deref() == Some(program)
+    }
+
+    fn lock_legacy(&self) -> MutexGuard<'_, Option<PathBuf>> {
+        self.legacy_program
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Locates `atuin` for a query about `cwd`.
+    fn locate(&self, cwd: &str) -> Result<LocatedTool, QueryError> {
+        self.binary.locate(Some(cwd)).ok_or(QueryError::Unavailable)
     }
 
     /// Resolves ghost text for `prefix`, preferring matches recorded in `cwd`.
@@ -249,29 +291,22 @@ impl AtuinProvider {
             return Ok(QueryData::Ghost(None));
         }
         let deadline = deadline_from_now();
+        let tool = self.locate(cwd)?;
+        let search = |cwd| Search {
+            mode: SearchMode::Prefix,
+            query: prefix,
+            narrow: Narrow::cwd(cwd),
+            limit: GHOST_SCAN_LIMIT,
+        };
 
         if !cwd.is_empty() {
-            let local = self.search_records(
-                SearchMode::Prefix,
-                prefix,
-                Narrow::cwd(Some(cwd)),
-                GHOST_SCAN_LIMIT,
-                deadline,
-                cancel,
-            )?;
+            let local = self.search_records(&tool, &search(Some(cwd)), deadline, cancel)?;
             if let Some(suggestion) = ghost_suggestion(prefix, &local) {
                 return Ok(QueryData::Ghost(Some(suggestion)));
             }
         }
 
-        let global = self.search_records(
-            SearchMode::Prefix,
-            prefix,
-            Narrow::cwd(None),
-            GHOST_SCAN_LIMIT,
-            deadline,
-            cancel,
-        )?;
+        let global = self.search_records(&tool, &search(None), deadline, cancel)?;
         Ok(QueryData::Ghost(ghost_suggestion(prefix, &global)))
     }
 
@@ -280,23 +315,29 @@ impl AtuinProvider {
     /// An empty `query` loads a snapshot of the `limit` most recent distinct
     /// commands, which the overlay then filters locally. A non-empty `query`
     /// uses Atuin's fuzzy mode so loose matches survive for local re-ranking.
-    /// `cwd` and `exit` narrow the search in Atuin itself (`@here`, `@ok`,
-    /// `@failed`), so filtered results are not crowded out by the limit.
+    /// `narrow` filters in Atuin itself (`@here`, `@ok`, `@failed`), so
+    /// filtered results are not crowded out by the limit. `cwd` is where the
+    /// user is, whether or not the search is limited to it.
     fn search(
         &self,
         query: &str,
-        cwd: Option<&str>,
-        exit: HistoryExit,
+        cwd: &str,
+        narrow: Narrow<'_>,
         limit: usize,
         cancel: &CancelToken,
     ) -> Result<QueryData, QueryError> {
         if limit == 0 {
             return Ok(QueryData::History(Vec::new()));
         }
-        let mode = overlay_search_mode(query);
-        let narrow = Narrow { cwd, exit };
-        let mut entries =
-            self.search_records(mode, query, narrow, limit, deadline_from_now(), cancel)?;
+        let deadline = deadline_from_now();
+        let tool = self.locate(cwd)?;
+        let search = Search {
+            mode: overlay_search_mode(query),
+            query,
+            narrow,
+            limit,
+        };
+        let mut entries = self.search_records(&tool, &search, deadline, cancel)?;
         entries.truncate(limit);
         Ok(QueryData::History(entries))
     }
@@ -323,8 +364,11 @@ impl Provider for AtuinProvider {
                 exit,
                 limit,
             } => {
-                let cwd = Some(cwd.as_str()).filter(|cwd| *cwd_only && !cwd.is_empty());
-                self.search(query, cwd, *exit, *limit, cancel)
+                let narrow = Narrow {
+                    cwd: Some(cwd.as_str()).filter(|cwd| *cwd_only && !cwd.is_empty()),
+                    exit: *exit,
+                };
+                self.search(query, cwd, narrow, *limit, cancel)
             }
             _ => Err(QueryError::Unavailable),
         };
@@ -666,6 +710,6 @@ esac
             assert_eq!(entries[0].command, "echo legacy");
             assert_eq!(entries[0].age_secs, None);
         }
-        assert!(provider.legacy_format.load(Ordering::Relaxed));
+        assert!(provider.is_legacy(&script));
     }
 }

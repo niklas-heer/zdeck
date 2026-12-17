@@ -23,13 +23,15 @@
 //! | response  | `state`      | seq        | `cwd`, `exit`, `pipestatus` (space-separated), `jobs`, `venv` (empty = none), `names_stamp` |
 //! | response  | `sync`       | 0          | `typeahead`                                               |
 //! | response  | `candidates` | generation | 4 per candidate: `word`, `display`, `tag`, `suffix`        |
-//! | response  | `names`      | 0          | NUL-joined `aliases`, `functions`, `builtins`, `named_dirs`, `alias_values` (`name=body`), `commands` |
+//! | response  | `names`      | 0          | NUL-joined `aliases`, `functions`, `builtins`, `named_dirs`, `alias_values` (`name=body`), `commands`; then plain `path`, `visual`, `editor`, `manpath` |
 //!
-//! Older `names` frames with only the first 4 or 5 fields still decode; the
-//! missing fields default to empty. A `commands` field starting with
-//! [`PATH_COMMANDS_PREFIX`] carries `$PATH` instead of names, and the decoder
-//! lists those directories with [`scan_path_commands`] (the Bash bridge uses
-//! this instead of the slow `compgen -c`).
+//! Older `names` frames with only the first 4 to 9 fields still decode; the
+//! missing fields default to empty. `visual`, `editor`, and `manpath` carry the
+//! shell's live `$VISUAL`, `$EDITOR`, and `$MANPATH`; an empty value or one
+//! longer than [`MAX_ENV_VALUE_BYTES`] decodes as absent. A `commands` field
+//! starting with [`PATH_COMMANDS_PREFIX`] carries `$PATH` instead of names, and
+//! the decoder lists those directories with [`scan_path_commands`] (the Bash
+//! bridge uses this instead of the slow `compgen -c`).
 //!
 //! # Bash request format
 //!
@@ -69,8 +71,17 @@ pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum number of fields in a single frame.
 pub const MAX_FIELDS: usize = 4096;
 
+/// Optional `names` fields after `aliases`, `functions`, `builtins`, and `named_dirs`.
+const OPTIONAL_NAMES_FIELDS: usize = 6;
+
 /// Number of fields describing one completion candidate in a `candidates` frame.
 pub const CANDIDATE_FIELDS: usize = 4;
+
+/// Longest accepted `visual`, `editor`, or `manpath` value in a `names` frame.
+///
+/// Longer values are dropped rather than cut, since a shortened command or
+/// search path would mean something else.
+pub const MAX_ENV_VALUE_BYTES: usize = 32 * 1024;
 
 /// Longest accepted header line, excluding the newline.
 const MAX_HEADER_LINE: usize = 64;
@@ -447,9 +458,18 @@ pub fn encode_frame(frame: &ShellFrame) -> Vec<u8> {
                 alias_values,
                 names.commands.join("\0"),
             ];
-            if let Some(path) = &names.path {
-                fields.push(path.clone());
-            }
+            // Optional fields are positional, so only trailing ones can be left out.
+            let optional = [&names.path, &names.visual, &names.editor, &names.manpath];
+            let used = optional
+                .iter()
+                .rposition(|value| value.is_some())
+                .map_or(0, |last| last.saturating_add(1));
+            fields.extend(
+                optional
+                    .into_iter()
+                    .take(used)
+                    .map(|value| value.clone().unwrap_or_default()),
+            );
             encode_raw("names", 0, &fields)
         }
         ShellFrame::History(entries) => encode_raw("history", 0, &[entries.join("\0")]),
@@ -544,25 +564,24 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(ShellFrame, usize), CodecError> {
     Ok((frame, consumed))
 }
 
-/// Decodes the 4, 5, 6, or 7 `names` fields; later fields default to empty.
+/// Decodes the 4 to 10 `names` fields; missing later fields default to empty.
 fn decode_names(fields: &[Vec<u8>]) -> Result<ShellNames, CodecError> {
     let [aliases, functions, builtins, named_dirs, rest @ ..] = fields else {
         return Err(names_field_count());
     };
-    let (alias_values, commands_field, path_field) = match rest {
-        [] => (None, None, None),
-        [values] => (Some(values), None, None),
-        [values, commands] => (Some(values), Some(commands), None),
-        [values, commands, path] => (Some(values), Some(commands), Some(path)),
-        _ => return Err(names_field_count()),
-    };
-    let (commands, bash_path) = commands_field.map_or_else(
+    if rest.len() > OPTIONAL_NAMES_FIELDS {
+        return Err(names_field_count());
+    }
+    let mut rest = rest.iter();
+    let alias_values = rest.next();
+    let (commands, bash_path) = rest.next().map_or_else(
         || (Vec::new(), None),
         |field| decode_commands_and_path(field),
     );
-    let explicit_path = path_field
-        .map(|bytes| utf8(bytes))
-        .filter(|path| !path.is_empty());
+    let explicit_path = rest.next().map(|bytes| utf8(bytes));
+    let visual = env_value(rest.next());
+    let editor = env_value(rest.next());
+    let manpath = env_value(rest.next());
     Ok(ShellNames {
         aliases: split_names(aliases),
         functions: split_names(functions),
@@ -570,8 +589,18 @@ fn decode_names(fields: &[Vec<u8>]) -> Result<ShellNames, CodecError> {
         named_dirs: split_names(named_dirs),
         alias_values: alias_values.map_or_else(Default::default, |v| split_alias_values(v)),
         commands,
-        path: explicit_path.or(bash_path),
+        path: bash_path.or(explicit_path),
+        visual,
+        editor,
+        manpath,
     })
+}
+
+/// Decodes an optional environment value, dropping empty and oversized ones.
+fn env_value(field: Option<&Vec<u8>>) -> Option<String> {
+    field
+        .filter(|bytes| !bytes.is_empty() && bytes.len() <= MAX_ENV_VALUE_BYTES)
+        .map(|bytes| utf8(bytes))
 }
 
 /// Decodes the `commands` field: NUL-joined names, or `@PATH@` to scan and extract `$PATH`.
@@ -582,14 +611,13 @@ fn decode_commands_and_path(field: &[u8]) -> (Vec<String>, Option<String>) {
             let raw = String::from_utf8_lossy(path_bytes);
             let cleaned = raw.strip_prefix(':').unwrap_or(&raw);
             let commands = scan_path_commands(cleaned, MAX_COMMANDS);
-            let path = (!cleaned.is_empty()).then(|| cleaned.to_owned());
-            (commands, path)
+            (commands, Some(cleaned.to_owned()))
         },
     )
 }
 
 fn names_field_count() -> CodecError {
-    CodecError::InvalidHeader("`names` frame needs 4 to 7 fields".to_owned())
+    CodecError::InvalidHeader("`names` frame needs 4 to 10 fields".to_owned())
 }
 
 fn unknown(raw: RawFrame, consumed: usize) -> CodecError {
@@ -816,6 +844,16 @@ mod tests {
                 ]),
                 commands: vec!["git".to_owned(), "ls".to_owned(), "sh".to_owned()],
                 path: Some("/usr/local/bin:/usr/bin:/bin".to_owned()),
+                visual: Some("nvim".to_owned()),
+                editor: Some("vim".to_owned()),
+                manpath: Some("/usr/share/man:".to_owned()),
+            }),
+            // Gaps between optional fields keep their position; an explicitly
+            // present empty `path` field round-trips as `Some("")`.
+            ShellFrame::Names(ShellNames {
+                path: Some(String::new()),
+                editor: Some("code --wait".to_owned()),
+                ..ShellNames::default()
             }),
             ShellFrame::Names(ShellNames::default()),
         ]
@@ -1065,6 +1103,9 @@ mod tests {
                 alias_values: std::collections::BTreeMap::new(),
                 commands: vec![],
                 path: None,
+                visual: None,
+                editor: None,
+                manpath: None,
             })
         );
     }
@@ -1116,8 +1157,53 @@ mod tests {
     }
 
     #[test]
+    fn names_frame_decodes_partial_and_bounded_environment_values() {
+        let decode = |fields: &[&str]| {
+            let bytes = encode_raw("names", 0, fields);
+            let (frame, used) = decode_frame(&bytes).unwrap();
+            assert_eq!(used, bytes.len());
+            let ShellFrame::Names(names) = frame else {
+                panic!("expected names");
+            };
+            (names.path, names.visual, names.editor, names.manpath)
+        };
+        let some = |text: &str| Some(text.to_owned());
+        assert_eq!(
+            decode(&["", "", "", "", "", "ls", "/bin", "nvim"]),
+            (some("/bin"), some("nvim"), None, None)
+        );
+        assert_eq!(
+            decode(&["", "", "", "", "", "ls", "/bin", "", "vim"]),
+            (some("/bin"), None, some("vim"), None)
+        );
+        // Bash carries `$PATH` in `commands`, leaving the `path` field empty.
+        assert_eq!(
+            decode(&["", "", "", "", "", "@PATH@:/no/such", "", "", "", "/m:"]),
+            (some("/no/such"), None, None, some("/m:"))
+        );
+        // An explicitly cleared `$PATH` must still decode as `Some("")`, not `None`.
+        assert_eq!(
+            decode(&["", "", "", "", "", "ls", ""]),
+            (some(""), None, None, None)
+        );
+        assert_eq!(
+            decode(&["", "", "", "", "", "@PATH@:", ""]),
+            (some(""), None, None, None)
+        );
+
+        let longest = "x".repeat(MAX_ENV_VALUE_BYTES);
+        let oversized = "x".repeat(MAX_ENV_VALUE_BYTES + 1);
+        assert_eq!(
+            decode(&[
+                "", "", "", "", "", "", "/bin", &longest, &oversized, &oversized
+            ]),
+            (some("/bin"), Some(longest.clone()), None, None)
+        );
+    }
+
+    #[test]
     fn names_frame_rejects_bad_field_counts() {
-        for n in [0, 3, 8] {
+        for n in [0, 3, 11] {
             let fields = vec![""; n];
             assert!(
                 matches!(

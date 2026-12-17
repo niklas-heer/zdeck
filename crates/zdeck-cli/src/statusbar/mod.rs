@@ -16,6 +16,7 @@ use std::time::Duration;
 use zdeck_core::{Deck, Mode, Seq, StatusPosition, StatusSegment};
 use zdeck_providers::{
     CancelToken,
+    knowledge::shared_path::{PathSnapshot, SharedPath},
     plugin::fs_safe::{Probe, open_confined_regular, open_dir, read_capped_text},
     widgets::{MAX_SOURCE_BYTES, Widget, WidgetContext, WidgetSegment},
 };
@@ -68,15 +69,18 @@ struct Request {
     position: StatusPosition,
     context: WidgetContext,
     names: Vec<String>,
+    /// Shell environment the external prompt is rendered in.
+    path: Arc<PathSnapshot>,
     cancel: CancelToken,
     prompt: Arc<OnceLock<Option<String>>>,
 }
 
 impl Request {
-    fn matches(&self, deck: &Deck) -> bool {
+    fn matches(&self, deck: &Deck, path: &PathSnapshot) -> bool {
         let v = &deck.view().status;
         let m = deck.last_meta();
         self.seq == m.seq
+            && same_path(&self.path, path)
             && self.context.cwd == m.cwd
             && self.cols == deck.size().cols
             && self.position == v.bar.position
@@ -87,7 +91,7 @@ impl Request {
             && self.context.venv == v.venv.as_deref().unwrap_or_default()
     }
 
-    fn from_deck(deck: &Deck) -> Option<Self> {
+    fn from_deck(deck: &Deck, path: Arc<PathSnapshot>) -> Option<Self> {
         let v = &deck.view().status;
         let bar = &v.bar;
         let m = deck.last_meta();
@@ -112,6 +116,7 @@ impl Request {
             cols: deck.size().cols,
             position: bar.position,
             names,
+            path,
             cancel: CancelToken::new(),
             prompt: Arc::default(),
             context: WidgetContext {
@@ -129,6 +134,14 @@ impl Request {
     }
 }
 
+/// Whether both snapshots hold the same `PATH`.
+///
+/// The generation alone is too coarse: it also grows with `MANPATH` and with the
+/// shell's first report, which usually repeats the `PATH` `zdeck` started with.
+fn same_path(a: &PathSnapshot, b: &PathSnapshot) -> bool {
+    a.generation() == b.generation() || a.path_env() == b.path_env()
+}
+
 /// A reply is valid only for the same live request, including its placement.
 #[derive(Debug)]
 pub struct Update {
@@ -140,12 +153,14 @@ pub struct Controller {
     latest: Latest,
     active: Option<Arc<Request>>,
     wake: SyncSender<()>,
+    shared_path: SharedPath,
 }
 
 impl Controller {
     pub fn new(
         file: &FileConfig,
         config_path: Option<&Path>,
+        shared_path: SharedPath,
         send: impl Fn(Update) -> bool + Send + 'static,
     ) -> Self {
         let (wake, rx) = mpsc::sync_channel(1);
@@ -165,6 +180,7 @@ impl Controller {
             latest,
             active: None,
             wake,
+            shared_path,
         }
     }
 
@@ -174,20 +190,28 @@ impl Controller {
             && bar.position != StatusPosition::Hidden
             && !deck.last_meta().cwd.is_empty()
             && !(bar.left.is_empty() && bar.center.is_empty() && bar.right.is_empty());
-        if active && self.active.as_ref().is_some_and(|req| req.matches(deck)) {
+        let path = self.shared_path.snapshot();
+        if active
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|req| req.matches(deck, &path))
+        {
             return;
         }
         let mut next = if active {
-            Request::from_deck(deck)
+            Request::from_deck(deck, path)
         } else {
             None
         };
         if let Some(old) = self.active.take() {
             // Git replies and resizes update the snapshot without launching
-            // Starship's external commands twice for the same prompt.
+            // Starship's external commands twice for the same prompt. A new
+            // `PATH` does: it may provide Starship or change what it reports.
             if let Some(req) = next.as_mut()
                 && old.seq == req.seq
                 && old.context.cwd == req.context.cwd
+                && same_path(&old.path, &req.path)
             {
                 req.cancel = old.cancel.clone();
                 req.prompt = old.prompt.clone();
@@ -287,31 +311,15 @@ struct Worker {
     dir: Option<PathBuf>,
     facts: facts::Facts,
     widgets: BTreeMap<String, CacheEntry>,
-    starship: Option<PathBuf>,
 }
 
 impl Worker {
     fn new(config: StatusBarConfig, dir: Option<PathBuf>) -> Self {
-        let starship = if config.allow_starship
-            && config
-                .left
-                .iter()
-                .chain(&config.center)
-                .chain(&config.right)
-                .any(|s| s == "starship")
-        {
-            std::env::var_os("PATH")
-                .as_deref()
-                .and_then(starship::resolve)
-        } else {
-            None
-        };
         Self {
             config,
             dir,
             facts: facts::Facts::default(),
             widgets: BTreeMap::new(),
-            starship,
         }
     }
 
@@ -321,7 +329,7 @@ impl Worker {
         loop {
             let poll = current.as_ref().is_some_and(|req| {
                 req.names.iter().any(|name| name != "starship")
-                    || (self.starship.is_some() && self.dir.is_some())
+                    || (self.dir.is_some() && matches!(req.prompt.get(), Some(Some(_))))
             });
             let changed = if poll {
                 match rx.recv_timeout(REFRESH) {
@@ -344,12 +352,10 @@ impl Worker {
             if req.cancel.is_cancelled() {
                 continue;
             }
-            if changed
-                && req.names.iter().any(|s| s == "starship")
-                && let Some(bin) = self.starship.as_deref()
-            {
-                req.prompt
-                    .get_or_init(|| starship::read(bin, &req.context, req.cols, &req.cancel));
+            if changed && self.config.allow_starship && req.names.iter().any(|s| s == "starship") {
+                req.prompt.get_or_init(|| {
+                    starship::prompt(&req.path, &req.context, req.cols, &req.cancel)
+                });
             }
             let segments = self.sample(req);
             if req.cancel.is_cancelled() || previous.as_ref() == Some(&segments) {

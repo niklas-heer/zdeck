@@ -189,6 +189,21 @@ pub fn resolve_trusted(
     cwd: &Path,
     uid: u32,
 ) -> Result<TrustedBinary, Refusal> {
+    let dirs: Vec<PathBuf> = std::env::split_paths(path_var).collect();
+    resolve_trusted_in(command, &dirs, cwd, uid)
+}
+
+/// Like [`resolve_trusted`], searching already split `PATH` entries.
+///
+/// # Errors
+///
+/// Returns a [`Refusal`] naming the first failed check.
+pub fn resolve_trusted_in(
+    command: &str,
+    dirs: &[PathBuf],
+    cwd: &Path,
+    uid: u32,
+) -> Result<TrustedBinary, Refusal> {
     if command.is_empty() {
         return Err(Refusal::EmptyCommand);
     }
@@ -196,7 +211,7 @@ pub fn resolve_trusted(
         return Err(Refusal::SlashInCommand);
     }
     let workspace = Workspace::of(cwd)?;
-    let (dir, candidate) = find_on_path(command, path_var).ok_or(Refusal::NotFound)?;
+    let (dir, candidate) = find_on_path(command, dirs).ok_or(Refusal::NotFound)?;
 
     let canonical_dir = fs::canonicalize(&dir).map_err(|err| Refusal::Io(err.to_string()))?;
     check_directory(&canonical_dir, uid)?;
@@ -215,19 +230,17 @@ pub fn resolve_trusted(
 
 /// Returns the first absolute `PATH` directory and file where `command` is an
 /// executable regular file.
-fn find_on_path(command: &str, path_var: &OsStr) -> Option<(PathBuf, PathBuf)> {
-    std::env::split_paths(path_var)
-        .filter(|dir| dir.is_absolute())
-        .find_map(|dir| {
-            let candidate = dir.join(command);
-            let metadata = fs::metadata(&candidate).ok()?;
-            let executable = metadata.is_file() && metadata.permissions().mode() & ANY_EXECUTE != 0;
-            executable.then_some((dir, candidate))
-        })
+fn find_on_path(command: &str, dirs: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
+    dirs.iter().filter(|dir| dir.is_absolute()).find_map(|dir| {
+        let candidate = dir.join(command);
+        let metadata = fs::metadata(&candidate).ok()?;
+        let executable = metadata.is_file() && metadata.permissions().mode() & ANY_EXECUTE != 0;
+        executable.then(|| (dir.clone(), candidate))
+    })
 }
 
 /// Checks that `dir` is a directory owned by root or `uid` and not world-writable.
-fn check_directory(dir: &Path, uid: u32) -> Result<(), Refusal> {
+pub(crate) fn check_directory(dir: &Path, uid: u32) -> Result<(), Refusal> {
     let metadata = fs::metadata(dir).map_err(|err| Refusal::Io(err.to_string()))?;
     if !metadata.is_dir() {
         return Err(Refusal::NotFound);
@@ -236,7 +249,7 @@ fn check_directory(dir: &Path, uid: u32) -> Result<(), Refusal> {
 }
 
 /// Checks that `binary` is an executable regular file with trusted ownership.
-fn check_binary(binary: &Path, metadata: &Metadata, uid: u32) -> Result<(), Refusal> {
+pub(crate) fn check_binary(binary: &Path, metadata: &Metadata, uid: u32) -> Result<(), Refusal> {
     if !metadata.is_file() || metadata.permissions().mode() & ANY_EXECUTE == 0 {
         return Err(Refusal::NotExecutable(binary.to_path_buf()));
     }

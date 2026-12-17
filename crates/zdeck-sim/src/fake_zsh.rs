@@ -52,12 +52,18 @@ pub enum ZshOutput {
     /// Bytes written to the PTY master (terminal output, markers, noise).
     Pty(Vec<u8>),
     /// Frame written to the response FIFO.
-    Frame(ShellFrame),
+    Frame(Box<ShellFrame>),
     /// The shell process exited and the PTY closed.
     Closed {
         /// Shell exit status.
         exit_code: Option<i32>,
     },
+}
+
+impl ZshOutput {
+    fn frame(frame: ShellFrame) -> Self {
+        Self::Frame(Box::new(frame))
+    }
 }
 
 /// Lifecycle phase of the fake shell.
@@ -154,6 +160,9 @@ impl Default for FakeZshConfig {
                 )]),
                 commands: Vec::new(),
                 path: None,
+                visual: None,
+                editor: None,
+                manpath: None,
             },
             completion_words: vec![
                 String::from("git"),
@@ -396,7 +405,7 @@ impl FakeZsh {
     fn prompt_cycle(&mut self, now: Micros, out: &mut Vec<ZshOutput>) {
         self.seq = self.seq.next();
         self.phase = ZshPhase::Prompt;
-        out.push(ZshOutput::Frame(self.state_frame()));
+        out.push(ZshOutput::frame(self.state_frame()));
         out.push(ZshOutput::Pty(self.end_marker(now)));
         out.push(ZshOutput::Pty(self.ready_marker()));
         if self.config.zle_redraw_noise && !self.typeahead.is_empty() {
@@ -501,23 +510,23 @@ impl FakeZsh {
                 if self.config.zle_redraw_noise && !typeahead.is_empty() {
                     out.push(ZshOutput::Pty(b"\r\x1b[K".to_vec()));
                 }
-                out.push(ZshOutput::Frame(ShellFrame::Sync { typeahead }));
+                out.push(ZshOutput::frame(ShellFrame::Sync { typeahead }));
             }
             ShellRequest::Submit { text } => self.submit(&text, now, out),
             ShellRequest::Complete {
                 generation,
                 buffer,
                 cursor,
-            } => out.push(ZshOutput::Frame(
+            } => out.push(ZshOutput::frame(
                 self.candidates(generation, &buffer, cursor),
             )),
             ShellRequest::Names => {
-                out.push(ZshOutput::Frame(ShellFrame::Names(
+                out.push(ZshOutput::frame(ShellFrame::Names(
                     self.config.names.clone(),
                 )));
             }
             ShellRequest::History { .. } => {
-                out.push(ZshOutput::Frame(ShellFrame::History(Vec::new())));
+                out.push(ZshOutput::frame(ShellFrame::History(Vec::new())));
             }
             ShellRequest::Abort => {
                 if self.phase == ZshPhase::Continuation {
@@ -527,7 +536,7 @@ impl FakeZsh {
                 }
             }
             ShellRequest::Vars { generation, .. } => {
-                out.push(ZshOutput::Frame(ShellFrame::Vars {
+                out.push(ZshOutput::frame(ShellFrame::Vars {
                     generation,
                     states: Vec::new(),
                 }));
