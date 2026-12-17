@@ -94,6 +94,7 @@ const LANGUAGES: &[(&str, &str)] = &[
     ("build.zig", "Zig"),
     ("CMakeLists.txt", "C/C++"),
     ("flake.nix", "Nix"),
+    ("Brewfile", "Homebrew"),
 ];
 
 /// Single-line version files and the tool each pins.
@@ -872,8 +873,31 @@ fn manifest_recommendations(m: &Manifests<'_>) -> Vec<Recommendation> {
         add("test", "zig build test", "Zig tests (build.zig)");
         add("build", "zig build", "Zig build (build.zig)");
     }
+    // System packages come first and do not replace the project's own setup step.
+    if (m.has)("Brewfile") {
+        out.splice(0..0, brewfile_recommendations());
+    }
     sort_kinds(&mut out);
     out
+}
+
+/// Setup steps for the packages listed in a `Brewfile`.
+fn brewfile_recommendations() -> [Recommendation; 2] {
+    let setup = |command: &str, reason: &str| Recommendation {
+        kind: "setup",
+        command: command.to_owned(),
+        reason: reason.to_owned(),
+    };
+    [
+        setup(
+            "brew bundle check",
+            "see whether the Homebrew packages are installed (Brewfile)",
+        ),
+        setup(
+            "brew bundle install",
+            "install the Homebrew packages (Brewfile)",
+        ),
+    ]
 }
 
 /// Package manager named by `packageManager` or a lockfile, else `npm`.
@@ -929,11 +953,14 @@ fn merge_recommendations(
             reason,
         });
     }
-    for rec in fallback {
-        if !out.iter().any(|r| r.kind == rec.kind) {
-            out.push(rec.clone());
-        }
-    }
+    // A kind can have several manifest steps; a project task replaces all of them.
+    let replaced: Vec<&str> = out.iter().map(|rec| rec.kind).collect();
+    out.extend(
+        fallback
+            .iter()
+            .filter(|rec| !replaced.contains(&rec.kind))
+            .cloned(),
+    );
     sort_kinds(&mut out);
     out
 }
@@ -1530,6 +1557,41 @@ fn main() {}
         assert!(read_capped(dir.path(), "pipe", 10).is_none());
         write(dir.path(), "big", &"x".repeat(100));
         assert_eq!(read_capped(dir.path(), "big", 10).unwrap().len(), 10);
+    }
+
+    #[test]
+    fn brewfile_adds_homebrew_setup_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "Brewfile", "brew \"jq\"\ncask \"ghostty\"\n");
+        write(dir.path(), "mise.toml", "[tools]\nnode = \"24\"\n");
+        write(
+            dir.path(),
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        );
+        let facts = facts(dir.path());
+        assert!(facts.languages.contains(&"Homebrew"), "{facts:?}");
+        let setup = |recs: &[Recommendation]| -> Vec<String> {
+            recs.iter()
+                .filter(|rec| rec.kind == "setup")
+                .map(|rec| rec.command.clone())
+                .collect()
+        };
+        let steps = ["brew bundle check", "brew bundle install", "mise install"];
+        assert_eq!(setup(&facts.recommendations), steps);
+        assert!(
+            facts
+                .recommendations
+                .iter()
+                .filter(|rec| rec.command.starts_with("brew "))
+                .all(|rec| rec.reason.contains("Brewfile"))
+        );
+
+        let merged = merge_recommendations(&[], &facts.recommendations);
+        assert_eq!(setup(&merged), steps, "every setup step is kept");
+        assert!(merged.iter().any(|rec| rec.command == "cargo test"));
+        let merged = merge_recommendations(&[task("just setup", None)], &facts.recommendations);
+        assert_eq!(setup(&merged), ["just setup"], "a project task wins");
     }
 
     #[test]

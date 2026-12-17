@@ -9,8 +9,9 @@
 //! the plain shell with a hint instead of being locked out.
 //!
 //! Pure text transforms ([`render_block`], [`insert_block`], [`remove_block`],
-//! [`block_state`], [`scan_rc`]) are separate from file I/O ([`DailyEnv`]).
+//! [`block_state`], [`pinned_bin`], [`scan_rc`]) are separate from file I/O ([`DailyEnv`]).
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal as _, Write};
@@ -97,15 +98,31 @@ fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
+/// Assignment in the block that pins the `zdeck` binary.
+const PIN_PREFIX: &str = "__zdeck_bin=";
+
+/// Reverses [`shell_quote`]. Returns `None` for text it did not produce.
+fn shell_unquote(text: &str) -> Option<String> {
+    let inner = text.strip_prefix('\'')?.strip_suffix('\'')?;
+    let plain = inner.replace(r"'\''", "\0");
+    (!plain.contains('\'')).then(|| plain.replace('\0', "'"))
+}
+
 /// Renders the managed startup block, ending with a newline.
 ///
 /// `zdeck_bin` is a fixed absolute path. `off_file`
-/// is the pause marker.
+/// is the pause marker. Bash also reports its own path, so the session hosts
+/// the Bash that is starting rather than another one on `PATH`.
 #[must_use]
 pub fn render_block(kind: ShellKind, zdeck_bin: &Path, off_file: &Path) -> String {
     let shell = kind.as_str();
     let bin = shell_quote(&zdeck_bin.display().to_string());
     let off = shell_quote(&off_file.display().to_string());
+    // One quoted word, so a changed `IFS` cannot split or join it.
+    let invoking = match kind {
+        ShellKind::Bash => r#" ${BASH:+"--daily-shell=$BASH"}"#,
+        ShellKind::Zsh => "",
+    };
     format!(
         r#"{BEGIN_MARKER}
 # Opens zdeck in local interactive terminals. Added by `zdeck daily enable`.
@@ -117,10 +134,10 @@ if [ -z "${{{ACTIVE_ENV}:-}}" ] && [ "${{{SKIP_ENV}:-1}}" != 0 ] && [ ! -e {off}
   && [ -z "${{INSIDE_EMACS:-}}" ]; then
   case $- in
     *i*)
-      __zdeck_bin={bin}
+      {PIN_PREFIX}{bin}
       if [ -x "$__zdeck_bin" ]; then
         export {ACTIVE_ENV}=1
-        if "$__zdeck_bin" --daily-start {shell}; then exit 0; else __zdeck_status=$?; fi
+        if "$__zdeck_bin" --daily-start {shell}{invoking}; then exit 0; else __zdeck_status=$?; fi
         printf 'zdeck daily: zdeck exited with status %s; staying in plain {shell}. Run `zdeck daily status`.\n' "$__zdeck_status" >&2
         unset {ACTIVE_ENV} __zdeck_status
       fi
@@ -157,6 +174,45 @@ pub fn block_state(text: &str) -> BlockState {
             _ => BlockState::Malformed,
         },
     }
+}
+
+/// Returns the `zdeck` path pinned in the managed block of `text`.
+///
+/// `None` when there is no single well-formed block or its pin was edited by hand.
+#[must_use]
+pub fn pinned_bin(text: &str) -> Option<PathBuf> {
+    if block_state(text) != BlockState::Present {
+        return None;
+    }
+    text.lines()
+        .skip_while(|line| line.trim_end() != BEGIN_MARKER)
+        .take_while(|line| line.trim_end() != END_MARKER)
+        .find_map(|line| line.trim().strip_prefix(PIN_PREFIX))
+        .and_then(shell_unquote)
+        .map(PathBuf::from)
+}
+
+/// Explains why the binary pinned in the managed block of `text` cannot start,
+/// for example after an upgrade removed a versioned Homebrew path.
+#[must_use]
+pub fn stale_pin_note(text: &str) -> Option<String> {
+    let bin = pinned_bin(text)?;
+    let problem = if !bin.exists() {
+        "no longer exists"
+    } else if is_executable(&bin) {
+        return None;
+    } else {
+        "is not executable"
+    };
+    Some(format!(
+        "the startup block runs {}, which {problem}, so new terminals stay in the plain shell; run `zdeck daily enable` to refresh it",
+        bin.display()
+    ))
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 /// Splits `text` into lines that keep their terminators.
@@ -366,42 +422,189 @@ const PATTERNS: &[Pattern] = &[
         "both try to own new terminals; start tmux outside zdeck or remove the tmux auto-start",
         None,
     ),
+];
+
+/// Programs that conflict when `exec` replaces the shell with them: `(program, name, guidance)`.
+const EXEC_CONFLICTS: &[(&str, &str, &str)] = &[
     (
-        "exec tmux",
-        FindingKind::Conflict,
+        "tmux",
         "tmux auto-start",
         "replaces the shell before zdeck starts, so daily startup never runs outside tmux",
-        None,
     ),
     (
-        "exec zellij",
-        FindingKind::Conflict,
+        "zellij",
         "zellij auto-start",
         "replaces the shell before zdeck starts; zdeck still runs inside zellij panes",
-        None,
     ),
     (
-        "exec screen",
-        FindingKind::Conflict,
+        "screen",
         "screen auto-start",
         "replaces the shell before zdeck starts; zdeck still runs inside screen windows",
-        None,
     ),
     (
-        "exec fish",
-        FindingKind::Conflict,
+        "fish",
         "exec fish",
         "switches to fish before zdeck starts; zdeck hosts only bash and zsh",
-        None,
     ),
     (
-        "exec nu",
-        FindingKind::Conflict,
+        "nu",
         "exec nu",
         "switches to nushell before zdeck starts; zdeck hosts only bash and zsh",
-        None,
     ),
 ];
+
+const MANUAL_START: (&str, &str) = (
+    "manual zdeck start",
+    "starts zdeck without the daily guards (SSH, nesting, failure fallback); remove it and use `zdeck daily enable`",
+);
+
+/// Tracks shell quoting while walking the characters of one line.
+#[derive(Debug, Default)]
+struct Quoting {
+    open: Option<char>,
+    escaped: bool,
+}
+
+impl Quoting {
+    /// Advances past `ch`. Returns whether `ch` is literal text: quoted,
+    /// escaped, or neither a quote nor a backslash.
+    const fn literal(&mut self, ch: char) -> bool {
+        if self.escaped {
+            self.escaped = false;
+            return true;
+        }
+        match (self.open, ch) {
+            (None | Some('"'), '\\') => {
+                self.escaped = true;
+                false
+            }
+            (None, '\'' | '"') => {
+                self.open = Some(ch);
+                false
+            }
+            (Some('\''), '\'') | (Some('"'), '"') => {
+                self.open = None;
+                false
+            }
+            _ => true,
+        }
+    }
+
+    const fn quoted(&self) -> bool {
+        self.open.is_some() || self.escaped
+    }
+}
+
+/// Returns `line` without its shell comment.
+fn code_part(line: &str) -> &str {
+    let mut quoting = Quoting::default();
+    let mut word_start = true;
+    for (index, ch) in line.char_indices() {
+        if ch == '#' && word_start && !quoting.quoted() {
+            return line.get(..index).unwrap_or(line);
+        }
+        quoting.literal(ch);
+        word_start = !quoting.quoted() && (ch.is_whitespace() || matches!(ch, ';' | '&' | '|'));
+    }
+    line
+}
+
+/// Splits one line of shell code into simple commands of unquoted words.
+///
+/// This is a scan for well-known startup lines, not a parser: expansions stay
+/// as written, and text inside quotes is never searched for commands.
+fn simple_commands(code: &str) -> Vec<Vec<String>> {
+    let mut commands = vec![Vec::new()];
+    let mut quoting = Quoting::default();
+    let mut word: Option<String> = None;
+    let end_word = |word: &mut Option<String>, commands: &mut Vec<Vec<String>>| {
+        if let (Some(word), Some(command)) = (word.take(), commands.last_mut()) {
+            command.push(word);
+        }
+    };
+    for ch in code.chars() {
+        let quoted = quoting.quoted();
+        let literal = quoting.literal(ch);
+        if quoted || !literal {
+            let word = word.get_or_insert_default();
+            if literal {
+                word.push(ch);
+            }
+        } else if ch.is_whitespace() {
+            end_word(&mut word, &mut commands);
+        } else if matches!(ch, ';' | '&' | '|' | '(' | ')') {
+            end_word(&mut word, &mut commands);
+            commands.push(Vec::new());
+        } else {
+            word.get_or_insert_default().push(ch);
+        }
+    }
+    end_word(&mut word, &mut commands);
+    commands
+}
+
+/// Last path component of a command word.
+fn base_name(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+/// Whether `word` is a `NAME=value` prefix of a command.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+    })
+}
+
+/// Name and guidance when `words` is a command that takes over the shell.
+fn takeover(words: &[String]) -> Option<(&'static str, &'static str)> {
+    let mut words = words
+        .iter()
+        .map(String::as_str)
+        .skip_while(|word| {
+            is_assignment(word)
+                || matches!(
+                    *word,
+                    "{" | "!"
+                        | "if"
+                        | "then"
+                        | "elif"
+                        | "else"
+                        | "while"
+                        | "until"
+                        | "do"
+                        | "command"
+                        | "builtin"
+                )
+        })
+        .peekable();
+    let mut program = words.next()?;
+    let exec = program == "exec";
+    if exec {
+        program = words.next()?;
+        while program.starts_with('-') {
+            // `exec -a NAME` sets `argv[0]`.
+            if program == "-a" {
+                words.next()?;
+            }
+            program = words.next()?;
+        }
+    }
+    let program = base_name(program);
+    if program == "zdeck" {
+        // `zdeck completions zsh` and other subcommands return to the shell.
+        let session = words
+            .peek()
+            .is_none_or(|arg| !arg.starts_with(|ch: char| ch.is_ascii_alphabetic()));
+        return session.then_some(MANUAL_START);
+    }
+    EXEC_CONFLICTS
+        .iter()
+        .find(|(name, _, _)| exec && *name == program)
+        .map(|&(_, name, guidance)| (name, guidance))
+}
 
 /// Finds frameworks and conflicts on uncommented lines outside the managed block.
 #[must_use]
@@ -421,31 +624,88 @@ pub fn scan_rc(kind: ShellKind, text: &str) -> Vec<Finding> {
         if inside || line.starts_with('#') || line.is_empty() {
             continue;
         }
-        let code = line.split(" #").next().unwrap_or(line);
-        for &(needle, finding, name, guidance, shell) in PATTERNS {
-            let applies = shell.is_none_or(|only| only == kind);
-            let seen = findings.iter().any(|f: &Finding| f.name == name);
-            if applies && !seen && code.contains(needle) {
+        let code = code_part(line);
+        let number = index.saturating_add(1);
+        let mut add = |kind, name, guidance| {
+            if !findings.iter().any(|f: &Finding| f.name == name) {
                 findings.push(Finding {
-                    kind: finding,
+                    kind,
                     name,
                     guidance,
-                    line: index.saturating_add(1),
+                    line: number,
                 });
             }
+        };
+        for &(needle, finding, name, guidance, shell) in PATTERNS {
+            if shell.is_none_or(|only| only == kind) && code.contains(needle) {
+                add(finding, name, guidance);
+            }
         }
-        let manual = (code.starts_with("zdeck") || code.contains("exec zdeck"))
-            && !findings.iter().any(|f| f.name == "manual zdeck start");
-        if manual {
-            findings.push(Finding {
-                kind: FindingKind::Conflict,
-                name: "manual zdeck start",
-                guidance: "starts zdeck without the daily guards (SSH, nesting, failure fallback); remove it and use `zdeck daily enable`",
-                line: index.saturating_add(1),
-            });
+        for (name, guidance) in simple_commands(code).iter().filter_map(|c| takeover(c)) {
+            add(FindingKind::Conflict, name, guidance);
         }
     }
     findings
+}
+
+/// Returns an absolute path for `exe` that survives an upgrade.
+///
+/// A `PATH` entry or a Homebrew link that leads to the same file is preferred
+/// over the resolved path, because Homebrew deletes `Cellar/zdeck/<version>`
+/// when it upgrades. Without one, `exe` is returned as given.
+#[must_use]
+pub fn resolve_stable_bin(exe: &Path, path_env: Option<&OsStr>) -> PathBuf {
+    let canonical = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    let same = |bin: &PathBuf| bin.canonicalize().is_ok_and(|path| path == canonical);
+    let cellar = CellarPath::parse(&canonical);
+    let on_path = |dir: &PathBuf| {
+        // A versioned directory on `PATH` goes away just like the binary in it.
+        dir.is_absolute()
+            && !cellar
+                .as_ref()
+                .is_some_and(|cellar| dir.starts_with(&cellar.keg))
+    };
+    std::env::split_paths(path_env.unwrap_or_default())
+        .filter(on_path)
+        .map(|dir| dir.join("zdeck"))
+        .find(same)
+        .or_else(|| cellar.as_ref()?.links().into_iter().find(same))
+        .unwrap_or_else(|| exe.to_path_buf())
+}
+
+/// Parts of `<prefix>/Cellar/<formula>/<version>/bin/zdeck`.
+struct CellarPath {
+    prefix: PathBuf,
+    formula: PathBuf,
+    /// The versioned directory.
+    keg: PathBuf,
+}
+
+impl CellarPath {
+    fn parse(bin: &Path) -> Option<Self> {
+        let named = |path: &Path, name: &str| path.file_name().is_some_and(|last| last == name);
+        let dir = bin.parent().filter(|dir| named(dir, "bin"))?;
+        let keg = dir.parent()?;
+        let formula = keg.parent()?;
+        let cellar = formula.parent().filter(|dir| named(dir, "Cellar"))?;
+        Some(Self {
+            prefix: cellar.parent()?.to_path_buf(),
+            formula: PathBuf::from(formula.file_name()?),
+            keg: keg.to_path_buf(),
+        })
+    }
+
+    /// Links that Homebrew moves to the new version on upgrade. The second one
+    /// also exists for a formula that is not linked into the prefix.
+    fn links(&self) -> [PathBuf; 2] {
+        [
+            self.prefix.join("bin/zdeck"),
+            self.prefix
+                .join("opt")
+                .join(&self.formula)
+                .join("bin/zdeck"),
+        ]
+    }
 }
 
 /// Locations and settings used by the file operations.
@@ -478,11 +738,7 @@ impl DailyEnv {
             .unwrap_or_else(|| home.join(".config"))
             .join("zdeck");
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let zdeck_bin = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join("zdeck"))
-            .find(|bin| bin.canonicalize().is_ok_and(|p| p == exe))
-            .unwrap_or(exe);
+        let zdeck_bin = resolve_stable_bin(&exe, std::env::var_os("PATH").as_deref());
         let zdotdir = var("ZDOTDIR");
         for path in [
             &home,
@@ -771,7 +1027,9 @@ pub fn status_text(env: &DailyEnv, kind: ShellKind) -> String {
         Err(err) => (err.clone(), Vec::new()),
     };
     let _ = writeln!(out, "state:    {state}");
-    if text
+    if let Some(note) = text.as_deref().ok().and_then(stale_pin_note) {
+        let _ = writeln!(out, "warning:  {note}");
+    } else if text
         .as_deref()
         .is_ok_and(|t| block_state(t) == BlockState::Present)
         && text.as_deref().is_ok_and(|t| !t.contains(&env.block(kind)))
@@ -831,15 +1089,45 @@ fn state_label(state: BlockState, paused: bool) -> String {
     }
 }
 
-/// Warns when a login Bash would skip `~/.bashrc` (macOS terminals start login shells).
+/// Login files of Bash, in lookup order. Bash reads only the first one it finds.
+const BASH_LOGIN_FILES: [&str; 3] = [".bash_profile", ".bash_login", ".profile"];
+
+/// Warns when a login Bash would skip `~/.bashrc` on this platform.
 #[must_use]
 pub fn bash_profile_note(home: &Path) -> Option<String> {
-    let profile = home.join(".bash_profile");
-    let text = read_regular(&edit_target(&profile)).ok()?;
-    (!text.contains("bashrc")).then(|| {
+    bash_profile_note_for(home, cfg!(target_os = "macos"))
+}
+
+/// Warns when a login Bash would skip `~/.bashrc`, where the startup block lives.
+///
+/// `login_by_default` says whether terminals start login shells, as they do on
+/// macOS. Only then does a home without any login file need a warning: a Linux
+/// terminal starts a non-login Bash, which reads `~/.bashrc` by itself.
+#[must_use]
+pub fn bash_profile_note_for(home: &Path, login_by_default: bool) -> Option<String> {
+    const ADD: &str = "`[ -f ~/.bashrc ] && . ~/.bashrc`";
+    const WHERE: &str = "after `brew shellenv` and other PATH setup";
+    for name in BASH_LOGIN_FILES {
+        let profile = home.join(name);
+        if !profile.exists() {
+            continue;
+        }
+        let text = match read_regular(&edit_target(&profile)) {
+            Ok(text) => text,
+            // Bash also moves on to the next file when it cannot read this one.
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => continue,
+            Err(_) => return None,
+        };
+        return (!text.lines().any(|line| code_part(line).contains("bashrc"))).then(|| {
+            format!(
+                "{} does not source ~/.bashrc, so login shells skip daily startup; add {ADD} at the end of it, {WHERE}",
+                profile.display()
+            )
+        });
+    }
+    login_by_default.then(|| {
         format!(
-            "{} does not source ~/.bashrc, so login shells skip daily startup; add `[ -f ~/.bashrc ] && . ~/.bashrc`",
-            profile.display()
+            "no ~/.bash_profile, ~/.bash_login or ~/.profile exists, so a login Bash never reads ~/.bashrc and skips daily startup; create ~/.bash_profile with {ADD} at the end, {WHERE}"
         )
     })
 }
@@ -1001,6 +1289,11 @@ pub fn execute(
                 text.push_str("daily startup is paused; run `zdeck daily resume` to turn it on\n");
             }
             text.push_str("open a new terminal to start zdeck; undo with `zdeck daily disable`\n");
+            if kind == ShellKind::Bash
+                && let Some(note) = bash_profile_note(&env.home)
+            {
+                let _ = writeln!(text, "note: {note}");
+            }
             text
         }
         "disable" => describe(

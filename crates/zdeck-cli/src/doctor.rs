@@ -6,17 +6,20 @@
 //! unusable, the report is unhealthy and the exit code is non-zero. Every other
 //! check is advisory: `ok`, `warn`, or `missing`.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
+use std::time::Duration;
 
-use zdeck_core::DeckConfig;
 use zdeck_core::keymap::key_label;
+use zdeck_core::{DeckConfig, QueryError};
+use zdeck_providers::CancelToken;
 use zdeck_providers::knowledge::CommandKnowledgeIndex;
 use zdeck_providers::plugin::PluginProvider;
+use zdeck_providers::pool::BoundedCommand;
 use zdeck_shell::{
     BashCapabilities, BashTier, BashVersion, ResolvedShell, ShellKind, ShellSelector, ShellSource,
     resolve_shell,
@@ -69,6 +72,32 @@ pub struct Check {
     pub detail: String,
 }
 
+/// The config a report describes, and where it came from.
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    /// Settings, or the defaults when the file is missing or broken.
+    pub file: FileConfig,
+    /// Why the file could not be used as written.
+    pub warning: Option<String>,
+    /// File the settings were looked up in.
+    pub path: Option<PathBuf>,
+}
+
+impl LoadedConfig {
+    /// Loads `path`, or the default config file without one, as a session would.
+    #[must_use]
+    pub fn load(path: Option<&Path>) -> Self {
+        let (file, warning) = path.map_or_else(FileConfig::load_default, FileConfig::load_from);
+        Self {
+            file,
+            warning,
+            path: path
+                .map(Path::to_path_buf)
+                .or_else(FileConfig::default_path),
+        }
+    }
+}
+
 /// A full doctor report, built by [`DoctorReport::collect`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoctorReport {
@@ -77,14 +106,24 @@ pub struct DoctorReport {
 }
 
 impl DoctorReport {
+    /// Reports on the local system with the default config file.
+    ///
+    /// See [`Self::collect_with_config`].
+    #[must_use]
+    pub fn collect(shell: &ResolvedShell) -> Self {
+        Self::collect_with_config(shell, &LoadedConfig::load(None))
+    }
+
     /// Probes the local system and environment and returns the report.
     ///
     /// `shell` is the shell the session would host; it is the one required
     /// check. Runs `--version` on each shell and external tool, reads
-    /// environment variables, the user config file, and (for Bash) `~/.bashrc`.
+    /// environment variables, and reads the startup files `zdeck daily` uses.
+    /// A program that does not answer in time is reported instead of waited for.
     /// Never fails: problems appear as `warn` or `missing` checks.
     #[must_use]
-    pub fn collect(shell: &ResolvedShell) -> Self {
+    pub fn collect_with_config(shell: &ResolvedShell, loaded: &LoadedConfig) -> Self {
+        let config = &loaded.file;
         let home = env_value("HOME").map(PathBuf::from);
         let host = SystemEditorHost::from_env();
         let editor = resolve_editor();
@@ -92,7 +131,6 @@ impl DoctorReport {
         let caps = TerminalCapabilities::from_env(&term_env);
         let fonts = FontProbe::detect(&term_env);
         let desktop = DesktopEnv::from_env(&term_env);
-        let (config, config_warning) = FileConfig::load_default();
 
         let mut checks = shell_checks(shell, home.as_deref());
         if let Ok(daily_env) = crate::daily::DailyEnv::from_env() {
@@ -100,19 +138,35 @@ impl DoctorReport {
         }
         checks.push(editor_check(&editor));
 
-        let carapace = probe_tool("carapace", first_line_version);
-        let atuin = probe_tool("atuin", first_line_version);
-        let zoxide = probe_tool("zoxide", first_line_version);
+        let brew_dirs = homebrew_bin_dirs(std::env::var_os("HOMEBREW_PREFIX").as_deref());
+        let tool = |name| {
+            let check = probe_tool(name, first_line_version);
+            if check.status == Status::Missing {
+                homebrew_hint(check, &brew_dirs)
+            } else {
+                check
+            }
+        };
+        let carapace = tool("carapace");
+        let atuin = tool("atuin");
+        let zoxide = tool("zoxide");
         let git = probe_tool("git", first_line_version);
-        let carapace_ok = carapace.status == Status::Ok;
-        let atuin_ok = atuin.status == Status::Ok;
-        let zoxide_ok = zoxide.status == Status::Ok;
+        // Installing a tool again does not help when only `PATH` misses it.
+        let installed = |check: &Check| {
+            check.status == Status::Ok || outside_path(check.name, &brew_dirs).is_some()
+        };
+        let carapace_ok = installed(&carapace);
+        let atuin_ok = installed(&atuin);
+        let zoxide_ok = installed(&zoxide);
         checks.extend([carapace, atuin, zoxide, git]);
 
-        checks.push(starship_check(
-            &config,
-            find_on_path("starship", &host).as_deref(),
-        ));
+        let starship = find_on_path("starship", &host);
+        let starship_row = starship_check(config, starship.as_deref());
+        checks.push(if starship.is_none() {
+            homebrew_hint(starship_row, &brew_dirs)
+        } else {
+            starship_row
+        });
         checks.push(task_runners_check(&host));
         checks.push(command_knowledge_check(home.as_deref()));
 
@@ -124,16 +178,10 @@ impl DoctorReport {
         checks.push(fonts_check(&fonts, &caps, config.icons));
         checks.push(desktop_check(&desktop, term_env.omarchy_colors));
 
-        checks.extend(config_checks(
-            shell,
-            &config,
-            config_warning,
-            &term_env,
-            &caps,
-        ));
+        checks.extend(config_checks(shell, loaded, &term_env, &caps));
         checks.push(recommendations_check(&RecommendationInput {
             editor: &editor,
-            config: &config,
+            config,
             caps: &caps,
             fonts: &fonts,
             desktop: &desktop,
@@ -224,16 +272,74 @@ pub fn run_doctor() -> ExitCode {
 /// Returns [`ExitCode::SUCCESS`] when all required dependencies are usable,
 /// and [`ExitCode::FAILURE`] otherwise.
 pub fn run_doctor_with_args(json: bool, shell: &ResolvedShell) -> ExitCode {
-    let report = DoctorReport::collect(shell);
-    if json {
-        println!("{}", report.render_json());
+    run_doctor_with_config(json, shell, &LoadedConfig::load(None))
+}
+
+/// [`run_doctor_with_args`] for an explicitly loaded config.
+pub fn run_doctor_with_config(
+    json: bool,
+    shell: &ResolvedShell,
+    loaded: &LoadedConfig,
+) -> ExitCode {
+    let report = DoctorReport::collect_with_config(shell, loaded);
+    let text = if json {
+        report.render_json()
     } else {
-        println!("{}", report.render_text());
-    }
+        report.render_text()
+    };
+    let written = crate::report::write(&format!("{text}\n"));
     if report.is_healthy() {
-        ExitCode::SUCCESS
+        written
     } else {
         ExitCode::FAILURE
+    }
+}
+
+/// Homebrew prefixes checked besides `$HOMEBREW_PREFIX`.
+const HOMEBREW_BIN_DIRS: [&str; 3] = [
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/home/linuxbrew/.linuxbrew/bin",
+];
+
+/// Directories where Homebrew links commands, starting with `$HOMEBREW_PREFIX`.
+fn homebrew_bin_dirs(prefix: Option<&OsStr>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = prefix
+        .map(Path::new)
+        .filter(|prefix| prefix.is_absolute())
+        .map(|prefix| prefix.join("bin"))
+        .into_iter()
+        .collect();
+    for dir in HOMEBREW_BIN_DIRS.map(PathBuf::from) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// Finds an executable `name` in `dirs`.
+fn outside_path(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let host = SystemEditorHost::default();
+    dirs.iter()
+        .map(|dir| dir.join(name))
+        .find(|path| host.is_executable(path))
+}
+
+/// Points the check of a tool that `PATH` does not have at a copy in `dirs`, the
+/// Homebrew directories. Without such a copy the check is returned unchanged.
+#[must_use]
+pub fn homebrew_hint(check: Check, dirs: &[PathBuf]) -> Check {
+    match outside_path(check.name, dirs) {
+        Some(path) => advisory(
+            check.name,
+            Status::Warn,
+            format!(
+                "installed at {}, but that directory is not on PATH; make sure your shell startup file runs `brew shellenv`",
+                path.display()
+            ),
+        ),
+        None => check,
     }
 }
 
@@ -242,6 +348,7 @@ fn probe_tool(name: &'static str, version_of: fn(&str) -> Option<String>) -> Che
     let (status, detail) = match run_version(Path::new(name)) {
         VersionRun::NotFound => (Status::Missing, "not found on PATH (optional)".to_owned()),
         VersionRun::Failed(code) => (Status::Warn, format!("exited with {code}")),
+        VersionRun::TimedOut => (Status::Warn, timed_out()),
         VersionRun::Output(first) => version_of(&first).map_or_else(
             || {
                 (
@@ -261,24 +368,42 @@ enum VersionRun {
     NotFound,
     /// It ran but exited unsuccessfully; holds the exit status text.
     Failed(String),
+    /// It did not finish within [`VERSION_TIMEOUT`] and was stopped.
+    TimedOut,
     /// It succeeded; holds the first line of standard output.
     Output(String),
 }
 
-/// Runs `<program> --version` with no input and no stderr.
+/// Longest wait for one `--version` run.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
+/// Most `--version` output read.
+const VERSION_OUTPUT_LIMIT: usize = 64 * 1024;
+
+fn timed_out() -> String {
+    format!(
+        "--version gave no answer within {} s",
+        VERSION_TIMEOUT.as_secs()
+    )
+}
+
+/// Runs `<program> --version` without input, for at most [`VERSION_TIMEOUT`].
 fn run_version(program: &Path) -> VersionRun {
-    let output = Command::new(program)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    match output {
-        Err(_) => VersionRun::NotFound,
-        Ok(output) if !output.status.success() => VersionRun::Failed(output.status.to_string()),
-        Ok(output) => {
+    let run = BoundedCommand::new(
+        program.as_os_str(),
+        &["--version"],
+        VERSION_TIMEOUT,
+        VERSION_OUTPUT_LIMIT,
+    )
+    .output(&CancelToken::new());
+    match run {
+        Ok(output) if output.status.success() => {
             let text = String::from_utf8_lossy(&output.stdout);
             VersionRun::Output(text.lines().next().unwrap_or_default().trim().to_owned())
         }
+        Ok(output) => VersionRun::Failed(output.status.to_string()),
+        Err(QueryError::Timeout) => VersionRun::TimedOut,
+        Err(QueryError::OutputLimit) => VersionRun::Failed("too much output".to_owned()),
+        Err(_) => VersionRun::NotFound,
     }
 }
 
@@ -289,6 +414,8 @@ pub enum ShellProbe {
     NotFound,
     /// It ran but exited unsuccessfully; holds the exit status text.
     Failed(String),
+    /// It did not answer in time and was stopped.
+    TimedOut,
     /// It ran, but the version line was not recognized; holds that line.
     Unrecognized(String),
     /// Zsh with this version string.
@@ -304,6 +431,7 @@ impl ShellProbe {
         match run_version(path) {
             VersionRun::NotFound => Self::NotFound,
             VersionRun::Failed(code) => Self::Failed(code),
+            VersionRun::TimedOut => Self::TimedOut,
             VersionRun::Output(first) => Self::from_version_line(kind, &first),
         }
     }
@@ -325,6 +453,7 @@ impl ShellProbe {
         match self {
             Self::NotFound => (Status::Missing, "not found".to_owned()),
             Self::Failed(code) => (Status::Warn, format!("--version exited with {code}")),
+            Self::TimedOut => (Status::Warn, timed_out()),
             Self::Unrecognized(line) => {
                 (Status::Warn, format!("unrecognized version output: {line}"))
             }
@@ -376,11 +505,7 @@ fn shell_checks(shell: &ResolvedShell, home: Option<&Path>) -> Vec<Check> {
     let probe = ShellProbe::run(shell.kind, &shell.path);
     let mut checks = vec![active_shell_check(shell, &probe)];
     if let ShellProbe::Bash(caps) = &probe {
-        let hint = if cfg!(target_os = "macos") {
-            newer_bash_hint(&shell.path, caps.version, Path::is_file)
-        } else {
-            None
-        };
+        let hint = newer_bash_hint(&shell.path, caps.version, Path::is_file);
         checks.extend(bash_features_check(caps, hint));
     }
     if shell.kind == ShellKind::Bash {
@@ -453,8 +578,12 @@ pub fn bash_features_check(caps: &BashCapabilities, hint: Option<String>) -> Opt
     (!notes.is_empty()).then(|| advisory("bash features", Status::Ok, notes.join("; ")))
 }
 
-/// Homebrew Bash locations checked when stock macOS Bash 3.2 is selected.
-const NEWER_BASH_PATHS: [&str; 2] = ["/opt/homebrew/bin/bash", "/usr/local/bin/bash"];
+/// Homebrew Bash locations checked when an old Bash, such as macOS's 3.2, is selected.
+const NEWER_BASH_PATHS: [&str; 3] = [
+    "/opt/homebrew/bin/bash",
+    "/usr/local/bin/bash",
+    "/home/linuxbrew/.linuxbrew/bin/bash",
+];
 
 /// Suggests a newer Bash when a pre-4.0 Bash is selected and one is installed.
 #[must_use]
@@ -636,16 +765,39 @@ fn no_color_check() -> Check {
 }
 
 fn runtime_dir_check() -> Check {
-    let (status, detail) = env_value("XDG_RUNTIME_DIR").map_or_else(
-        || (Status::Missing, "not set".to_owned()),
-        |dir| (Status::Ok, dir),
-    );
-    Check {
-        name: "XDG_RUNTIME_DIR",
-        status,
-        required: false,
-        detail,
-    }
+    runtime_dir_check_for(
+        env_value("XDG_RUNTIME_DIR").as_deref().map(Path::new),
+        cfg!(target_os = "macos"),
+    )
+}
+
+/// Reports where sessions keep their private files.
+///
+/// `optional` is set on platforms that never provide `$XDG_RUNTIME_DIR`, such as
+/// macOS, where a missing value is normal. Sessions fall back to the temporary
+/// directory either way.
+#[must_use]
+pub fn runtime_dir_check_for(dir: Option<&Path>, optional: bool) -> Check {
+    use rustix::fs::{Access, access};
+    let (status, detail) = match dir {
+        None if optional => (Status::Ok, "not set (using temporary directory)".to_owned()),
+        None => (Status::Missing, "not set".to_owned()),
+        Some(dir)
+            if dir.is_absolute()
+                && dir.is_dir()
+                && access(dir, Access::WRITE_OK | Access::EXEC_OK).is_ok() =>
+        {
+            (Status::Ok, dir.display().to_string())
+        }
+        Some(dir) => (
+            Status::Warn,
+            format!(
+                "{} is not a writable directory; falling back to the temporary directory",
+                dir.display()
+            ),
+        ),
+    };
+    advisory("XDG_RUNTIME_DIR", status, detail)
 }
 
 /// Project task runners recognized by `Alt-T` / `F3`.
@@ -966,19 +1118,18 @@ pub fn recommendations_check(input: &RecommendationInput<'_>) -> Check {
 /// effective numeric settings it produces.
 fn config_checks(
     shell: &ResolvedShell,
-    config: &FileConfig,
-    warning: Option<String>,
+    loaded: &LoadedConfig,
     term_env: &TerminalEnv,
     caps: &TerminalCapabilities,
 ) -> Vec<Check> {
-    let path = FileConfig::default_path();
+    let config = &loaded.file;
     let env = config
         .accessibility
         .apply_env(theme_env_for(config.icons, caps));
     let icon_res = resolve_icons(config.icons, caps);
 
-    let file = match (warning, path) {
-        (Some(warning), _) => advisory("config", Status::Warn, warning),
+    let file = match (&loaded.warning, &loaded.path) {
+        (Some(warning), _) => advisory("config", Status::Warn, warning.clone()),
         (None, None) => advisory(
             "config",
             Status::Missing,
@@ -1032,7 +1183,7 @@ fn config_checks(
 /// and conflict found in the rc file with concrete guidance.
 #[must_use]
 pub fn daily_checks(env: &crate::daily::DailyEnv, kind: ShellKind) -> Vec<Check> {
-    use crate::daily::{BlockState, FindingKind, block_state, scan_rc};
+    use crate::daily::{BlockState, FindingKind, block_state, scan_rc, stale_pin_note};
     let rc = env.rc(kind);
     let text = crate::daily::read_startup(&rc).unwrap_or_default();
     let state = block_state(&text);
@@ -1061,7 +1212,10 @@ pub fn daily_checks(env: &crate::daily::DailyEnv, kind: ShellKind) -> Vec<Check>
             ),
         ),
     };
-    let mut checks = vec![main];
+    let mut checks = vec![match stale_pin_note(&text) {
+        Some(note) => advisory("daily", Status::Warn, format!("{}; {note}", main.detail)),
+        None => main,
+    }];
     let findings = scan_rc(kind, &text);
     let frameworks: Vec<&str> = findings
         .iter()

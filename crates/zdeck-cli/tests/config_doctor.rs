@@ -23,6 +23,10 @@ mod daily;
 mod editor;
 
 #[allow(dead_code)]
+#[path = "../src/report.rs"]
+mod report;
+
+#[allow(dead_code)]
 #[path = "../src/shell.rs"]
 mod shell;
 
@@ -39,8 +43,9 @@ use config::{
 use doctor::{
     Check, DoctorReport, RecommendationInput, ShellProbe, Status, active_shell_check,
     alternate_shell_check, bash_features_check, bash_summary, bashrc_loads_blesh, blesh_check,
-    desktop_check, editor_check, fonts_check, icons_check, newer_bash_hint, recommendations_check,
-    shell_setting_check, source_label, starship_check, terminal_check,
+    desktop_check, editor_check, fonts_check, homebrew_hint, icons_check, newer_bash_hint,
+    recommendations_check, runtime_dir_check_for, shell_setting_check, source_label,
+    starship_check, terminal_check,
 };
 use editor::{EditorNote, EditorResolution, EditorSkipReason, EditorSource, ResolvedEditor};
 use std::ffi::{OsStr, OsString};
@@ -757,6 +762,12 @@ fn newer_bash_hint_points_at_homebrew_bash() {
         newer_bash_hint(Path::new("/bin/bash"), old, |_| false),
         None
     );
+    let linuxbrew = "/home/linuxbrew/.linuxbrew/bin/bash";
+    let from_linuxbrew = newer_bash_hint(Path::new("/bin/bash"), old, |path| {
+        path == Path::new(linuxbrew)
+    })
+    .expect("hint");
+    assert!(from_linuxbrew.contains(linuxbrew), "{from_linuxbrew}");
     let features = bash_features_check(&caps(3, 2, 57), Some(hint)).expect("notes");
     assert!(
         features
@@ -847,6 +858,173 @@ fn doctor_binary_follows_the_config_shell() {
     assert!(json.contains(r#""name":"bash","status":"#), "{json}");
     assert!(json.contains("[source: config]"), "{json}");
     assert!(json.contains(r#""name":"shell","status":"ok""#), "{json}");
+}
+
+#[test]
+fn doctor_checks_the_config_file_it_is_given() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let default_dir = home.path().join("config").join("zdeck");
+    std::fs::create_dir_all(&default_dir).expect("config dir");
+    std::fs::write(default_dir.join("config.toml"), "shell = \"zsh\"\n").expect("config");
+    let custom = home.path().join("custom.toml");
+    std::fs::write(&custom, "shell = \"bash\"\n").expect("config");
+    let path = custom.to_str().expect("UTF-8 path");
+    for args in [
+        &["--json", "--config", path][..],
+        &["--json", &format!("--config={path}")],
+    ] {
+        let output = zdeck_doctor(home.path(), args);
+        let json = String::from_utf8_lossy(&output.stdout);
+        assert!(json.contains("custom.toml"), "{json}");
+        assert!(json.contains(r#""name":"bash","status":"#), "{json}");
+        assert!(json.contains("[source: config]"), "{json}");
+    }
+
+    std::fs::write(&custom, "shell = [\n").expect("config");
+    let output = zdeck_doctor(home.path(), &["--config", path]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.lines()
+            .any(|line| line.contains("warn") && line.contains("custom.toml")),
+        "{text}"
+    );
+    let output = zdeck_doctor(home.path(), &["--config"]);
+    assert_eq!(output.status.code(), Some(2));
+}
+
+/// Writes an executable shell script.
+#[cfg(unix)]
+fn write_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("mode");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_stops_waiting_for_a_tool_that_hangs() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let bin = home.path().join("bin");
+    std::fs::create_dir(&bin).expect("bin");
+    write_script(&bin.join("carapace"), "exec sleep 60");
+    let started = std::time::Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_zdeck"))
+        .args(["doctor", "--shell", "/bin/bash"])
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join("config"))
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run zdeck doctor");
+    let elapsed = started.elapsed();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let row = text
+        .lines()
+        .find(|line| line.contains("carapace"))
+        .expect("carapace row");
+    assert!(row.contains("gave no answer within 2 s"), "{row}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "{elapsed:?}: {text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tool_outside_path_gets_a_homebrew_hint() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).expect("bin");
+    write_script(&bin.join("atuin"), "echo atuin 18.0.0");
+    std::fs::write(bin.join("zoxide"), "not executable").expect("file");
+    let missing = |name| Check {
+        name,
+        status: Status::Missing,
+        detail: "not found on PATH".to_owned(),
+        required: false,
+    };
+    let dirs = [dir.path().join("nowhere"), bin.clone()];
+    let hinted = homebrew_hint(missing("atuin"), &dirs);
+    assert_eq!(hinted.status, Status::Warn);
+    assert!(!hinted.required);
+    assert!(
+        hinted
+            .detail
+            .contains(&bin.join("atuin").display().to_string()),
+        "{}",
+        hinted.detail
+    );
+    assert!(hinted.detail.contains("brew shellenv"), "{}", hinted.detail);
+    for name in ["zoxide", "starship"] {
+        assert_eq!(homebrew_hint(missing(name), &dirs), missing(name));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_uses_homebrew_prefix_to_find_tools_outside_path() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let prefix = home.path().join("brew");
+    std::fs::create_dir_all(prefix.join("bin")).expect("bin");
+    for name in ["carapace", "atuin", "zoxide", "starship"] {
+        write_script(&prefix.join("bin").join(name), "echo 1.0.0");
+    }
+    // A PATH with one shell and nothing else.
+    let shells = home.path().join("shells");
+    std::fs::create_dir(&shells).expect("shells");
+    std::os::unix::fs::symlink("/bin/sh", shells.join("sh")).expect("symlink");
+    let output = Command::new(env!("CARGO_BIN_EXE_zdeck"))
+        .args(["doctor", "--shell", "/bin/bash"])
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join("config"))
+        .env("PATH", &shells)
+        .env("HOMEBREW_PREFIX", &prefix)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run zdeck doctor");
+    let text = String::from_utf8_lossy(&output.stdout);
+    for name in ["carapace", "atuin", "zoxide", "starship"] {
+        let path = prefix.join("bin").join(name).display().to_string();
+        assert!(
+            text.lines()
+                .any(|line| line.contains(&path) && line.contains("brew shellenv")),
+            "{name}: {text}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn runtime_dir_must_be_writable_and_is_optional_on_macos() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let check = runtime_dir_check_for(Some(dir.path()), false);
+    assert_eq!(check.status, Status::Ok);
+
+    let unset = runtime_dir_check_for(None, true);
+    assert_eq!(unset.status, Status::Ok);
+    assert_eq!(unset.detail, "not set (using temporary directory)");
+    assert_eq!(runtime_dir_check_for(None, false).status, Status::Missing);
+
+    let relative = runtime_dir_check_for(Some(Path::new("run")), true);
+    assert_eq!(relative.status, Status::Warn);
+    let gone = runtime_dir_check_for(Some(&dir.path().join("gone")), true);
+    assert_eq!(gone.status, Status::Warn);
+
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).expect("dir");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).expect("mode");
+    if std::fs::write(locked.join("probe"), "").is_ok() {
+        eprintln!("skipping: permissions do not apply to this user");
+        return;
+    }
+    let check = runtime_dir_check_for(Some(&locked), false);
+    assert_eq!(check.status, Status::Warn);
+    assert!(
+        check.detail.contains("temporary directory"),
+        "{}",
+        check.detail
+    );
 }
 
 /// Finds `name` in the inherited `PATH`, as the real shell to link to.
@@ -1185,6 +1363,17 @@ fn doctor_reports_daily_state_frameworks_and_conflicts() {
     daily::enable(&env, ShellKind::Zsh).expect("enable");
     let checks = doctor::daily_checks(&env, ShellKind::Zsh);
     assert!(checks[0].detail.starts_with("on in"), "{checks:?}");
+    // The pinned /opt/zdeck/bin/zdeck does not exist here.
+    assert_eq!(checks[0].status, Status::Warn, "{checks:?}");
+    assert!(
+        checks[0].detail.contains("run `zdeck daily enable`"),
+        "{checks:?}"
+    );
+    let mut installed = env.clone();
+    installed.zdeck_bin = PathBuf::from(env!("CARGO_BIN_EXE_zdeck"));
+    daily::enable(&installed, ShellKind::Zsh).expect("refresh");
+    let fresh = doctor::daily_checks(&installed, ShellKind::Zsh);
+    assert_eq!(fresh[0].status, Status::Ok, "{fresh:?}");
     assert!(
         checks
             .iter()

@@ -4,8 +4,10 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::time::Duration;
 
+use zdeck_providers::CancelToken;
+use zdeck_providers::pool::BoundedCommand;
 use zdeck_tui::icons::IconMode;
 use zdeck_tui::theme::default_omarchy_colors_path;
 
@@ -359,17 +361,53 @@ pub fn parse_nerd_font_families(output: &str) -> Vec<String> {
     found.into_iter().collect()
 }
 
+/// Suffixes that mark a Nerd Font: regular, monospaced, and proportional glyphs.
+const NERD_SUFFIXES: [&str; 3] = ["nf", "nfm", "nfp"];
+
 /// Returns `true` when a font family or file name looks like a Nerd Font.
+///
+/// Recognizes the long form (`Hack Nerd Font`, `HackNerdFontMono-Regular.ttf`),
+/// a separate suffix (`CaskaydiaCove NFM`), and a joined suffix
+/// (`CascadiaCodeNF.ttf`).
 #[must_use]
 pub fn is_nerd_font_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.contains("nerd font")
-        || lower.contains("nerdfont")
-        || lower.ends_with(" nf")
-        || lower.ends_with(" nfm")
-        || lower.ends_with(" nfp")
-        || lower.contains(" nf ")
-        || lower.contains("symbols nerd")
+    if lower.contains("nerd font") || lower.contains("nerdfont") || lower.contains("symbols nerd") {
+        return true;
+    }
+    name.split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .enumerate()
+        .any(|(index, word)| {
+            let is_suffix = NERD_SUFFIXES
+                .iter()
+                .any(|suffix| word.eq_ignore_ascii_case(suffix));
+            (index > 0 && is_suffix) || has_joined_nerd_suffix(word)
+        })
+}
+
+/// Whether `word` ends in a Nerd Font suffix, as `CascadiaCodeNF` does.
+///
+/// `Conf` and `CONF` end in the same letters, so the suffix has to stand out: in
+/// capitals after a mixed-case name, or after a usual ending of a code font.
+fn has_joined_nerd_suffix(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    NERD_SUFFIXES.iter().any(|suffix| {
+        let Some(base) = lower.strip_suffix(suffix) else {
+            return false;
+        };
+        let (Some(base_word), Some(tail)) = (word.get(..base.len()), word.get(base.len()..)) else {
+            return false;
+        };
+        let capitals = tail.chars().all(|ch| ch.is_ascii_uppercase())
+            && base_word
+                .chars()
+                .any(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit());
+        capitals
+            || ["code", "mono", "cove"]
+                .iter()
+                .any(|end| base.ends_with(end))
+    })
 }
 
 /// Desktop environment summary for `zdeck doctor`.
@@ -511,17 +549,21 @@ fn sanitize_label(raw: &str) -> String {
         .collect()
 }
 
+/// Longest wait for `fc-list`, which may first have to build its cache.
+const FC_LIST_TIMEOUT: Duration = Duration::from_secs(2);
+/// Most `fc-list` output read.
+const FC_LIST_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+
 fn probe_fc_list() -> Option<Vec<String>> {
-    let output = Command::new("fc-list")
-        .args([":", "family"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let output = BoundedCommand::new(
+        "fc-list".as_ref(),
+        &[":", "family"],
+        FC_LIST_TIMEOUT,
+        FC_LIST_OUTPUT_LIMIT,
+    )
+    .stdout(&CancelToken::new())
+    .ok()?;
+    let text = String::from_utf8_lossy(&output);
     Some(parse_nerd_font_families(&text))
 }
 
@@ -682,6 +724,40 @@ CaskaydiaCove NFM
                 "Symbols Nerd Font Mono",
             ]
         );
+    }
+
+    #[test]
+    fn nerd_font_file_names_are_recognized_without_matching_plain_words() {
+        for name in [
+            "CascadiaCodeNF.ttf",
+            "cascadiacodenf.ttf",
+            "CascadiaMonoNFP.otf",
+            "JetBrainsMonoNFM-Regular.ttf",
+            "JetBrainsMonoNerdFont-Bold.ttf",
+            "HACKNERDFONTMONO-REGULAR.TTF",
+            "MesloLGS NF Regular.ttf",
+            "MesloLGSNF-Regular.ttf",
+            "Hack-nf.ttf",
+            "0xProtoNF.ttf",
+            "Symbols Nerd Font Mono",
+        ] {
+            assert!(is_nerd_font_name(name), "{name}");
+        }
+        for name in [
+            "OpenSans-Info.ttf",
+            "Info.ttf",
+            "Conf.ttf",
+            "CONF.TTF",
+            "Config.ttf",
+            "Conflict NFL.ttf",
+            "NF.ttf",
+            "Inform-Regular.ttf",
+            "CascadiaCode.ttf",
+            "DejaVu Sans Mono",
+            "",
+        ] {
+            assert!(!is_nerd_font_name(name), "{name}");
+        }
     }
 
     #[test]

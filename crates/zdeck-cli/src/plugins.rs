@@ -30,6 +30,7 @@ use zdeck_providers::plugin::{
 use zdeck_providers::plugin::{active_command, fs_safe};
 
 use crate::config::{FileConfig, no_color_requested};
+use crate::report;
 
 mod registry;
 
@@ -207,10 +208,7 @@ pub fn run(command: &PluginsCommand) -> ExitCode {
             let cfg = load_plugin_config(config_path.as_deref());
             run_list(*json, &cfg)
         }
-        PluginsCommand::Iface => {
-            print!("{ZDECK_INTERFACE}");
-            ExitCode::SUCCESS
-        }
+        PluginsCommand::Iface => report::write(ZDECK_INTERFACE),
         PluginsCommand::New {
             name,
             dir,
@@ -265,15 +263,16 @@ fn run_trust(action: &TrustSubcommand) -> ExitCode {
                     })
                     .collect();
                 match serde_json::to_string_pretty(&rows) {
-                    Ok(text) => println!("{text}"),
+                    Ok(text) => report::write(&format!("{text}\n")),
                     Err(err) => {
                         eprintln!("zdeck plugins trust: {err}");
-                        return ExitCode::from(CHECK_FAILURE);
+                        ExitCode::from(CHECK_FAILURE)
                     }
                 }
             } else if entries.is_empty() {
-                println!("no persisted repository plugin trust decisions");
+                report::write("no persisted repository plugin trust decisions\n")
             } else {
+                let mut out = String::new();
                 for (key, decision) in entries {
                     let label = match decision {
                         TrustDecision::AllowAlways => "allow",
@@ -281,19 +280,17 @@ fn run_trust(action: &TrustSubcommand) -> ExitCode {
                         TrustDecision::Deny => "deny",
                     };
                     let short = key.source_sha256.get(..12).unwrap_or(&key.source_sha256);
-                    println!(
+                    let _ = writeln!(
+                        out,
                         "{label:<6} {short}  {}  ({})",
                         key.rel_path, key.git_common_dir
                     );
                 }
+                report::write(&out)
             }
-            ExitCode::SUCCESS
         }
         TrustSubcommand::Forget { filter } => match store.forget(filter.as_deref()) {
-            Ok(removed) => {
-                println!("forgot {removed} trust decision(s)");
-                ExitCode::SUCCESS
-            }
+            Ok(removed) => report::write(&format!("forgot {removed} trust decision(s)\n")),
             Err(err) => {
                 eprintln!("zdeck plugins trust forget: {err}");
                 ExitCode::from(CHECK_FAILURE)
@@ -523,31 +520,34 @@ fn run_new(
     }
 
     let shown = path.display();
-    println!("created {shown}");
-    println!("  completes: {}", commands.join(", "));
-    println!();
-    println!("Next steps:");
-    println!("  Typecheck it and list the host functions it calls:");
-    println!("    zdeck plugins check {shown}");
-    println!("  Run its test blocks:");
-    println!("    zdeck plugins test {shown}");
-    println!("  Preview the menu for a command line (mock host, nothing runs):");
-    println!(
-        "    zdeck plugins try {shown} --line '{} b'",
+    let mut out = format!(
+        "created {shown}\n\
+         \x20 completes: {}\n\
+         \n\
+         Next steps:\n\
+         \x20 Typecheck it and list the host functions it calls:\n\
+         \x20   zdeck plugins check {shown}\n\
+         \x20 Run its test blocks:\n\
+         \x20   zdeck plugins test {shown}\n\
+         \x20 Preview the menu for a command line (mock host, nothing runs):\n\
+         \x20   zdeck plugins try {shown} --line '{} b'\n",
+        commands.join(", "),
         commands.first().map_or(name, String::as_str)
     );
     match cfg.dir.as_deref() {
         Some(plugin_dir) if same_dir(plugin_dir, &out_dir) => {
-            println!("  Confirm zdeck loads it:");
-            println!("    zdeck plugins list");
+            out.push_str("  Confirm zdeck loads it:\n    zdeck plugins list\n");
         }
-        Some(plugin_dir) => println!(
-            "  zdeck loads plugins from {}; move the file there to use it.",
-            plugin_dir.display()
-        ),
+        Some(plugin_dir) => {
+            let _ = writeln!(
+                out,
+                "  zdeck loads plugins from {}; move the file there to use it.",
+                plugin_dir.display()
+            );
+        }
         None => {}
     }
-    ExitCode::SUCCESS
+    report::write(&out)
 }
 
 /// Returns `true` when `a` and `b` name the same directory.
@@ -579,7 +579,7 @@ fn run_check(path: &Path, json: bool, cfg: &PluginConfig) -> ExitCode {
     match check_plugin_source_with_origin(&name, &source, Some(path), &cfg.policy, &cfg.limits) {
         Ok(audit) => {
             if json {
-                println!("{}", audit.schema_json);
+                report::write(&format!("{}\n", audit.schema_json))
             } else {
                 let caps = if audit.may_call.is_empty() {
                     String::from("(none)")
@@ -590,12 +590,12 @@ fn run_check(path: &Path, json: bool, cfg: &PluginConfig) -> ExitCode {
                     .commands
                     .as_deref()
                     .map_or_else(|| String::from("(all)"), |list| list.join(", "));
-                println!("ok: {} ({})", path.display(), name);
-                println!("  sha256:   {}", audit.sha256);
-                println!("  commands: {cmds}");
-                println!("  may_call: {caps}");
+                report::write(&format!(
+                    "ok: {} ({name})\n  sha256:   {}\n  commands: {cmds}\n  may_call: {caps}\n",
+                    path.display(),
+                    audit.sha256
+                ))
             }
-            ExitCode::SUCCESS
         }
         Err(err) => {
             print_load_error(&err, json);
@@ -619,8 +619,8 @@ fn run_test(path: &Path, json: bool, cfg: &PluginConfig, fuzz: &FuzzOptions) -> 
     let name = plugin_module_name(path);
     match test_plugin_source_with_options(&name, &source, Some(path), &cfg.limits, fuzz) {
         Ok(run) => {
-            if json {
-                println!("{}", run.report.to_json());
+            let written = if json {
+                report::write(&format!("{}\n", run.report.to_json()))
             } else {
                 let use_color = std::io::stdout().is_terminal() && !no_color_requested();
                 let mut out = String::new();
@@ -662,10 +662,10 @@ fn run_test(path: &Path, json: bool, cfg: &PluginConfig, fuzz: &FuzzOptions) -> 
                     "result: {} passed, {} failed",
                     run.report.passed, run.report.failed
                 );
-                print!("{out}");
-            }
+                report::write(&out)
+            };
             if run.report.all_passed() {
-                ExitCode::SUCCESS
+                written
             } else {
                 ExitCode::from(CHECK_FAILURE)
             }
@@ -691,8 +691,8 @@ fn run_diff(
             return ExitCode::from(CHECK_FAILURE);
         }
     };
-    if json {
-        println!("{}", diff.to_json());
+    let written = if json {
+        report::write(&format!("{}\n", diff.to_json()))
     } else {
         let mut out = String::new();
         let _ = writeln!(out, "diff {} -> {}", old.display(), new.display());
@@ -718,12 +718,12 @@ fn run_diff(
             "widened: {} ({REACH_DIFF_NOTE})",
             if diff.widens() { "yes" } else { "no" }
         );
-        print!("{out}");
-    }
+        report::write(&out)
+    };
     if fail_on_added && diff.widens() {
         ExitCode::from(CHECK_FAILURE)
     } else {
-        ExitCode::SUCCESS
+        written
     }
 }
 
@@ -759,8 +759,16 @@ struct ErrorEnvelope {
 
 fn run_list(json: bool, cfg: &PluginConfig) -> ExitCode {
     let provider = PluginProvider::from_config(cfg);
+    let finish = |text: &str| {
+        let written = report::write(text);
+        if provider.failures().is_empty() {
+            written
+        } else {
+            ExitCode::from(CHECK_FAILURE)
+        }
+    };
     if json {
-        let report = ListReport {
+        let listing = ListReport {
             enabled: cfg.enabled,
             dir: cfg.dir.as_ref().map(|p| p.display().to_string()),
             plugins: provider
@@ -784,14 +792,14 @@ fn run_list(json: bool, cfg: &PluginConfig) -> ExitCode {
                 })
                 .collect(),
         };
-        if let Ok(text) = serde_json::to_string_pretty(&report) {
-            println!("{text}");
-        }
-        return if provider.failures().is_empty() {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::from(CHECK_FAILURE)
+        let text = match serde_json::to_string_pretty(&listing) {
+            Ok(text) => text,
+            Err(err) => {
+                eprintln!("zdeck plugins list: {err}");
+                return ExitCode::from(CHECK_FAILURE);
+            }
         };
+        return finish(&format!("{text}\n"));
     }
 
     let dir_display = cfg
@@ -799,13 +807,11 @@ fn run_list(json: bool, cfg: &PluginConfig) -> ExitCode {
         .as_ref()
         .map_or_else(|| String::from("(none)"), |p| p.display().to_string());
     if !cfg.enabled {
-        println!("plugins: disabled (dir: {dir_display})");
-        return ExitCode::SUCCESS;
+        return report::write(&format!("plugins: disabled (dir: {dir_display})\n"));
     }
-    println!("plugins dir: {dir_display}");
+    let mut out = format!("plugins dir: {dir_display}\n");
     if provider.is_empty() && provider.failures().is_empty() {
-        println!("  (no .mr or .mrb plugins found)");
-        return ExitCode::SUCCESS;
+        out.push_str("  (no .mr or .mrb plugins found)\n");
     }
     for plugin in provider.plugins() {
         let caps = if plugin.audit().may_call.is_empty() {
@@ -813,20 +819,17 @@ fn run_list(json: bool, cfg: &PluginConfig) -> ExitCode {
         } else {
             plugin.audit().may_call.join(", ")
         };
-        println!("  [ok]    {}  capabilities: {caps}", plugin.name());
+        let _ = writeln!(out, "  [ok]    {}  capabilities: {caps}", plugin.name());
     }
     for failure in provider.failures() {
-        println!(
+        let _ = writeln!(
+            out,
             "  [error] {}  {}",
             failure.path.display(),
             failure.error.human_message()
         );
     }
-    if provider.failures().is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(CHECK_FAILURE)
-    }
+    finish(&out)
 }
 
 /// One host function call answered by [`MockHost`].
@@ -1086,7 +1089,7 @@ fn run_try(options: &TryOptions, cfg: &PluginConfig) -> ExitCode {
         .iter()
         .map(|candidate| try_row(&options.line, &ctx, candidate))
         .collect();
-    let report = TryReport {
+    let preview = TryReport {
         ok: true,
         plugin: plugin.name().to_owned(),
         path: options.path.display().to_string(),
@@ -1113,14 +1116,13 @@ fn run_try(options: &TryOptions, cfg: &PluginConfig) -> ExitCode {
         notes,
     };
     if json {
-        match serde_json::to_string_pretty(&report) {
-            Ok(text) => println!("{text}"),
-            Err(err) => return fail(err.to_string()),
+        match serde_json::to_string_pretty(&preview) {
+            Ok(text) => report::write(&format!("{text}\n")),
+            Err(err) => fail(err.to_string()),
         }
     } else {
-        print!("{}", render_try_report(&report));
+        report::write(&render_try_report(&preview))
     }
-    ExitCode::SUCCESS
 }
 
 /// Warnings known before the plugin runs: routing misses and ignored `--env`.
@@ -1260,7 +1262,8 @@ fn print_try_error(message: &str, json: bool) {
             ok: false,
             error: message.to_owned(),
         }) {
-            println!("{text}");
+            // The caller reports a failure either way.
+            let _ = report::write(&format!("{text}\n"));
         }
     } else {
         eprintln!("zdeck plugins try: {message}");
@@ -1291,12 +1294,14 @@ fn line_after_accept(line: &str, ctx: &CursorContext, value: &str, suffix: Suffi
 fn print_load_error(err: &PluginLoadError, json: bool) {
     if json {
         if let Some(diags_json) = err.diagnostics_json() {
-            println!("{diags_json}");
+            // The caller reports a failure either way.
+            let _ = report::write(&format!("{diags_json}\n"));
         } else if let Ok(text) = serde_json::to_string(&ErrorEnvelope {
             ok: false,
             error: err.human_message(),
         }) {
-            println!("{text}");
+            // The caller reports a failure either way.
+            let _ = report::write(&format!("{text}\n"));
         }
     } else {
         let use_color = std::io::stderr().is_terminal() && !no_color_requested();

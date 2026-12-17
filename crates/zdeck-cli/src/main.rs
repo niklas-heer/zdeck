@@ -1,5 +1,6 @@
 //! Command-line entrypoint for `zdeck`.
 
+mod completions;
 mod config;
 mod config_write;
 mod daily;
@@ -27,6 +28,7 @@ mod theme_watch;
 mod tour;
 mod workflows;
 
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
@@ -34,6 +36,8 @@ use std::process::ExitCode;
 
 use reactor::Options;
 use shell::{ShellFlag, parse_shell_value};
+use zdeck_shell::ShellKind;
+use zdeck_shell::script::BOOTSTRAP_GUARD_ENV;
 use zdeck_tui::theme::ThemeError;
 
 /// Usage text printed by `zdeck --help`.
@@ -50,7 +54,7 @@ Usage:
   zdeck output clear          Delete saved output snapshots
   zdeck history [status|clear|forget <command>]
                               Inspect or delete saved zdeck history
-  zdeck doctor [--json] [--shell <auto|zsh|bash|path>]
+  zdeck doctor [--json] [--shell <auto|zsh|bash|path>] [--config <path>]
                               Check the environment and optional integrations
   zdeck plugins <check|test|diff|list|trust|iface> [options]
                               Check, test/fuzz, diff capabilities, list, or manage plugin trust
@@ -76,8 +80,10 @@ Usage:
   zdeck settings              Edit themes, keys, abbreviations and the status bar
   zdeck themes                List color themes with swatches (plain names when piped)
   zdeck tour                  Practice the time-saving keys on sample data (nothing runs)
+  zdeck completions <bash|zsh|fish>
+                              Print a shell completion script for the zdeck command
   zdeck version               Print the version
-  zdeck help                  Print this help
+  zdeck help [<command>]      Print this help, or the help of one command
 
 Options:
   -l, --login                 Start the selected shell as a login shell
@@ -115,7 +121,13 @@ enum Command {
     /// Manage saved runs.
     History(history::Command),
     Daily(Vec<String>),
-    DailyStart(ShellFlag),
+    /// Session started by the daily block of a startup file.
+    DailyStart {
+        /// Shell family whose startup file holds the block.
+        kind: ShellKind,
+        /// Shell that is running the startup file.
+        invoking: Option<PathBuf>,
+    },
     Jobs(Vec<String>),
     Recovery(Vec<String>),
     Ask(String),
@@ -126,7 +138,11 @@ enum Command {
         json: bool,
         /// Shell to check instead of the configured one.
         shell: Option<ShellFlag>,
+        /// Config file to check instead of the default.
+        config_path: Option<PathBuf>,
     },
+    /// Print a shell completion script.
+    Completions(completions::CompletionShell),
     /// List the built-in themes.
     Themes,
     /// Guided setup for a new or existing configuration.
@@ -155,6 +171,8 @@ enum Command {
     Version,
     /// Print usage help.
     Help,
+    /// Print the help of one command.
+    HelpFor(completions::Topic),
 }
 
 fn ask(question: &str) -> ExitCode {
@@ -185,71 +203,159 @@ fn command_result(result: Result<(), String>) -> ExitCode {
     }
 }
 
+/// Converts the arguments to text.
+///
+/// # Errors
+/// Names the first argument that is not valid UTF-8.
+fn text_args(args: impl Iterator<Item = OsString>) -> Result<Vec<String>, String> {
+    args.map(|arg| {
+        arg.into_string().map_err(|arg| {
+            format!(
+                "argument {} is not valid UTF-8",
+                arg.display().to_string().escape_debug()
+            )
+        })
+    })
+    .collect()
+}
+
+/// Explains why a session may not start while a shell is still starting.
+///
+/// A session sets [`BOOTSTRAP_GUARD_ENV`] for the shell it hosts, and that shell
+/// unsets it once the user's startup files have run. If one of those files runs
+/// `zdeck` without the checks of the daily block, every session would start
+/// another one.
+fn startup_recursion(guard: Option<&OsString>) -> Option<&'static str> {
+    guard.filter(|value| !value.is_empty()).map(|_| {
+        "zdeck: not starting a session: a shell startup file ran zdeck while zdeck was starting that shell\n\
+         Remove the plain `zdeck` command from that file. `zdeck daily status` shows it, and\n\
+         `zdeck daily enable` adds a startup block that is safe to keep there.\n\
+         If no shell is starting, run `unset ZDECK_BOOTSTRAP_GUARD` and try again."
+    })
+}
+
+/// Runs `start`, which opens an interactive session, unless a session is already
+/// starting the shell that asked for it.
+fn start_session(start: impl FnOnce() -> ExitCode) -> ExitCode {
+    let guard = std::env::var_os(BOOTSTRAP_GUARD_ENV);
+    if let Some(message) = startup_recursion(guard.as_ref()) {
+        eprintln!("{message}");
+        return ExitCode::FAILURE;
+    }
+    start()
+}
+
+/// Starts a session for the options of a plain `zdeck` command.
+///
+/// `first_run` offers the guided setup before the first session.
+fn run_session(options: &Options, first_run: bool) -> ExitCode {
+    if let Err(message) = check_theme(options.theme.as_deref()) {
+        eprintln!("zdeck: {message}");
+        return ExitCode::from(USAGE_ERROR);
+    }
+    if first_run && let Some(exit) = settings::first_run() {
+        return exit;
+    }
+    reactor::run_interactive(options)
+}
+
+/// Starts the session requested by the daily block in a startup file of `kind`.
+fn run_daily_start(kind: ShellKind, invoking: Option<&Path>) -> ExitCode {
+    let (file_config, _) = config::FileConfig::load_default();
+    let env_shell = std::env::var("SHELL").ok();
+    let Some(path) = shell::daily_shell(
+        kind,
+        file_config.shell.as_deref(),
+        invoking,
+        env_shell.as_deref(),
+        &shell::SystemHost::from_env(),
+    ) else {
+        eprintln!(
+            "zdeck: cannot find an executable `{kind}` on an absolute PATH for daily startup"
+        );
+        return ExitCode::FAILURE;
+    };
+    reactor::run_daily(&Options {
+        shell: Some(match kind {
+            ShellKind::Bash => ShellFlag::Bash(path),
+            ShellKind::Zsh => ShellFlag::Zsh(path),
+        }),
+        ..Options::default()
+    })
+}
+
+/// Prints the list of built-in themes.
+fn print_themes() -> ExitCode {
+    let config_path = config::FileConfig::default_path();
+    let (file_config, _) = config::FileConfig::load_default();
+    let listing = ThemesListing {
+        config_path: config_path.as_deref(),
+        style: ListingStyle::detect(
+            std::io::stdout().is_terminal(),
+            config::no_color_requested(),
+        ),
+        omarchy_available: config::omarchy_available(),
+        active: file_config.theme_spec(),
+    };
+    report::write(&listing.render())
+}
+
+/// Previews the status widget in `path` with sample data.
+fn check_widget(path: &Path) -> ExitCode {
+    match statusbar::check_widget(path) {
+        Ok(segment) => {
+            let sample = format!("{} {}", segment.icon, segment.text);
+            report::write(&format!(
+                "Sample: {} (style {}, priority {})\n",
+                sample.trim(),
+                segment.style,
+                segment.priority
+            ))
+        }
+        Err(error) => {
+            let message: String = error
+                .chars()
+                .filter(|ch| {
+                    *ch == '\n' || (!ch.is_control() && !zdeck_core::output::is_invisible(*ch))
+                })
+                .collect();
+            eprintln!("zdeck: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match parse_args(&args) {
-        Ok(Command::Run(options)) => match check_theme(options.theme.as_deref()) {
-            Ok(()) => {
-                if args.is_empty()
-                    && let Some(exit) = settings::first_run()
-                {
-                    return exit;
-                }
-                reactor::run_interactive(&options)
-            }
-            Err(message) => {
-                eprintln!("zdeck: {message}");
-                ExitCode::from(USAGE_ERROR)
-            }
-        },
-        Ok(Command::Doctor { json, shell }) => run_doctor(json, shell.as_ref()),
-        Ok(Command::Themes) => {
-            let config_path = config::FileConfig::default_path();
-            let (file_config, _) = config::FileConfig::load_default();
-            let listing = ThemesListing {
-                config_path: config_path.as_deref(),
-                style: ListingStyle::detect(
-                    std::io::stdout().is_terminal(),
-                    config::no_color_requested(),
-                ),
-                omarchy_available: config::omarchy_available(),
-                active: file_config.theme_spec(),
-            };
-            print!("{}", listing.render());
-            ExitCode::SUCCESS
+    let parsed = text_args(std::env::args_os().skip(1))
+        .and_then(|args| parse_args(&args).map(|command| (command, args.is_empty())));
+    match parsed {
+        Ok((command, no_args)) => run_command(command, no_args),
+        Err(message) => {
+            eprintln!("zdeck: {message} (try `zdeck --help`)");
+            ExitCode::from(USAGE_ERROR)
         }
-        Ok(Command::Settings { config_path }) => settings::run(config_path),
-        Ok(Command::Setup(path)) => settings::setup(path),
-        Ok(Command::Plugins(cmd)) => plugins::run(&cmd),
-        Ok(Command::Widgets(None)) => {
-            print!("{}", zdeck_providers::widgets::WIDGET_INTERFACE);
-            ExitCode::SUCCESS
-        }
-        Ok(Command::Widgets(Some(path))) => match statusbar::check_widget(&path) {
-            Ok(segment) => {
-                let sample = format!("{} {}", segment.icon, segment.text);
-                println!(
-                    "Sample: {} (style {}, priority {})",
-                    sample.trim(),
-                    segment.style,
-                    segment.priority
-                );
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                let message: String = error
-                    .chars()
-                    .filter(|ch| {
-                        *ch == '\n' || (!ch.is_control() && !zdeck_core::output::is_invisible(*ch))
-                    })
-                    .collect();
-                eprintln!("zdeck: {message}");
-                ExitCode::FAILURE
-            }
-        },
-        Ok(Command::History(action)) => history::manage(action),
-        Ok(Command::Tour) => tour::run(),
-        Ok(Command::ClearOutput) => match snapshots::clear() {
+    }
+}
+
+/// Runs a parsed command. `no_args` is set for a plain `zdeck`.
+fn run_command(command: Command, no_args: bool) -> ExitCode {
+    match command {
+        Command::Run(options) => start_session(|| run_session(&options, no_args)),
+        Command::Doctor {
+            json,
+            shell,
+            config_path,
+        } => run_doctor(json, shell.as_ref(), config_path.as_deref()),
+        Command::Completions(shell) => completions::run(shell),
+        Command::Themes => print_themes(),
+        Command::Settings { config_path } => settings::run(config_path),
+        Command::Setup(path) => settings::setup(path),
+        Command::Plugins(cmd) => plugins::run(&cmd),
+        Command::Widgets(None) => report::write(zdeck_providers::widgets::WIDGET_INTERFACE),
+        Command::Widgets(Some(path)) => check_widget(&path),
+        Command::History(action) => history::manage(action),
+        Command::Tour => tour::run(),
+        Command::ClearOutput => match snapshots::clear() {
             Ok(()) => {
                 report::write("Cleared saved output. Open sessions retain in-memory output.\n")
             }
@@ -258,31 +364,27 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Ok(Command::DailyStart(shell)) => reactor::run_daily(&Options {
-            shell: Some(shell),
-            ..Options::default()
-        }),
-        Ok(Command::Daily(args)) => command_result(daily::run(&args)),
-        Ok(Command::Jobs(args)) => command_result(jobs::run(&args)),
-        Ok(Command::Recovery(args)) => command_result(recovery::run(&args)),
-        Ok(Command::Ask(question)) => ask(&question),
-        Ok(Command::Project { json }) => project::run(json),
-        Ok(Command::Workflow(workflows::WorkflowCommand::Fill {
+        Command::DailyStart { kind, invoking } => {
+            start_session(|| run_daily_start(kind, invoking.as_deref()))
+        }
+        Command::Daily(args) => command_result(daily::run(&args)),
+        Command::Jobs(args) => command_result(jobs::run(&args)),
+        Command::Recovery(args) => command_result(recovery::run(&args)),
+        Command::Ask(question) => ask(&question),
+        Command::Project { json } => project::run(json),
+        Command::Workflow(workflows::WorkflowCommand::Fill {
             name,
             values,
             shell: Some(args),
-        })) => fill_shell(&name, &values, &args),
-        Ok(Command::Workflow(command)) => workflows::run_workflow(command),
-        Ok(Command::Session(workflows::SessionCommand::Resume { name, args })) => {
-            resume_session(&name, &args)
+        }) => start_session(|| fill_shell(&name, &values, &args)),
+        Command::Workflow(command) => workflows::run_workflow(command),
+        Command::Session(workflows::SessionCommand::Resume { name, args }) => {
+            start_session(|| resume_session(&name, &args))
         }
-        Ok(Command::Session(command)) => workflows::run_session(command),
-        Ok(Command::Version) => report::write(concat!("zdeck ", env!("CARGO_PKG_VERSION"), "\n")),
-        Ok(Command::Help) => report::write(USAGE),
-        Err(message) => {
-            eprintln!("zdeck: {message} (try `zdeck --help`)");
-            ExitCode::from(USAGE_ERROR)
-        }
+        Command::Session(command) => workflows::run_session(command),
+        Command::Version => report::write(concat!("zdeck ", env!("CARGO_PKG_VERSION"), "\n")),
+        Command::Help => report::write(USAGE),
+        Command::HelpFor(topic) => report::write(&topic.render()),
     }
 }
 
@@ -356,11 +458,11 @@ fn resume_session(name: &str, args: &[String]) -> ExitCode {
 }
 
 /// Resolves the shell for `zdeck doctor` and runs the diagnostics.
-fn run_doctor(json: bool, flag: Option<&ShellFlag>) -> ExitCode {
-    let (file_config, _) = config::FileConfig::load_default();
+fn run_doctor(json: bool, flag: Option<&ShellFlag>, config_path: Option<&Path>) -> ExitCode {
+    let loaded = doctor::LoadedConfig::load(config_path);
     let env_shell = std::env::var("SHELL").ok();
-    match shell::resolve_session_shell(flag, file_config.shell.as_deref(), env_shell.as_deref()) {
-        Ok((shell, _)) => doctor::run_doctor_with_args(json, &shell),
+    match shell::resolve_session_shell(flag, loaded.file.shell.as_deref(), env_shell.as_deref()) {
+        Ok((shell, _)) => doctor::run_doctor_with_config(json, &shell, &loaded),
         Err(message) => {
             eprintln!("zdeck: {message}");
             ExitCode::from(USAGE_ERROR)
@@ -404,28 +506,26 @@ fn shell_flag<'a>(
 
 /// Parses command-line arguments (without the program name).
 fn parse_args(args: &[String]) -> Result<Command, String> {
-    let mut iter = args.iter().map(String::as_str);
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Some(topic) = completions::Topic::requested(&words) {
+        return Ok(help_command(topic));
+    }
+    let mut iter = words.into_iter();
     let mut options = Options::default();
     let mut first = true;
     while let Some(arg) = iter.next() {
         let at_start = std::mem::replace(&mut first, false);
         match arg {
-            "--daily-start" if at_start => {
-                let Some(shell @ ("zsh" | "bash")) = iter.next() else {
-                    return Err("expected bash or zsh".into());
-                };
-                return no_more(
-                    iter,
-                    Command::DailyStart(ShellFlag::Select(parse_shell_value(Some(shell))?)),
-                );
-            }
+            "--daily-start" if at_start => return parse_daily_start(iter),
             "daily" if at_start => return Ok(Command::Daily(iter.map(str::to_owned).collect())),
             "jobs" if at_start => return Ok(Command::Jobs(iter.map(str::to_owned).collect())),
             "config" if at_start => {
                 return Ok(Command::Recovery(iter.map(str::to_owned).collect()));
             }
             "ask" if at_start => {
-                let text = iter.collect::<Vec<_>>().join(" ");
+                let question = iter.as_slice();
+                let question = question.strip_prefix(&["--"]).unwrap_or(question);
+                let text = question.join(" ");
                 if text.trim().is_empty() || text.len() > 4096 {
                     return Err("Use zdeck ask <question> (up to 4096 bytes)".into());
                 }
@@ -463,6 +563,10 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             }
             "themes" if at_start => return no_more(iter, Command::Themes),
             "settings" | "setup" if at_start => return parse_settings(arg, iter),
+            "completions" if at_start => {
+                let shell = completions::CompletionShell::parse(iter.next())?;
+                return no_more(iter, Command::Completions(shell));
+            }
             "tour" if at_start => return no_more(iter, Command::Tour),
             "project" if at_start => {
                 let json = match iter.next() {
@@ -479,7 +583,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 return workflows::parse_session(iter).map(Command::Session);
             }
             "version" if at_start => return no_more(iter, Command::Version),
-            "help" if at_start => return no_more(iter, Command::Help),
+            "help" if at_start => return parse_help(iter.as_slice()),
             "-V" | "--version" => return Ok(Command::Version),
             "-h" | "--help" => return Ok(Command::Help),
             "-l" | "--login" => options.login = true,
@@ -504,20 +608,67 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     Ok(Command::Run(options))
 }
 
+/// The command that prints `topic`. `daily` and `jobs` print their own help.
+fn help_command(topic: completions::Topic) -> Command {
+    match topic.own_help() {
+        Some("daily") => Command::Daily(vec!["help".to_owned()]),
+        Some("jobs") => Command::Jobs(vec!["help".to_owned()]),
+        _ => Command::HelpFor(topic),
+    }
+}
+
+/// Parses the arguments after `help`.
+fn parse_help(words: &[&str]) -> Result<Command, String> {
+    match words {
+        [] | ["help" | "-h" | "--help"] => Ok(Command::Help),
+        _ => completions::Topic::named(words).map(help_command),
+    }
+}
+
+/// Parses `--daily-start bash|zsh [--daily-shell <path>]`.
+///
+/// `--daily-shell` is a hint from the startup file, so a value that cannot be
+/// used is skipped later instead of failing the terminal.
+fn parse_daily_start<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
+    let kind = match rest.next() {
+        Some("bash") => ShellKind::Bash,
+        Some("zsh") => ShellKind::Zsh,
+        _ => return Err("expected bash or zsh".into()),
+    };
+    let mut invoking = None;
+    while let Some(arg) = rest.next() {
+        let ("--daily-shell", value) = split_flag(arg) else {
+            return Err(format!("unexpected argument '{arg}'"));
+        };
+        let value = value
+            .or_else(|| rest.next())
+            .ok_or("--daily-shell requires a path")?;
+        invoking = Some(PathBuf::from(value)).filter(|path| !path.as_os_str().is_empty());
+    }
+    Ok(Command::DailyStart { kind, invoking })
+}
+
 /// Parses the arguments after `doctor`.
 fn parse_doctor<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
     let mut json = false;
     let mut shell = None;
+    let mut config_path = None;
     while let Some(arg) = rest.next() {
         if arg == "--json" {
             json = true;
+        } else if let ("--config", inline) = split_flag(arg) {
+            config_path = Some(path_value("--config", inline.or_else(|| rest.next()))?);
         } else if let Some(flag) = shell_flag(arg, &mut rest)? {
             set_shell(&mut shell, flag)?;
         } else {
             return Err(format!("unknown doctor argument '{arg}'"));
         }
     }
-    Ok(Command::Doctor { json, shell })
+    Ok(Command::Doctor {
+        json,
+        shell,
+        config_path,
+    })
 }
 
 /// Parses the arguments after `settings` or `setup`.
@@ -1240,6 +1391,7 @@ mod tests {
             Ok(Command::Doctor {
                 json: true,
                 shell: Some(ShellFlag::Select(ShellSelector::Bash)),
+                config_path: None,
             })
         );
     }
@@ -1267,16 +1419,31 @@ mod tests {
             parse(&["doctor"]),
             Ok(Command::Doctor {
                 json: false,
-                shell: None
+                shell: None,
+                config_path: None,
             })
         );
         assert_eq!(
             parse(&["doctor", "--json"]),
             Ok(Command::Doctor {
                 json: true,
-                shell: None
+                shell: None,
+                config_path: None,
             })
         );
+        for args in [
+            &["doctor", "--config", "/tmp/z.toml"][..],
+            &["doctor", "--config=/tmp/z.toml"],
+        ] {
+            assert_eq!(
+                parse(args),
+                Ok(Command::Doctor {
+                    json: false,
+                    shell: None,
+                    config_path: Some(PathBuf::from("/tmp/z.toml")),
+                })
+            );
+        }
         assert_eq!(parse(&["themes"]), Ok(Command::Themes));
         assert_eq!(parse(&["tour"]), Ok(Command::Tour));
         assert!(parse(&["tour", "--fast"]).is_err());
@@ -1305,12 +1472,154 @@ mod tests {
     }
 
     #[test]
+    fn daily_start_takes_the_invoking_shell_as_a_hint() {
+        let start = |kind, invoking: Option<&str>| {
+            Ok(Command::DailyStart {
+                kind,
+                invoking: invoking.map(PathBuf::from),
+            })
+        };
+        // Startup blocks written by older versions pass only the family.
+        assert_eq!(
+            parse(&["--daily-start", "zsh"]),
+            start(ShellKind::Zsh, None)
+        );
+        for args in [
+            &["--daily-start", "bash", "--daily-shell=/opt/b/bash"][..],
+            &["--daily-start", "bash", "--daily-shell", "/opt/b/bash"],
+        ] {
+            assert_eq!(parse(args), start(ShellKind::Bash, Some("/opt/b/bash")));
+        }
+        assert_eq!(
+            parse(&["--daily-start", "bash", "--daily-shell="]),
+            start(ShellKind::Bash, None)
+        );
+        for args in [
+            &["--daily-start"][..],
+            &["--daily-start", "fish"],
+            &["--daily-start", "bash", "--daily-shell"],
+            &["--daily-start", "bash", "--login"],
+            &["--login", "--daily-start", "bash"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn every_command_has_help() {
+        let topic = |words: &[&str]| completions::Topic::named(words).unwrap();
+        for name in [
+            "doctor",
+            "themes",
+            "tour",
+            "setup",
+            "settings",
+            "plugins",
+            "project",
+            "workflow",
+            "session",
+            "config",
+            "history",
+            "output",
+            "widgets",
+            "completions",
+            "version",
+            "ask",
+        ] {
+            let expected = Ok(Command::HelpFor(topic(&[name])));
+            assert_eq!(parse(&[name, "--help"]), expected, "{name}");
+            assert_eq!(parse(&[name, "-h"]), expected, "{name}");
+            assert_eq!(parse(&["help", name]), expected, "{name}");
+        }
+        assert_eq!(
+            parse(&["help", "plugins", "try"]),
+            Ok(Command::HelpFor(topic(&["plugins", "try"])))
+        );
+        let own = vec!["help".to_owned()];
+        assert_eq!(parse(&["help", "daily"]), Ok(Command::Daily(own.clone())));
+        assert_eq!(parse(&["jobs", "stop", "-h"]), Ok(Command::Jobs(own)));
+        assert_eq!(parse(&["help", "help"]), Ok(Command::Help));
+        assert_eq!(parse(&["help", "--help"]), Ok(Command::Help));
+        assert!(parse(&["help", "nope"]).is_err());
+    }
+
+    #[test]
+    fn ask_treats_help_as_a_question_after_a_separator() {
+        assert_eq!(
+            parse(&["ask", "--", "--help"]),
+            Ok(Command::Ask("--help".to_owned()))
+        );
+        assert_eq!(
+            parse(&["ask", "what does", "--help", "do"]),
+            Ok(Command::Ask("what does --help do".to_owned()))
+        );
+        assert!(parse(&["ask", "--"]).is_err());
+    }
+
+    /// Completions must not offer an option that the parser rejects.
+    #[test]
+    fn completed_options_are_known_to_the_parser() {
+        let known = |line: &Vec<String>| match parse_args(line) {
+            Ok(_) => true,
+            // Values and missing arguments are not under test here.
+            Err(message) => !message.starts_with("unknown") && !message.starts_with("unexpected"),
+        };
+        let groups = completions::sample_lines();
+        for group in &groups {
+            assert!(
+                group.iter().any(known),
+                "{group:?}: {:?}",
+                group
+                    .iter()
+                    .map(|line| parse_args(line))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let checked = groups.len();
+        assert!(checked > 50, "{checked}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn arguments_that_are_not_utf8_are_rejected_by_name() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let good = || OsString::from("doctor");
+        assert_eq!(
+            text_args([good()].into_iter()),
+            Ok(vec!["doctor".to_owned()])
+        );
+        let bad = OsString::from_vec(b"a\xff\x1b[2J".to_vec());
+        let err = text_args([good(), bad].into_iter()).expect_err("not UTF-8");
+        assert!(err.contains("not valid UTF-8"), "{err}");
+        assert!(!err.contains('\u{1b}'), "{err:?}");
+    }
+
+    #[test]
+    fn sessions_are_refused_only_while_a_shell_starts() {
+        assert_eq!(startup_recursion(None), None);
+        assert_eq!(startup_recursion(Some(&OsString::new())), None);
+        let message = startup_recursion(Some(&OsString::from("1"))).expect("refused");
+        for part in [
+            "zdeck daily status",
+            "zdeck daily enable",
+            BOOTSTRAP_GUARD_ENV,
+        ] {
+            assert!(message.contains(part), "{message}");
+        }
+    }
+
+    #[test]
     fn rejects_bad_input() {
         assert!(parse(&["--bogus"]).is_err());
         assert!(parse(&["bogus"]).is_err());
         assert!(parse(&["--zsh"]).is_err());
         assert!(parse(&["--config="]).is_err());
         assert!(parse(&["doctor", "--xml"]).is_err());
+        assert!(parse(&["doctor", "--config"]).is_err());
+        assert!(parse(&["doctor", "--config="]).is_err());
+        assert!(parse(&["completions"]).is_err());
+        assert!(parse(&["completions", "nu"]).is_err());
+        assert!(parse(&["completions", "bash", "zsh"]).is_err());
         assert!(parse(&["version", "extra"]).is_err());
         assert!(parse(&["themes", "--json"]).is_err());
         assert!(parse(&["settings", "--json"]).is_err());

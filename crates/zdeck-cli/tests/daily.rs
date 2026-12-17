@@ -1,7 +1,7 @@
 //! Tests for `zdeck daily` startup integration. Every test uses a temporary
 //! home directory; no real rc file is ever touched.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 #[allow(dead_code)]
 #[path = "../src/daily.rs"]
@@ -282,11 +282,16 @@ fn startup_block_guards_run_in_real_shells() {
             continue;
         };
         let started = fs::read_to_string(&log).unwrap_or_default();
-        assert_eq!(
-            started.trim(),
-            format!("1 --daily-start {shell}"),
-            "{shell}"
-        );
+        let started = started.trim();
+        if kind == ShellKind::Bash {
+            // Bash names itself, so zdeck hosts this Bash and not another one on PATH.
+            let path = started
+                .strip_prefix("1 --daily-start bash --daily-shell=")
+                .unwrap_or_else(|| panic!("{started}"));
+            assert!(path.starts_with('/') && path.ends_with("/bash"), "{path}");
+        } else {
+            assert_eq!(started, "1 --daily-start zsh");
+        }
 
         for guard in [
             ("SSH_CONNECTION", "1 2 3 4"),
@@ -312,6 +317,240 @@ fn startup_block_guards_run_in_real_shells() {
             out.contains("status 3") && out.contains("PLAIN"),
             "{shell}: {out}"
         );
+    }
+}
+
+/// Creates an empty executable.
+fn write_bin(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Lays out `<prefix>/Cellar/zdeck/1.1.1` with the links Homebrew makes.
+/// Returns the versioned binary.
+fn homebrew(prefix: &Path, linked: bool) -> PathBuf {
+    let bin = prefix.join("Cellar/zdeck/1.1.1/bin/zdeck");
+    write_bin(&bin);
+    fs::create_dir_all(prefix.join("opt")).unwrap();
+    std::os::unix::fs::symlink("../Cellar/zdeck/1.1.1", prefix.join("opt/zdeck")).unwrap();
+    if linked {
+        fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::os::unix::fs::symlink("../Cellar/zdeck/1.1.1/bin/zdeck", prefix.join("bin/zdeck"))
+            .unwrap();
+    }
+    bin
+}
+
+#[test]
+fn homebrew_binaries_resolve_to_a_link_that_survives_upgrades() {
+    let tmp = tempfile::tempdir().unwrap();
+    for name in ["home/linuxbrew/.linuxbrew", "opt/homebrew", "usr/local"] {
+        let prefix = tmp.path().join(name);
+        let bin = homebrew(&prefix, true);
+        let link = prefix.join("bin/zdeck");
+        let keg_bin = bin.parent().unwrap().as_os_str();
+        // With the link on PATH, without it, and with only the versioned directory.
+        for path in [
+            Some(prefix.join("bin").into_os_string()),
+            Some("/usr/bin:/bin".into()),
+            Some(keg_bin.to_owned()),
+            None,
+        ] {
+            assert_eq!(
+                daily::resolve_stable_bin(&bin, path.as_deref()),
+                link,
+                "{path:?}"
+            );
+        }
+        // Started through the link itself.
+        assert_eq!(daily::resolve_stable_bin(&link, None), link);
+    }
+}
+
+#[test]
+fn unlinked_homebrew_formula_resolves_to_its_opt_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = homebrew(tmp.path(), false);
+    // Another program's `bin/zdeck` is not a link to this binary.
+    write_bin(&tmp.path().join("bin/zdeck"));
+    assert_eq!(
+        daily::resolve_stable_bin(&bin, None),
+        tmp.path().join("opt/zdeck/bin/zdeck")
+    );
+}
+
+#[test]
+fn other_binaries_keep_their_path_unless_path_links_to_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("target/release/zdeck");
+    write_bin(&bin);
+    let other = tmp.path().join("other");
+    write_bin(&other.join("zdeck"));
+    assert_eq!(
+        daily::resolve_stable_bin(&bin, Some(other.as_os_str())),
+        bin
+    );
+
+    let local = tmp.path().join("local");
+    fs::create_dir(&local).unwrap();
+    std::os::unix::fs::symlink(&bin, local.join("zdeck")).unwrap();
+    let path = std::env::join_paths([Path::new("relative"), &other, &local]).unwrap();
+    assert_eq!(
+        daily::resolve_stable_bin(&bin, Some(&path)),
+        local.join("zdeck")
+    );
+    // A binary that is already gone is returned as given.
+    let gone = tmp.path().join("gone/zdeck");
+    assert_eq!(daily::resolve_stable_bin(&gone, Some(&path)), gone);
+}
+
+#[test]
+fn stale_pin_is_reported_until_daily_is_enabled_again() {
+    let home = tempfile::tempdir().unwrap();
+    let mut env = env(home.path());
+    env.zdeck_bin = home.path().join("it's a Cellar/zdeck/1.1.1/bin/zdeck");
+    write_bin(&env.zdeck_bin);
+    daily::enable(&env, ShellKind::Bash).unwrap();
+    let rc = env.rc(ShellKind::Bash);
+    let text = fs::read_to_string(&rc).unwrap();
+    assert_eq!(daily::pinned_bin(&text), Some(env.zdeck_bin.clone()));
+    assert_eq!(daily::stale_pin_note(&text), None);
+
+    fs::set_permissions(&env.zdeck_bin, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        daily::stale_pin_note(&text)
+            .unwrap()
+            .contains("is not executable")
+    );
+    fs::remove_file(&env.zdeck_bin).unwrap();
+    let note = daily::stale_pin_note(&text).unwrap();
+    assert!(note.contains("no longer exists"), "{note}");
+    assert!(note.contains("`zdeck daily enable`"), "{note}");
+
+    env.zdeck_bin = home.path().join("bin/zdeck");
+    write_bin(&env.zdeck_bin);
+    let status = daily::status_text(&env, ShellKind::Bash);
+    assert!(status.contains(&note), "{status}");
+    daily::enable(&env, ShellKind::Bash).unwrap();
+    let status = daily::status_text(&env, ShellKind::Bash);
+    assert!(!status.contains("no longer exists"), "{status}");
+}
+
+#[test]
+fn pin_is_read_only_from_one_whole_block() {
+    let block = daily::render_block(ShellKind::Zsh, Path::new("/z/zdeck"), Path::new("/off"));
+    assert_eq!(daily::pinned_bin(&block), Some(PathBuf::from("/z/zdeck")));
+    assert_eq!(daily::pinned_bin(""), None);
+    assert_eq!(daily::pinned_bin("__zdeck_bin='/z/zdeck'\n"), None);
+    assert_eq!(daily::pinned_bin(&format!("{block}{block}")), None);
+    // Text that the block never writes is not guessed at.
+    let edited = block.replace("'/z/zdeck'", "$(command -v zdeck)");
+    assert_eq!(daily::pinned_bin(&edited), None);
+    assert_eq!(daily::stale_pin_note(&edited), None);
+}
+
+#[test]
+fn bash_login_files_are_checked_in_the_order_bash_reads_them() {
+    let home = tempfile::tempdir().unwrap();
+    let note = |login| daily::bash_profile_note_for(home.path(), login);
+    let write = |name: &str, text: &str| fs::write(home.path().join(name), text).unwrap();
+
+    // Terminals start login shells on macOS only.
+    assert_eq!(note(false), None);
+    let missing = note(true).unwrap();
+    assert!(missing.contains("create ~/.bash_profile"), "{missing}");
+
+    write(".profile", "export A=1\n");
+    for login in [false, true] {
+        let text = note(login).unwrap();
+        assert!(text.contains("/.profile does not source"), "{text}");
+        assert!(text.contains("at the end"), "{text}");
+        assert!(text.contains("after `brew shellenv`"), "{text}");
+    }
+    write(".profile", "[ -f ~/.bashrc ] && . ~/.bashrc\n");
+    assert_eq!(note(true), None);
+
+    // Bash reads only the first file, so `.profile` no longer counts.
+    write(".bash_login", "# . ~/.bashrc\nexport A=1 # loads .bashrc\n");
+    assert!(note(true).unwrap().contains("/.bash_login does not source"));
+    write(
+        ".bash_profile",
+        "eval \"$(/opt/homebrew/bin/brew shellenv)\"\n",
+    );
+    assert!(
+        note(true)
+            .unwrap()
+            .contains("/.bash_profile does not source")
+    );
+    write(
+        ".bash_profile",
+        "echo '# not a comment'; source \"$HOME/.bashrc\"\n",
+    );
+    assert_eq!(note(true), None);
+}
+
+#[test]
+fn enable_and_status_explain_a_login_file_that_skips_bashrc() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join(".bash_profile"), "export A=1\n").unwrap();
+    for command in ["enable", "status"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_zdeck"))
+            .env_clear()
+            .env("HOME", home.path())
+            .args(["daily", command, "--shell", "bash"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            text.contains(".bash_profile does not source ~/.bashrc"),
+            "{command}: {text}"
+        );
+    }
+}
+
+#[test]
+fn scan_recognizes_takeovers_by_program_name() {
+    let names = |text: &str| {
+        daily::scan_rc(ShellKind::Bash, text)
+            .iter()
+            .filter(|f| f.kind == FindingKind::Conflict)
+            .map(|f| f.name)
+            .collect::<Vec<_>>()
+    };
+    for (line, name) in [
+        ("exec /opt/homebrew/bin/fish", "exec fish"),
+        (
+            "[ -t 1 ] && exec /home/linuxbrew/.linuxbrew/bin/nu",
+            "exec nu",
+        ),
+        ("exec -l \"/usr/local/bin/fish\"", "exec fish"),
+        (
+            "if [ -z \"$TMUX\" ]; then exec /usr/bin/tmux; fi",
+            "tmux auto-start",
+        ),
+        ("exec -a term /usr/bin/screen -R", "screen auto-start"),
+        ("SHELL=/bin/bash exec zellij", "zellij auto-start"),
+        ("/opt/homebrew/bin/zdeck", "manual zdeck start"),
+        ("zdeck --login # start", "manual zdeck start"),
+        ("exec /usr/local/bin/zdeck", "manual zdeck start"),
+    ] {
+        assert_eq!(names(line), [name], "{line}");
+    }
+    for line in [
+        "echo hi # exec fish",
+        "echo 'run exec fish'",
+        "alias f='exec fish'",
+        "fish -c true",
+        "exec /usr/bin/fisher",
+        "eval \"$(zdeck completions bash)\"",
+        "source <(zdeck completions bash)",
+        "zdeck doctor",
+        "export ZDECK=/opt/zdeck",
+        "exec 3>&1",
+    ] {
+        assert_eq!(names(line), Vec::<&str>::new(), "{line}");
     }
 }
 

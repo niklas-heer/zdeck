@@ -367,8 +367,19 @@ fn report_commands_accept_a_pipe_whose_reader_has_already_exited() {
         &["ask", "list hidden files"][..],
         &["project", "--json"],
         &["plugins", "browse"],
+        &["plugins", "iface"],
+        &["plugins", "list"],
+        &["plugins", "trust", "list"],
         &["workflow", "list"],
+        &["widgets", "iface"],
+        &["themes"],
+        &["doctor", "--shell", "/bin/bash"],
+        &["doctor", "--json", "--shell", "/bin/bash"],
+        &["completions", "bash"],
+        &["completions", "zsh"],
+        &["completions", "fish"],
         &["--help"],
+        &["doctor", "--help"],
     ] {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
@@ -383,5 +394,215 @@ fn report_commands_accept_a_pipe_whose_reader_has_already_exited() {
             .unwrap();
         assert!(output.status.success(), "{args:?}: {}", stderr(&output));
         assert!(!stderr(&output).contains("panicked"));
+    }
+}
+
+/// Runs `zdeck` with a clean environment and home directory.
+fn isolated(home: &std::path::Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zdeck"));
+    cmd.args(args)
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null());
+    cmd
+}
+
+#[test]
+fn every_subcommand_answers_help() {
+    let home = tempfile::tempdir().unwrap();
+    for name in [
+        "ask",
+        "completions",
+        "config",
+        "daily",
+        "doctor",
+        "history",
+        "jobs",
+        "output",
+        "plugins",
+        "project",
+        "session",
+        "settings",
+        "setup",
+        "themes",
+        "tour",
+        "version",
+        "widgets",
+        "workflow",
+    ] {
+        let mut texts = Vec::new();
+        for args in [[name, "--help"], [name, "-h"], ["help", name]] {
+            let output = isolated(home.path(), &args).output().unwrap();
+            assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+            let text = stdout(&output);
+            assert!(
+                text.to_lowercase()
+                    .contains(&format!("usage: zdeck {name}")),
+                "{args:?}: {text}"
+            );
+            texts.push(text);
+        }
+        assert_eq!(texts[0], texts[1], "{name}");
+        assert_eq!(texts[0], texts[2], "{name}");
+    }
+    let unknown = isolated(home.path(), &["help", "nope"]).output().unwrap();
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(stderr(&unknown).contains("nope"));
+    // Asking for help never creates files.
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn arguments_that_are_not_utf8_fail_cleanly() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let home = tempfile::tempdir().unwrap();
+    let bad = std::ffi::OsStr::from_bytes(b"caf\xe9");
+    for before in [&[][..], &["doctor"], &["--theme"]] {
+        let output = isolated(home.path(), before).arg(bad).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{before:?}: {output:?}");
+        let err = stderr(&output);
+        assert!(err.contains("not valid UTF-8"), "{before:?}: {err}");
+        assert!(!err.contains("panicked"), "{before:?}: {err}");
+    }
+}
+
+#[test]
+fn a_shell_startup_file_cannot_start_another_session() {
+    let home = tempfile::tempdir().unwrap();
+    let guarded = |args: &[&str], value: &str| {
+        isolated(home.path(), args)
+            .env("ZDECK_BOOTSTRAP_GUARD", value)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &[][..],
+        &["--login"],
+        &["--native"],
+        &["--daily-start", "bash"],
+        &["session", "resume", "work"],
+        &["workflow", "fill", "deploy", "--shell"],
+    ] {
+        let output = guarded(args, "1");
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        let err = stderr(&output);
+        assert!(err.contains("startup file ran zdeck"), "{args:?}: {err}");
+        assert!(err.contains("zdeck daily status"), "{args:?}: {err}");
+        assert_eq!(stdout(&output), "", "{args:?}");
+    }
+    // Reports still work, and an empty value does not count.
+    for args in [
+        &["doctor", "--shell", "/bin/bash"][..],
+        &["daily", "status", "--shell", "bash"],
+        &["completions", "bash"],
+        &["themes"],
+        &["version"],
+        &["help"],
+    ] {
+        let output = guarded(args, "1");
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+    }
+    let err = stderr(&guarded(&[], ""));
+    assert!(!err.contains("startup file ran zdeck"), "{err}");
+}
+
+#[test]
+fn completion_scripts_are_valid_in_their_shells() {
+    let home = tempfile::tempdir().unwrap();
+    for (shell, check) in [("bash", "-n"), ("zsh", "-n"), ("fish", "--no-execute")] {
+        let output = isolated(home.path(), &["completions", shell])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{shell}: {output:?}");
+        assert_eq!(stderr(&output), "", "{shell}");
+        let text = stdout(&output);
+        assert!(text.contains("doctor") && text.ends_with('\n'), "{shell}");
+        let file = home.path().join(format!("zdeck.{shell}"));
+        std::fs::write(&file, &text).unwrap();
+        let Ok(version) = Command::new(shell).arg("--version").output() else {
+            eprintln!("skipping the {shell} syntax check: {shell} is not installed");
+            continue;
+        };
+        if !version.status.success() {
+            eprintln!("skipping the {shell} syntax check: {shell} does not run");
+            continue;
+        }
+        let checked = Command::new(shell).arg(check).arg(&file).output().unwrap();
+        assert!(checked.status.success(), "{shell}: {}", stderr(&checked));
+        assert_eq!(stderr(&checked), "", "{shell}");
+    }
+    assert_eq!(zdeck(&["completions"]).status.code(), Some(2));
+    assert_eq!(zdeck(&["completions", "nu"]).status.code(), Some(2));
+}
+
+/// Completes `line` with the generated script in a real Bash. Words are split
+/// at `=` as readline does.
+fn bash_completions(script: &std::path::Path, words: &[&str]) -> Vec<String> {
+    let last = words.len().saturating_sub(1);
+    let output = Command::new("bash")
+        .args(["--norc", "-uc"])
+        .arg(format!(
+            ". \"$1\"; shift; COMP_WORDS=(\"$@\"); COMP_CWORD={last}; _zdeck; printf '%s\\n' ${{COMPREPLY[@]+\"${{COMPREPLY[@]}}\"}}"
+        ))
+        .arg("bash")
+        .arg(script)
+        .args(words)
+        .output()
+        .expect("run bash");
+    assert_eq!(stderr(&output), "", "{words:?}");
+    stdout(&output)
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn bash_completion_offers_commands_options_and_values() {
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("zdeck.bash");
+    std::fs::write(&script, zdeck(&["completions", "bash"]).stdout).unwrap();
+    let complete = |words: &[&str]| bash_completions(&script, words);
+
+    assert_eq!(complete(&["zdeck", "doc"]), ["doctor"]);
+    assert_eq!(complete(&["zdeck", "--nat"]), ["--native"]);
+    assert_eq!(complete(&["zdeck", "plugins", "tr"]), ["try", "trust"]);
+    assert_eq!(complete(&["zdeck", "plugins", "try", "--li"]), ["--line"]);
+    assert_eq!(
+        complete(&["zdeck", "completions", ""]),
+        ["bash", "zsh", "fish"]
+    );
+    assert_eq!(complete(&["zdeck", "help", "wid"]), ["widgets"]);
+    assert_eq!(
+        complete(&["zdeck", "daily", "--shell", ""]),
+        ["bash", "zsh"]
+    );
+    assert_eq!(
+        complete(&["zdeck", "daily", "--shell", "zsh", "en"]),
+        ["enable"]
+    );
+    assert_eq!(
+        complete(&["zdeck", "--theme", "gruvbox-d"]),
+        ["gruvbox-dark"]
+    );
+    assert_eq!(
+        complete(&["zdeck", "--theme", "=", "gruvbox-d"]),
+        ["gruvbox-dark"]
+    );
+    assert_eq!(
+        complete(&["zdeck", "--theme=gruvbox-d"]),
+        ["--theme=gruvbox-dark"]
+    );
+    // Paths, files and other programs' arguments are left to readline.
+    for words in [
+        &["zdeck", "doctor", "--config", ""][..],
+        &["zdeck", "plugins", "check", ""],
+        &["zdeck", "jobs", "run", "--", "--"],
+        &["zdeck", "jobs", "nope", ""],
+    ] {
+        assert_eq!(complete(words), Vec::<String>::new(), "{words:?}");
     }
 }

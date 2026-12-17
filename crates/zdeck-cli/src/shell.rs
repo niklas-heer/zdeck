@@ -5,6 +5,9 @@
 //! it is an absolute path to an executable Zsh or Bash, then looks for `zsh`
 //! and then `bash` in the absolute directories of `PATH`. When nothing is
 //! found, `zdeck` marks the fallback as missing for the reactor and doctor. Detection checks files only; nothing here runs a shell.
+//!
+//! The startup block of `zdeck daily` already knows the family, so it uses
+//! [`daily_shell`], which never switches between Zsh and Bash.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -126,6 +129,42 @@ pub fn detect_shell(env_shell: Option<&str>, host: &impl ShellHost) -> Option<Re
 /// [`detect_shell`], or `zsh` from `PATH` when nothing was found.
 fn detect_or_zsh(env_shell: Option<&str>, host: &impl ShellHost) -> ResolvedShell {
     detect_shell(env_shell, host).unwrap_or_else(ResolvedShell::default_zsh)
+}
+
+/// Picks the executable for `zdeck --daily-start <kind>`.
+///
+/// Every candidate must be an absolute path to an executable that names `kind`:
+/// the `shell` setting, then the `invoking` shell (`--daily-shell`), then
+/// `$SHELL`, then the absolute directories of `PATH`. A candidate of the other
+/// family is skipped, because the block runs from that family's startup file.
+/// Returns `None` when no safe absolute executable is found so daily startup
+/// falls back to the plain shell rather than searching relative `PATH` entries.
+#[must_use]
+pub fn daily_shell(
+    kind: ShellKind,
+    config_shell: Option<&str>,
+    invoking: Option<&Path>,
+    env_shell: Option<&str>,
+    host: &impl ShellHost,
+) -> Option<PathBuf> {
+    let usable = |path: &Path| {
+        path.is_absolute() && infer_kind_from_path(path) == Some(kind) && host.is_executable(path)
+    };
+    [
+        config_shell.map(Path::new),
+        invoking,
+        env_shell.map(Path::new),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|path| usable(path))
+    .map(Path::to_path_buf)
+    .or_else(|| {
+        host.path_dirs()
+            .into_iter()
+            .map(|dir| dir.join(kind.as_str()))
+            .find(|path| usable(path))
+    })
 }
 
 /// Parses a `--shell` value, rejecting paths that name neither Zsh nor Bash.
@@ -416,6 +455,65 @@ mod tests {
             resolve_session_shell_in(None, Some(""), None, &FakeHost::new(&[], PATH)).unwrap();
         assert_eq!(shell, ResolvedShell::default_zsh());
         assert!(warning.is_some_and(|w| w.ends_with("using zsh")));
+    }
+
+    #[test]
+    fn daily_shell_follows_the_documented_precedence() {
+        let host = FakeHost::new(
+            &[
+                "/opt/homebrew/bin/bash",
+                "/opt/homebrew/bin/zsh",
+                "/usr/local/bin/bash",
+                "/bin/bash",
+                "/bin/zsh",
+                "/usr/bin/bash",
+            ],
+            PATH,
+        );
+        let pick = |config: Option<&str>, invoking: Option<&str>, env: Option<&str>| {
+            daily_shell(ShellKind::Bash, config, invoking.map(Path::new), env, &host)
+        };
+        let brew = "/opt/homebrew/bin/bash";
+        let local = "/usr/local/bin/bash";
+        let stock = "/bin/bash";
+        assert_eq!(
+            pick(Some(brew), Some(local), Some(stock)),
+            Some(PathBuf::from(brew))
+        );
+        assert_eq!(
+            pick(None, Some(local), Some(stock)),
+            Some(PathBuf::from(local))
+        );
+        assert_eq!(pick(None, None, Some(stock)), Some(PathBuf::from(stock)));
+        // `PATH` order, not a fixed location.
+        assert_eq!(pick(None, None, None), Some(PathBuf::from(local)));
+        // A name, a relative path, a missing file, and the other family never win.
+        for unusable in ["bash", "auto", "./bash", "/missing/bash", "/bin/zsh", ""] {
+            assert_eq!(
+                pick(Some(unusable), Some(unusable), Some(unusable)),
+                Some(PathBuf::from(local)),
+                "{unusable:?}"
+            );
+        }
+        assert_eq!(
+            daily_shell(
+                ShellKind::Zsh,
+                Some(brew),
+                Some(Path::new(local)),
+                Some("/opt/homebrew/bin/zsh"),
+                &host
+            ),
+            Some(PathBuf::from("/opt/homebrew/bin/zsh"))
+        );
+    }
+
+    #[test]
+    fn daily_shell_returns_none_when_nothing_is_installed() {
+        let host = FakeHost::new(&["/bin/zsh"], PATH);
+        assert_eq!(
+            daily_shell(ShellKind::Bash, None, None, Some("/bin/zsh"), &host),
+            None
+        );
     }
 
     #[test]
