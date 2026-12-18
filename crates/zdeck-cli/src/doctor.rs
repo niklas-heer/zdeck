@@ -1177,6 +1177,7 @@ fn config_checks(
         command_discovery_check(
             config.command_discovery_enabled(),
             &sandbox_status(),
+            crate::daily::probe_helper().is_some(),
             default_cache_dir().as_deref(),
         ),
         plugins_check(config),
@@ -1465,10 +1466,13 @@ fn cobra_detail(config: &FileConfig) -> String {
 /// The sandbox reads `Landlock ABI <n> + seccomp` on Linux, where both layers
 /// are required, and `sandbox-exec` on macOS. Discovery that is on while no
 /// sandbox is available warns: every probe is refused, so nothing is learned.
+/// It also warns when `helper_trusted` is false: the probes run through this
+/// `zdeck` executable, and the session refuses one that others could replace.
 #[must_use]
 pub fn command_discovery_check(
     enabled: bool,
     sandbox: &SandboxStatus,
+    helper_trusted: bool,
     cache_dir: Option<&Path>,
 ) -> Check {
     if !enabled {
@@ -1485,6 +1489,15 @@ pub fn command_discovery_check(
             format!(
                 "on; sandbox {sandbox}, so --help probes are refused; \
                  set command_discovery = false to hide this"
+            ),
+        ),
+        SandboxStatus::Landlock { .. } | SandboxStatus::SandboxExec if !helper_trusted => advisory(
+            "command_discovery",
+            Status::Warn,
+            format!(
+                "on; sandbox {sandbox}, but this zdeck executable is in a directory \
+                 other users can change or in the temporary directory, so --help probes \
+                 are refused; install zdeck in a directory only you or root can write"
             ),
         ),
         SandboxStatus::Landlock { .. } | SandboxStatus::SandboxExec => {

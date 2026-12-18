@@ -459,20 +459,36 @@ fn command_discovery_is_on_by_default_and_can_be_turned_off() {
 fn doctor_reports_command_discovery_sandbox_and_cache() {
     use zdeck_providers::discovery::SandboxStatus;
     let cache = Path::new("/home/me/.cache/zdeck");
-    let on =
-        doctor::command_discovery_check(true, &SandboxStatus::Landlock { abi: 4 }, Some(cache));
+    let on = doctor::command_discovery_check(
+        true,
+        &SandboxStatus::Landlock { abi: 4 },
+        true,
+        Some(cache),
+    );
     assert_eq!(on.status, Status::Ok);
     assert_eq!(
         on.detail,
         "on; sandbox Landlock ABI 4 + seccomp; cache /home/me/.cache/zdeck/help-v1"
     );
-    let mac = doctor::command_discovery_check(true, &SandboxStatus::SandboxExec, None);
+    let mac = doctor::command_discovery_check(true, &SandboxStatus::SandboxExec, true, None);
     assert_eq!(mac.status, Status::Ok);
     assert_eq!(mac.detail, "on; sandbox sandbox-exec; cache memory only");
+    // A zdeck that others could replace never runs probes.
+    let untrusted = doctor::command_discovery_check(true, &SandboxStatus::SandboxExec, false, None);
+    assert_eq!(untrusted.status, Status::Warn);
+    assert!(
+        untrusted
+            .detail
+            .starts_with("on; sandbox sandbox-exec, but this zdeck executable")
+            && untrusted.detail.contains("--help probes are refused"),
+        "{}",
+        untrusted.detail
+    );
     // Landlock alone is not enough: without seccomp, sockets stay open.
     let unsandboxed = doctor::command_discovery_check(
         true,
         &SandboxStatus::Unavailable("Landlock ABI 4 without seccomp: EINVAL".to_owned()),
+        true,
         Some(cache),
     );
     assert_eq!(unsandboxed.status, Status::Warn);
@@ -485,6 +501,7 @@ fn doctor_reports_command_discovery_sandbox_and_cache() {
     let off = doctor::command_discovery_check(
         false,
         &SandboxStatus::Unavailable("no Landlock".to_owned()),
+        true,
         None,
     );
     assert_eq!(off.status, Status::Ok);

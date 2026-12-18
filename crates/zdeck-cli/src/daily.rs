@@ -673,6 +673,51 @@ pub fn resolve_stable_bin(exe: &Path, path_env: Option<&OsStr>) -> PathBuf {
         .unwrap_or_else(|| exe.to_path_buf())
 }
 
+/// The executable that sandboxes every help probe: the running `zdeck` image.
+///
+/// Every probe executes this path, so it must keep naming this binary. On
+/// Linux, `/proc/self/exe` does: nobody can retarget it, and it still runs
+/// after a package upgrade replaced or removed the file. Elsewhere the stable
+/// `$PATH` link (Homebrew deletes `Cellar/zdeck/<version>` on upgrade) or the
+/// executable itself is used, but only if it passes the trust checks probed
+/// commands pass and still resolves to the running executable.
+pub fn probe_helper() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let image = Path::new("/proc/self/exe");
+        if image.exists() {
+            return Some(image.to_path_buf());
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let stable = resolve_stable_bin(&exe, std::env::var_os("PATH").as_deref());
+    [stable, exe.clone()]
+        .into_iter()
+        .find(|candidate| is_trusted_helper(candidate, &exe))
+}
+
+/// Whether `candidate` is the running executable `exe`, in a directory and
+/// file owned by root or the user and writable by nobody else.
+///
+/// The workspace check sees the temporary directory, where other users may
+/// plant files, so a helper inside it is refused too.
+pub fn is_trusted_helper(candidate: &Path, exe: &Path) -> bool {
+    let (Some(dir), Some(name), Ok(running)) = (
+        candidate.parent(),
+        candidate.file_name().and_then(|name| name.to_str()),
+        exe.canonicalize(),
+    ) else {
+        return false;
+    };
+    zdeck_providers::cobra::trust::resolve_trusted_in(
+        name,
+        &[dir.to_path_buf()],
+        &std::env::temp_dir(),
+        zdeck_providers::cobra::trust::current_uid(),
+    )
+    .is_ok_and(|trusted| trusted.path == running)
+}
+
 /// Parts of `<prefix>/Cellar/<formula>/<version>/bin/zdeck`.
 struct CellarPath {
     prefix: PathBuf,
@@ -1388,4 +1433,47 @@ pub fn guided(
     let mut report = Vec::new();
     execute(env, kind, command, &mut report)?;
     out.write_all(&report).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_helper_is_the_running_image() {
+        let helper = probe_helper().expect("a helper on a normal host");
+        assert_eq!(
+            helper.canonicalize().ok(),
+            std::env::current_exe()
+                .and_then(|exe| exe.canonicalize())
+                .ok()
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(helper, Path::new("/proc/self/exe"));
+    }
+
+    #[test]
+    fn helper_link_is_trusted_only_outside_world_writable_directories() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let exe = std::env::current_exe().expect("test executable");
+        // Next to the test binary, outside the temporary directory, so only
+        // the directory mode decides.
+        let base = tempfile::tempdir_in(exe.parent().expect("exe dir")).expect("tempdir");
+        let link_in = |name: &str, mode: u32| {
+            let dir = base.path().join(name);
+            std::fs::create_dir(&dir).expect("dir");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            let link = dir.join("zdeck");
+            symlink(&exe, &link).expect("symlink");
+            link
+        };
+        assert!(is_trusted_helper(&link_in("private", 0o755), &exe));
+        assert!(!is_trusted_helper(&link_in("open", 0o777), &exe));
+    }
+
+    #[test]
+    fn helper_that_is_another_binary_is_refused() {
+        let exe = std::env::current_exe().expect("test executable");
+        assert!(!is_trusted_helper(Path::new("/bin/sh"), &exe));
+    }
 }
