@@ -394,6 +394,40 @@ fn cancel_before_leaves_git_queries_running() {
 }
 
 #[test]
+fn cancel_before_leaves_command_lookups_running_and_accepts_late_ones() {
+    let (tx, rx) = mpsc::channel();
+    let mut pool = ProviderPool::new(2, tx);
+    pool.register(Arc::new(Sleeper {
+        source: SourceId::PathCommands,
+        delay: Duration::from_millis(100),
+    }));
+    let lookup = |generation: u64| QueryRequest {
+        generation: Generation(generation),
+        source: SourceId::PathCommands,
+        kind: QueryKind::ResolveCommand {
+            name: "agent".into(),
+        },
+    };
+
+    pool.submit(lookup(1));
+    thread::sleep(Duration::from_millis(10));
+    // A keystroke bumps the generation while the lookup is in flight.
+    pool.cancel_before(Generation(2));
+    // A lookup asked under an older generation is still answered.
+    pool.submit(lookup(1));
+    // An ordinary completion query of the same source is still cancelled.
+    pool.submit(request(1, SourceId::PathCommands));
+
+    let replies = collect(&rx, 3, Duration::from_millis(600));
+    assert_eq!(replies.len(), 2, "got {replies:?}");
+    assert!(
+        replies
+            .iter()
+            .all(|reply| reply.outcome == Ok(ghost("gen-1")))
+    );
+}
+
+#[test]
 fn newer_git_query_supersedes_older_git_queries() {
     let (tx, rx) = mpsc::channel();
     let mut pool = ProviderPool::new(1, tx);

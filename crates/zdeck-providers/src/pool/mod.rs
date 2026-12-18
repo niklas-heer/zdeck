@@ -32,7 +32,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use zdeck_core::{Generation, QueryError, QueryReply, QueryRequest, SourceId};
+use zdeck_core::{Generation, QueryError, QueryKind, QueryReply, QueryRequest, SourceId};
 
 pub use subprocess::{
     BoundedCommand, SubprocessOutput, run_subprocess_bounded, run_subprocess_bounded_with_status,
@@ -77,6 +77,14 @@ const fn has_own_floor(source: SourceId) -> bool {
     matches!(source, SourceId::Git | SourceId::Files)
 }
 
+/// Returns `true` for queries no cancellation floor applies to.
+///
+/// A [`QueryKind::ResolveCommand`] answer is a fact about the live `PATH`, not
+/// about the line being typed, so a newer keystroke must not drop it.
+const fn ignores_floor(kind: &QueryKind) -> bool {
+    matches!(kind, QueryKind::ResolveCommand { .. })
+}
+
 impl State {
     /// Oldest generation of `source` that may still produce a reply.
     const fn floor_for(&self, source: SourceId) -> Generation {
@@ -114,6 +122,8 @@ struct ActiveQuery {
     id: u64,
     source: SourceId,
     generation: Generation,
+    /// Whether [`ignores_floor`] holds for the query.
+    ignores_floor: bool,
     token: CancelToken,
 }
 
@@ -188,7 +198,10 @@ impl ProviderPool {
     /// [`QueryError::Unavailable`].
     pub fn submit(&self, request: QueryRequest) {
         let mut state = self.shared.lock();
-        if state.shutdown || request.generation < state.floor_for(request.source) {
+        if state.shutdown
+            || (!ignores_floor(&request.kind)
+                && request.generation < state.floor_for(request.source))
+        {
             return;
         }
         if has_own_floor(request.source) {
@@ -218,14 +231,14 @@ impl ProviderPool {
         let mut state = self.shared.lock();
         state.min_generation = state.min_generation.max(before);
         let floor = state.min_generation;
-        state
-            .queue
-            .retain(|request| has_own_floor(request.source) || request.generation >= floor);
-        for query in state
-            .active
-            .iter()
-            .filter(|query| !has_own_floor(query.source) && query.generation < floor)
-        {
+        state.queue.retain(|request| {
+            has_own_floor(request.source)
+                || ignores_floor(&request.kind)
+                || request.generation >= floor
+        });
+        for query in state.active.iter().filter(|query| {
+            !has_own_floor(query.source) && !query.ignores_floor && query.generation < floor
+        }) {
             query.token.cancel();
         }
     }
@@ -311,6 +324,7 @@ fn next_job(shared: &Shared) -> Option<Job> {
         id,
         source: request.source,
         generation: request.generation,
+        ignores_floor: ignores_floor(&request.kind),
         token: token.clone(),
     });
     let provider = state.providers.get(&request.source).cloned();
@@ -331,7 +345,8 @@ fn next_job(shared: &Shared) -> Option<Job> {
 fn deliver_if_current(shared: &Shared, job: &Job, reply: QueryReply) {
     let state = shared.lock();
     let current = !state.shutdown
-        && job.request.generation >= state.floor_for(job.request.source)
+        && (ignores_floor(&job.request.kind)
+            || job.request.generation >= state.floor_for(job.request.source))
         && !job.token.is_cancelled();
     if current {
         deliver(shared, &state, reply);

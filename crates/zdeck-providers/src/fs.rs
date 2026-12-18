@@ -298,6 +298,29 @@ impl PathCommandsProvider {
             .collect();
         Ok(QueryData::Candidates(candidates))
     }
+
+    /// Finds the executable the shell would run for the plain command `name`.
+    ///
+    /// Searches the absolute directories of the live `PATH` in order and
+    /// returns the first executable regular file (symlinks followed) named
+    /// exactly `name`. Empty names, `.`, `..`, and names containing `/` or NUL
+    /// resolve to nothing. Nothing is executed.
+    fn resolve_command(&self, name: &str) -> Option<String> {
+        if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\0']) {
+            return None;
+        }
+        self.search_dirs()
+            .iter()
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(name))
+            .find(|candidate| is_executable_file(candidate))
+            .map(|found| {
+                found
+                    .into_os_string()
+                    .into_string()
+                    .unwrap_or_else(|raw| raw.to_string_lossy().into_owned())
+            })
+    }
 }
 
 impl Provider for PathCommandsProvider {
@@ -308,6 +331,10 @@ impl Provider for PathCommandsProvider {
     fn run(&self, request: &QueryRequest, cancel: &CancelToken) -> QueryReply {
         let outcome = match &request.kind {
             QueryKind::Complete { context, .. } => self.complete(context, cancel),
+            QueryKind::ResolveCommand { name } => Ok(QueryData::CommandResolved {
+                name: name.clone(),
+                path: self.resolve_command(name),
+            }),
             _ => Err(QueryError::Unavailable),
         };
         QueryReply {

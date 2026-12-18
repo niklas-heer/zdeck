@@ -4,6 +4,8 @@ zdeck ships with a built-in command catalog for subcommands, flags, and usage ex
 
 Live completion sources such as Zsh, Bash, Carapace, and plugins still take priority when they return results. Built-in specs fill in missing descriptions and make everyday developer tools work immediately on a fresh machine.
 
+For installed commands that have no built-in spec, zdeck can [learn subcommands and flags from the command's own `--help`](#commands-without-a-built-in-spec). That is the only completion source on this page that runs another program, and it does so in a sandbox.
+
 ## How offline completions work
 
 Every built-in command spec lives as static Rust data inside `crates/zdeck-core/src/info/builtin/`. The engine reads only the current command line, active shell aliases, and those static tables. It never spawns subprocesses, touches the filesystem, or makes network requests.
@@ -50,6 +52,42 @@ Built-in candidates always carry `SourceId::Builtin`. When a live provider answe
 1. Rich provider replies (Carapace, plugins, or Zsh with descriptions) replace the built-in row so each candidate appears only once.
 2. Untyped replies (such as Bash `COMPREPLY` entries without descriptions) keep their provider source while borrowing their kind and one-line description from the built-in spec.
 3. The info panel ranks up to two usage examples that match your active subcommand and highlighted flag.
+
+## Commands without a built-in spec
+
+Many installed commands have no built-in spec, such as `cursor-agent` or a tool you wrote yourself. For these, zdeck runs `<command> --help` once, in a sandbox, and reads the subcommands, flags and usage line from its output. Type `cursor-agent ` and the menu lists its subcommands. Type `cursor-agent -` and it lists the flags. The info panel shows the usage line and the one-line summary.
+
+### How it works
+
+1. You type a command that has no built-in spec.
+2. zdeck looks the name up on your shell's current `PATH`, the same way the shell will.
+3. If the binary passes the safety checks below, zdeck runs `<command> --help` through a sandbox helper: the running zdeck binary itself, started as `zdeck __help-probe`. If `--help` prints nothing useful, it tries `-h` instead.
+4. zdeck parses the output. It understands the help layouts of common CLI libraries, such as clap (Rust), Cobra (Go), commander.js (Node) and argparse (Python).
+5. If the output contained help, zdeck saves it on disk for 7 days. The entry is keyed by that exact binary: its path, inode, size and modification time. A probe that failed or printed no help is remembered only until zdeck exits, so the next session tries again.
+6. When you type a subcommand that the parent's help listed, zdeck runs `<command> <subcommand> --help` the same way, up to three subcommands deep.
+
+The first answer can take a moment. Later lookups come from memory or the disk cache. An upgraded binary has a new key, so zdeck reads the new version's help once.
+
+### Safety rules
+
+Reading help text still means running a program, so zdeck limits what a probe can reach:
+
+- **Trusted `PATH` directories only.** The command must be a plain name found on `PATH`, not a path like `./tool`. zdeck checks the binary the shell would run, not a later match. That `PATH` directory, the binary and the directory the binary really lives in must belong to you or to root. None of them may be world-writable. Group-writable directories are accepted, as for every other tool zdeck runs, because Fedora's default `umask` and Homebrew's admin group create them. zdeck never probes a binary inside the current directory or its Git repository, and it skips set-user-ID and set-group-ID binaries.
+- **Own session.** The probe starts in a new session without a controlling terminal. It cannot open `/dev/tty`, read your keystrokes or type into your terminal.
+- **Sandbox on Linux.** Two layers apply, and zdeck needs both. Landlock lets the probe write only inside its private temporary directory and to `/dev/null`. A seccomp filter makes every `socket()` call fail. The probe opens no network, UNIX or netlink socket, so it cannot reach D-Bus or the Docker socket. The filter also blocks `TIOCSTI` terminal input and `io_uring`.
+- **Sandbox on macOS.** A `sandbox-exec` profile denies network access, writes outside the temporary directory and `/dev/null`, Apple Events, signals to other processes, and terminal reads.
+- **No sandbox, no probe.** On a host without these layers, zdeck refuses to run the probe. `zdeck doctor` shows which sandbox applies, such as `Landlock ABI 6 + seccomp`, and warns when discovery is on but no sandbox is available.
+- **Small environment.** The probe sees `PATH`, `HOME`, `USER`, the locale, and fixed values such as `TERM=dumb`, `NO_COLOR=1` and `CI=1`. Tokens, SSH agent and D-Bus variables and everything else in your environment stay out.
+- **No input.** Standard input is `/dev/null`, so a command that waits for input cannot hang.
+- **Two-second limit.** zdeck kills the probe's whole process group after 2 seconds, or when the output passes 256 KiB. The probe also gets at most 3 seconds of CPU time, writes no file larger than 1 MiB and leaves no core dump.
+- **Only listed subcommands.** zdeck passes a subcommand only when the parent's help listed it, and never passes anything else you typed. It never runs a `help` subcommand.
+- **Denylist.** zdeck never probes commands that change privileges or power state (such as `sudo`, `su`, `pkexec`, `passwd` and `shutdown`), commands that run another command (such as `env`, `xargs`, `timeout` and `nohup`), or `zdeck` itself.
+
+### Cache and turning it off
+
+Results live in `$XDG_CACHE_HOME/zdeck/help-v1`, or `~/.cache/zdeck/help-v1` when `XDG_CACHE_HOME` is not set. Each entry expires after 7 days. The expiry matters for version manager shims, such as those of rustup, mise or pyenv: the shim file stays the same while the tool behind it changes. Delete the directory to read every command's help again at once.
+
+To turn discovery off, set `command_discovery = false` in `config.toml`, or switch off **Command discovery** under Behavior in `zdeck settings`. zdeck then runs no probes and serves nothing from the cache.
 
 ## Built-in command catalog
 

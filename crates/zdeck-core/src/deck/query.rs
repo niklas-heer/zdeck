@@ -23,28 +23,8 @@ impl Deck {
                 return;
             }
         };
-        if let QueryData::GitStatus(info) = data {
-            self.git = info;
-            self.redraw_if_prompt(effects);
+        let Some(data) = self.on_ungated_reply(reply.generation, data, effects) else {
             return;
-        }
-        // File batches match the picker's open generation and recall
-        // enrichment matches recall's, so both bypass the live-generation
-        // check: local filtering and stepping never drop them.
-        let data = match data {
-            QueryData::Files {
-                entries,
-                done,
-                truncated,
-            } => {
-                self.on_files_reply(reply.generation, entries, done, truncated, effects);
-                return;
-            }
-            QueryData::History(entries) if self.is_recall_open() => {
-                self.on_recall_reply(reply.generation, entries, effects);
-                return;
-            }
-            other => other,
         };
         if reply.generation != self.generation || self.session.mode() != Mode::Prompt {
             return;
@@ -108,7 +88,48 @@ impl Deck {
             QueryData::PackageCandidates { items, truncated } => {
                 self.on_package_candidates(items, truncated, effects);
             }
-            QueryData::GitStatus(_) | QueryData::Files { .. } => {}
+            QueryData::GitStatus(_)
+            | QueryData::Files { .. }
+            | QueryData::CommandResolved { .. } => {}
+        }
+    }
+
+    /// Handles replies that are not bound to the typing generation; returns
+    /// every other reply for the generation-checked dispatch.
+    fn on_ungated_reply(
+        &mut self,
+        generation: Generation,
+        data: QueryData,
+        effects: &mut Vec<Effect>,
+    ) -> Option<QueryData> {
+        match data {
+            QueryData::GitStatus(info) => {
+                self.git = info;
+                self.redraw_if_prompt(effects);
+                None
+            }
+            // Whether a command is installed does not depend on what was typed
+            // since the question; the epoch check lives in the handler.
+            QueryData::CommandResolved { name, path } => {
+                self.on_command_resolved(generation, name, path.is_some(), effects);
+                None
+            }
+            // File batches match the picker's open generation and recall
+            // enrichment matches recall's, so both bypass the live-generation
+            // check: local filtering and stepping never drop them.
+            QueryData::Files {
+                entries,
+                done,
+                truncated,
+            } => {
+                self.on_files_reply(generation, entries, done, truncated, effects);
+                None
+            }
+            QueryData::History(entries) if self.is_recall_open() => {
+                self.on_recall_reply(generation, entries, effects);
+                None
+            }
+            other => Some(other),
         }
     }
 
@@ -144,10 +165,10 @@ impl Deck {
             .filter(|(asked, _)| *asked == generation)
             .map(|(_, key)| key.clone());
         let entry = key.zip(data);
-        if source == SourceId::CommandKnowledge {
-            self.knowledge_info = entry;
-        } else {
-            self.carapace_info = entry;
+        match source {
+            SourceId::CommandKnowledge => self.knowledge_info = entry,
+            SourceId::Discovery => self.discovery_info = entry,
+            _ => self.carapace_info = entry,
         }
         self.redraw(effects);
     }

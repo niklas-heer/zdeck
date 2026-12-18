@@ -326,6 +326,16 @@ fn check_widget(path: &Path) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // The help probe helper sandboxes itself and executes another binary, so
+    // it must run before any thread, config read, or terminal change.
+    let mut raw_args = std::env::args_os().skip(1);
+    if raw_args
+        .next()
+        .is_some_and(|first| first == zdeck_providers::discovery::HELP_PROBE_ARG)
+    {
+        let probe_args: Vec<OsString> = raw_args.collect();
+        return zdeck_providers::discovery::run_probe_helper(&probe_args);
+    }
     let parsed = text_args(std::env::args_os().skip(1))
         .and_then(|args| parse_args(&args).map(|command| (command, args.is_empty())));
     match parsed {

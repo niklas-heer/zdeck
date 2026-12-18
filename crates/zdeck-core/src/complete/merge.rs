@@ -22,24 +22,27 @@ pub type GroupHasher = BuildHasherDefault<DefaultHasher>;
 /// Rank of a provider as a metadata source (lower is richer).
 ///
 /// Carapace ships curated specs with the best descriptions, so it wins
-/// descriptions, display labels, and tags whenever it provides one.
+/// descriptions, display labels, and tags whenever it provides one. Discovery
+/// read the command's own `--help`, which describes it better than shell
+/// completion functions written by third parties.
 #[inline]
 const fn metadata_rank(source: SourceId) -> u8 {
     match source {
         SourceId::Plugin => 0,
         SourceId::Packages => 1,
         SourceId::Carapace => 2,
-        SourceId::Zsh => 3,
-        SourceId::Builtin => 4,
-        SourceId::Zoxide => 5,
-        SourceId::PathCommands => 6,
-        SourceId::Filesystem => 7,
-        SourceId::Atuin => 8,
-        SourceId::Git => 9,
-        SourceId::Cobra => 10,
-        SourceId::Files => 11,
-        SourceId::XRay => 12,
-        SourceId::CommandKnowledge => 13,
+        SourceId::Discovery => 3,
+        SourceId::Zsh => 4,
+        SourceId::Builtin => 5,
+        SourceId::Zoxide => 6,
+        SourceId::PathCommands => 7,
+        SourceId::Filesystem => 8,
+        SourceId::Atuin => 9,
+        SourceId::Git => 10,
+        SourceId::Cobra => 11,
+        SourceId::Files => 12,
+        SourceId::XRay => 13,
+        SourceId::CommandKnowledge => 14,
     }
 }
 

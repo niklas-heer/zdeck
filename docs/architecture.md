@@ -18,7 +18,7 @@ The workspace has eight crates. The `zdeck-core` crate uses no other workspace c
 | `zdeck-shell` | Shell bootstrap: picks Zsh or Bash, writes the Zsh `ZDOTDIR` shim or the Bash `--rcfile` shim, creates the private runtime directory and FIFOs, encodes the request and response frames, and indexes `$PATH` for Bash. | `zdeck-core` |
 | `zdeck-pty` | OS primitives: spawns Zsh or Bash on a PTY, sets raw mode with an RAII guard, opens FIFOs, and handles signals. | `zdeck-core` |
 | `zdeck-tui` | Rendering: a Ratatui backend that writes bytes to any `Write`, an inline presenter, widgets, and color themes. | `zdeck-core` |
-| `zdeck-providers` | Bounded worker pool with cancellation, Morrow `v1.2.0` plugin runtime (built-ins, user, and trust-gated repo plugins), local command knowledge (`whatis`/man, local `tldr`, live `$PATH` provenance), X-Ray glob preview, and adapters for Carapace, Cobra, Atuin, Zoxide, Git, and the file system. | `zdeck-core` |
+| `zdeck-providers` | Bounded worker pool with cancellation, Morrow `v1.2.0` plugin runtime (built-ins, user, and trust-gated repo plugins), local command knowledge (`whatis`/man, local `tldr`, live `$PATH` provenance), X-Ray glob preview, sandboxed `--help` discovery for commands without a built-in spec, and adapters for Carapace, Cobra, Atuin, Zoxide, Git, and the file system. | `zdeck-core` |
 | `zdeck-sim` | Deterministic simulation testing (DST) harness. It also uses the `vt100` and `vte` parsers as oracles. | `zdeck-core`, `zdeck-tui` |
 | `zdeck-e2e` | End-to-end test kit. It starts the compiled `zdeck` binary and a real Zsh on an outer PTY. | Nothing in the workspace |
 | `zdeck-cli` | The `zdeck` binary: entrypoint, config file loader, `zdeck doctor`, and the runtime reactor. | All of the above except `zdeck-sim` and `zdeck-e2e` |
@@ -127,6 +127,8 @@ The Bash bridge opens each FIFO when a handler needs it and closes it before the
 ### Command indexing on the host
 
 Bash has no cheap equivalent of Zsh's `${(ko)commands}`. `compgen -c` takes about 100 ms. Instead, the `names` frame from Bash carries `@PATH@` followed by the value of `$PATH`. The host lists those directories in Rust with `scan_path_commands`, which feeds live command validity and command tags.
+
+Neither list sees a command installed after the last prompt. Before the editor marks a command word as unknown, the deck asks the `PathCommands` provider to stat that one name on the live `$PATH` (`QueryKind::ResolveCommand`). A found command joins the known set at once. A missing one is asked about once per names update, so typing never turns into a stream of lookups. Each names update or scan starts a new round. An answer to a question from an earlier round is ignored, because `$PATH` may have changed since, for example after leaving a `direnv` directory.
 
 ## Lifecycle markers
 

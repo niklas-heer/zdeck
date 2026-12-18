@@ -536,7 +536,7 @@ impl Deck {
                     .session
                     .names_stamp_requested
                     .or(Some(self.last_meta.names_stamp));
-                self.names = names;
+                self.install_names(names);
                 self.xray.invalidate_risk();
                 self.maybe_refresh_git(effects);
                 self.flush_deferred_completion(effects);
@@ -554,6 +554,7 @@ impl Deck {
                     self.merge_candidates(items, effects);
                 }
                 self.redraw_if_prompt(effects);
+                self.resolve_unknown_commands(effects);
             }
             ShellFrame::History(entries) => {
                 self.history.seed(entries);
@@ -626,6 +627,7 @@ impl Deck {
                 self.start_completion(false, effects);
                 self.start_info_query(effects);
                 self.start_xray_preview(effects);
+                self.resolve_unknown_commands(effects);
             }
             _ => {}
         }

@@ -244,22 +244,20 @@ impl Deck {
         if self.ghost.suffix_for(&text).is_none() && !text.contains('\n') {
             self.local_ghost();
         }
-        if self.carapace_info.is_some() || self.knowledge_info.is_some() {
+        if self.carapace_info.is_some()
+            || self.knowledge_info.is_some()
+            || self.discovery_info.is_some()
+        {
             let ctx = syntax::cursor_context(&text, self.editor.cursor());
             let current_key = info_key(&ctx);
-            if self
-                .carapace_info
-                .as_ref()
-                .is_some_and(|(key, _)| *key != current_key)
-            {
-                self.carapace_info = None;
-            }
-            if self
-                .knowledge_info
-                .as_ref()
-                .is_some_and(|(key, _)| *key != current_key)
-            {
-                self.knowledge_info = None;
+            for info in [
+                &mut self.carapace_info,
+                &mut self.knowledge_info,
+                &mut self.discovery_info,
+            ] {
+                if info.as_ref().is_some_and(|(key, _)| *key != current_key) {
+                    *info = None;
+                }
             }
         }
         if self.menu.is_open() {
@@ -355,6 +353,7 @@ impl Deck {
         self.reset_package_query();
         self.carapace_info = None;
         self.knowledge_info = None;
+        self.discovery_info = None;
         self.overlay_empty_hint = None;
         self.xray.clear_previews();
     }

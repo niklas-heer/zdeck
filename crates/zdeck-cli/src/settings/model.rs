@@ -95,6 +95,7 @@ impl Section {
             Self::Behavior => &[
                 Field::UpKey,
                 Field::Cobra,
+                Field::Discovery,
                 Field::Duration,
                 Field::LocalHistory,
                 Field::Shell,
@@ -130,6 +131,8 @@ pub enum Field {
     UpKey,
     /// `cobra_complete`.
     Cobra,
+    /// `command_discovery`.
+    Discovery,
     /// `duration_threshold_ms`.
     Duration,
     /// `shell`.
@@ -162,6 +165,7 @@ impl Field {
             Self::MenuRows => "Menu rows",
             Self::UpKey => "Up key",
             Self::Cobra => "Cobra completion",
+            Self::Discovery => "Command discovery",
             Self::Duration => "Duration badge",
             Self::Shell => "Shell",
             Self::BarPosition => "Placement",
@@ -179,7 +183,7 @@ impl Field {
     pub const fn is_toggle(self) -> bool {
         matches!(
             self,
-            Self::Icons | Self::LocalHistory | Self::InfoPanel | Self::BarIcons
+            Self::Icons | Self::LocalHistory | Self::InfoPanel | Self::Discovery | Self::BarIcons
         )
     }
 
@@ -308,6 +312,7 @@ impl ThemeChoice {
 }
 
 /// Every value the settings screen edits.
+#[allow(clippy::struct_excessive_bools)] // Independent on/off settings from the TOML schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Values {
     /// `theme`.
@@ -324,6 +329,8 @@ pub struct Values {
     pub up_key: UpKeySetting,
     /// `cobra_complete`.
     pub cobra: CobraSetting,
+    /// `command_discovery`.
+    pub command_discovery: bool,
     /// `duration_threshold_ms`.
     pub duration_ms: u64,
     /// `shell`: `zsh`, `bash`, `auto`, or an executable path.
@@ -348,6 +355,7 @@ impl Values {
             max_menu_rows: deck.max_menu_rows,
             up_key: config.up_key_setting(),
             cobra: config.cobra_setting(),
+            command_discovery: config.command_discovery_enabled(),
             duration_ms: deck.duration_threshold_ms,
             shell: config
                 .shell
@@ -582,6 +590,7 @@ impl Model {
                 CobraSetting::Allowlist => "Allowlist",
             }
             .to_owned(),
+            Field::Discovery => on_off(self.values.command_discovery),
             Field::Duration => duration_label(self.values.duration_ms),
             Field::Shell => self.values.shell.clone(),
             Field::BarPosition => statusbar::position_label(&self.values.statusbar.position),
@@ -627,6 +636,12 @@ impl Model {
                 CobraSetting::Explicit => "Ask trusted Go CLIs for completions on Tab",
                 CobraSetting::Off => "Never run __complete probes",
                 CobraSetting::Allowlist => "Probe only commands in cobra_allowlist",
+            }
+            .to_owned(),
+            Field::Discovery => if self.values.command_discovery {
+                "Learn options of other CLIs from their sandboxed --help"
+            } else {
+                "Never run commands to read their --help"
             }
             .to_owned(),
             Field::Duration => "Show how long commands took past this time".to_owned(),
@@ -779,6 +794,8 @@ impl Model {
             up_key_mode: (old.up_key != new.up_key).then_some(new.up_key),
             icons: (old.icons != new.icons).then_some(new.icons),
             cobra_complete: (old.cobra != new.cobra).then_some(new.cobra),
+            command_discovery: (old.command_discovery != new.command_discovery)
+                .then_some(new.command_discovery),
             local_history: (old.local_history != new.local_history).then_some(new.local_history),
             show_info_panel: (old.show_info_panel != new.show_info_panel)
                 .then_some(new.show_info_panel),
@@ -882,6 +899,7 @@ impl Model {
                     self.allowlist_available || self.saved.cobra == CobraSetting::Allowlist;
                 values.cobra = step_cobra(values.cobra, allowlist, forward);
             }
+            Field::Discovery => values.command_discovery = !values.command_discovery,
             Field::Duration => values.duration_ms = step_duration(values.duration_ms, forward),
             Field::Shell => values.shell = step_name(&self.shells, &values.shell, forward),
             Field::BarPosition => {
@@ -1297,6 +1315,14 @@ mod tests {
             CobraSetting::Explicit,
             "no allowlist configured, so it is skipped"
         );
+        press(&mut model, KeyCode::Down);
+        assert!(model.values().command_discovery, "on by default");
+        press(&mut model, KeyCode::Right);
+        assert!(!model.values().command_discovery);
+        assert_eq!(model.value_label(Field::Discovery), "Off");
+        assert_eq!(model.patch().command_discovery, Some(false));
+        press(&mut model, KeyCode::Right);
+        assert!(model.values().command_discovery);
         press(&mut model, KeyCode::Down);
         press(&mut model, KeyCode::Right);
         assert_eq!(model.values().duration_ms, 5_000);

@@ -428,6 +428,7 @@ fn doctor_reports_the_v0_2_settings() {
         "up_key_mode",
         "icons",
         "cobra_complete",
+        "command_discovery",
         "abbr",
         "config",
         "recommendations",
@@ -437,6 +438,57 @@ fn doctor_reports_the_v0_2_settings() {
             "missing {name} check"
         );
     }
+}
+
+#[test]
+fn command_discovery_is_on_by_default_and_can_be_turned_off() {
+    assert!(FileConfig::default().command_discovery_enabled());
+    let off = FileConfig::from_toml("command_discovery = false").expect("parse");
+    assert_eq!(off.command_discovery, Some(false));
+    assert!(!off.command_discovery_enabled());
+    assert!(!off.to_deck_config(false).command_discovery);
+    assert!(
+        FileConfig::default()
+            .to_deck_config(false)
+            .command_discovery
+    );
+    assert!(FileConfig::from_toml("command_discovery = \"yes\"").is_err());
+}
+
+#[test]
+fn doctor_reports_command_discovery_sandbox_and_cache() {
+    use zdeck_providers::discovery::SandboxStatus;
+    let cache = Path::new("/home/me/.cache/zdeck");
+    let on =
+        doctor::command_discovery_check(true, &SandboxStatus::Landlock { abi: 4 }, Some(cache));
+    assert_eq!(on.status, Status::Ok);
+    assert_eq!(
+        on.detail,
+        "on; sandbox Landlock ABI 4 + seccomp; cache /home/me/.cache/zdeck/help-v1"
+    );
+    let mac = doctor::command_discovery_check(true, &SandboxStatus::SandboxExec, None);
+    assert_eq!(mac.status, Status::Ok);
+    assert_eq!(mac.detail, "on; sandbox sandbox-exec; cache memory only");
+    // Landlock alone is not enough: without seccomp, sockets stay open.
+    let unsandboxed = doctor::command_discovery_check(
+        true,
+        &SandboxStatus::Unavailable("Landlock ABI 4 without seccomp: EINVAL".to_owned()),
+        Some(cache),
+    );
+    assert_eq!(unsandboxed.status, Status::Warn);
+    assert_eq!(
+        unsandboxed.detail,
+        "on; sandbox unavailable (Landlock ABI 4 without seccomp: EINVAL), \
+         so --help probes are refused; set command_discovery = false to hide this"
+    );
+    assert!(unsandboxed.detail.contains("command_discovery = false"));
+    let off = doctor::command_discovery_check(
+        false,
+        &SandboxStatus::Unavailable("no Landlock".to_owned()),
+        None,
+    );
+    assert_eq!(off.status, Status::Ok);
+    assert!(off.detail.starts_with("off"), "{}", off.detail);
 }
 
 #[test]

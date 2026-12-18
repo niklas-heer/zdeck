@@ -60,6 +60,18 @@ pub fn trusted_child_path(snapshot: &PathSnapshot, cwd: Option<&Path>) -> OsStri
     child_path_in(snapshot.dirs(), &workspace, uid)
 }
 
+/// Whether `candidate`, found in the `$PATH` entry `dir`, passes every check
+/// [`resolve_trusted_tool`] applies, for a query about `cwd`.
+///
+/// Unlike [`resolve_trusted_tool`] this judges one given match, so a caller
+/// can refuse the executable the shell would really run instead of falling
+/// through to a later, different one.
+pub(crate) fn is_trusted_candidate(dir: &Path, candidate: &Path, cwd: Option<&Path>) -> bool {
+    let workspace = Workspace::around(cwd, home_dir().as_deref());
+    let uid = rustix::process::geteuid().as_raw();
+    is_trusted(dir, candidate, &workspace, uid)
+}
+
 fn home_dir() -> Option<PathBuf> {
     env::var_os("HOME")
         .map(PathBuf::from)

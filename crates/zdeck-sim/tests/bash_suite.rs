@@ -711,6 +711,13 @@ impl Providers {
                     truncated: false,
                 },
             )],
+            QueryKind::ResolveCommand { name } => vec![(
+                Micros(0),
+                QueryData::CommandResolved {
+                    name: name.clone(),
+                    path: None,
+                },
+            )],
         };
         let generation = request.generation;
         let source = request.source;

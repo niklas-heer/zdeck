@@ -187,6 +187,9 @@ pub struct FileConfig {
     pub xray_preview: Option<bool>,
     /// Enable local command knowledge (`whatis`/man, local `tldr`, binary provenance; default `true`).
     pub command_knowledge: Option<bool>,
+    /// Learn subcommands and flags of installed commands without a built-in spec
+    /// from their sandboxed `--help` output (default `true`).
+    pub command_discovery: Option<bool>,
     /// Sandboxed Morrow completer plugin settings (`[plugins]`).
     pub plugins: PluginsSetting,
     /// Extra keys for picker shortcuts (`[keys]`), such as `history = "F5"` or
@@ -525,6 +528,12 @@ impl FileConfig {
         self.up_key_mode.unwrap_or_default()
     }
 
+    /// Returns whether `--help` command discovery is on (default `true`).
+    #[must_use]
+    pub fn command_discovery_enabled(&self) -> bool {
+        self.command_discovery.unwrap_or(true)
+    }
+
     /// Returns the effective `cobra_complete` setting.
     ///
     /// Left unset, a non-empty `cobra_allowlist` selects `allowlist`; otherwise `explicit`.
@@ -721,6 +730,9 @@ impl FileConfig {
         }
         if let Some(command_knowledge) = self.command_knowledge {
             target.command_knowledge = command_knowledge;
+        }
+        if let Some(command_discovery) = self.command_discovery {
+            target.command_discovery = command_discovery;
         }
         if !self.keys.is_empty() {
             target.key_aliases = self.key_aliases().0;

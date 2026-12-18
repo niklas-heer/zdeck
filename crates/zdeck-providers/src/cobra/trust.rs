@@ -167,7 +167,7 @@ pub fn check_command_words(context: &CursorContext) -> Result<&str, Refusal> {
 }
 
 /// Whether `word` reaches the program exactly as typed.
-fn is_literal_word(word: &str) -> bool {
+pub(crate) fn is_literal_word(word: &str) -> bool {
     !word
         .chars()
         .any(|c| UNSAFE_WORD_CHARS.contains(&c) || c.is_control())

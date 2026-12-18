@@ -448,6 +448,7 @@ mod oracle {
                 SourceId::Plugin,
                 SourceId::Packages,
                 SourceId::Carapace,
+                SourceId::Discovery,
                 SourceId::Zsh,
                 SourceId::Builtin,
                 SourceId::Filesystem,
@@ -485,17 +486,18 @@ mod oracle {
             SourceId::Plugin => 0,
             SourceId::Packages => 1,
             SourceId::Carapace => 2,
-            SourceId::Zsh => 3,
-            SourceId::Builtin => 4,
-            SourceId::Zoxide => 5,
-            SourceId::PathCommands => 6,
-            SourceId::Filesystem => 7,
-            SourceId::Atuin => 8,
-            SourceId::Git => 9,
-            SourceId::Cobra => 10,
-            SourceId::Files => 11,
-            SourceId::XRay => 12,
-            SourceId::CommandKnowledge => 13,
+            SourceId::Discovery => 3,
+            SourceId::Zsh => 4,
+            SourceId::Builtin => 5,
+            SourceId::Zoxide => 6,
+            SourceId::PathCommands => 7,
+            SourceId::Filesystem => 8,
+            SourceId::Atuin => 9,
+            SourceId::Git => 10,
+            SourceId::Cobra => 11,
+            SourceId::Files => 12,
+            SourceId::XRay => 13,
+            SourceId::CommandKnowledge => 14,
         }
     }
 
@@ -880,8 +882,8 @@ fn parity_corpus() -> Vec<Candidate> {
         Subcommand, UserCommand, Value, Variable,
     };
     use SourceId::{
-        Atuin, Builtin, Carapace, Cobra, CommandKnowledge, Files, Filesystem, Git, PathCommands,
-        Plugin, XRay, Zoxide, Zsh,
+        Atuin, Builtin, Carapace, Cobra, CommandKnowledge, Discovery, Files, Filesystem, Git,
+        PathCommands, Plugin, XRay, Zoxide, Zsh,
     };
 
     let mut items = corpus();
@@ -926,6 +928,20 @@ fn parity_corpus() -> Vec<Candidate> {
         candidate("knowledge-doc", Value, CommandKnowledge),
         candidate("files-hit", File, Files),
         candidate("cobra-cmd", Subcommand, Cobra),
+        candidate("discovered-sub", Subcommand, Discovery),
+        // Discovery outranks Zsh for metadata but yields to Carapace.
+        with(candidate("about", Subcommand, Discovery), |c| {
+            c.description = Some("from help".into());
+        }),
+        with(candidate("about", Subcommand, Zsh), |c| {
+            c.description = Some("from zsh".into());
+        }),
+        with(candidate("status", Subcommand, Discovery), |c| {
+            c.description = Some("from help".into());
+        }),
+        with(candidate("status", Subcommand, Carapace), |c| {
+            c.description = Some("from carapace".into());
+        }),
         candidate("atuin-cmd", Command, Atuin),
         candidate("git-branch", Branch, Git),
         candidate("my_func", Function, Builtin),
@@ -1063,6 +1079,7 @@ fn all_display_eq_value_fast_path_matches_reference_oracle_on_1000_candidates() 
         SourceId::Plugin,
         SourceId::Packages,
         SourceId::Zoxide,
+        SourceId::Discovery,
     ];
     // Values repeat every 700 rows, which pairs kinds four apart here:
     // `Command` with `UserCommand` and `Value` with `Package`.

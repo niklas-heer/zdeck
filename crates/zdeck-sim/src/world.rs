@@ -26,9 +26,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use zdeck_core::{
-    Deck, DeckConfig, DrawerView, Effect, Event, FileEntry, Generation, HistoryEntry, Micros, Mode,
-    OverlayKind, PresentOp, ProjectTask, QueryData, QueryError, QueryKind, QueryReply,
-    QueryRequest, Size, SourceId, TerminalModes, TimerId,
+    Candidate, CandidateKind, CommandInfoData, CursorContext, CursorPositionKind, Deck, DeckConfig,
+    DrawerView, Effect, Event, FileEntry, Generation, HistoryEntry, Micros, Mode, OverlayKind,
+    PresentOp, ProjectTask, QueryData, QueryError, QueryKind, QueryReply, QueryRequest, ShellFrame,
+    Size, SourceId, Suffix, TerminalModes, TimerId,
 };
 use zdeck_tui::{Presenter, Theme};
 
@@ -120,6 +121,10 @@ impl TimerQueue {
 /// later keystrokes, closes, and reopens. A `ProjectTasks` scan answers once
 /// with [`FakeProviders::tasks`] after the extra [`FakeProviders::tasks_latency`],
 /// so typing in the task picker usually races ahead of its result.
+///
+/// `ResolveCommand` finds a name when it is in [`FakeProviders::installed`],
+/// and [`SourceId::Discovery`] answers from [`FakeProviders::discovered`]
+/// (`Unavailable` for commands it knows nothing about).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeProviders {
     /// Base reply latency.
@@ -146,6 +151,10 @@ pub struct FakeProviders {
     /// probability `1 / late_reply_one_in`, modelling replies already in
     /// flight when the provider pool cancelled them.
     pub late_reply_one_in: u64,
+    /// Commands a `ResolveCommand` lookup finds on the live `$PATH`.
+    pub installed: BTreeSet<String>,
+    /// What Discovery learned from each command's `--help`, by command name.
+    pub discovered: BTreeMap<String, DiscoveredCommand>,
     scripted: BTreeMap<SourceId, Result<QueryData, QueryError>>,
     started: Vec<QueryRequest>,
     cancelled_before: Generation,
@@ -165,6 +174,8 @@ impl Default for FakeProviders {
             tasks_truncated: false,
             tasks_latency: Micros(0),
             late_reply_one_in: 0,
+            installed: BTreeSet::new(),
+            discovered: BTreeMap::new(),
             scripted: BTreeMap::new(),
             started: Vec::new(),
             cancelled_before: Generation(0),
@@ -217,6 +228,24 @@ impl FakeProviders {
                         truncated: self.tasks_truncated,
                     }),
                 )],
+                (None, QueryKind::ResolveCommand { name }) => vec![(
+                    extra,
+                    Ok(QueryData::CommandResolved {
+                        name: name.clone(),
+                        path: self
+                            .installed
+                            .contains(name)
+                            .then(|| format!("/usr/local/bin/{name}")),
+                    }),
+                )],
+                (None, QueryKind::Complete { context, .. })
+                    if source == SourceId::PathCommands && !self.installed.is_empty() =>
+                {
+                    vec![(extra, Ok(self.path_command_candidates(context)))]
+                }
+                (None, kind) if source == SourceId::Discovery => {
+                    vec![(extra, self.discovery_answer(kind))]
+                }
                 (None, kind) => vec![(extra, Ok(default_data(kind)))],
             };
         self.started.push(request);
@@ -233,6 +262,49 @@ impl FakeProviders {
                 )
             })
             .collect()
+    }
+
+    /// Installed commands extending the command word, like the `PATH` provider.
+    fn path_command_candidates(&self, context: &CursorContext) -> QueryData {
+        if !matches!(
+            context.position_kind,
+            CursorPositionKind::CommandPosition | CursorPositionKind::Empty
+        ) {
+            return QueryData::Candidates(Vec::new());
+        }
+        QueryData::Candidates(
+            self.installed
+                .iter()
+                .filter(|name| name.starts_with(&context.current_word))
+                .map(|name| Candidate {
+                    value: name.clone(),
+                    display: name.clone(),
+                    description: None,
+                    tag: Some(String::from("commands")),
+                    kind: CandidateKind::Command,
+                    source: SourceId::PathCommands,
+                    weight: None,
+                    suffix: Suffix::Space,
+                })
+                .collect(),
+        )
+    }
+
+    /// Answers a Discovery query from [`FakeProviders::discovered`].
+    fn discovery_answer(&self, kind: &QueryKind) -> Result<QueryData, QueryError> {
+        let (command, info) = match kind {
+            QueryKind::Complete { context, .. } => (context.command.as_deref(), false),
+            QueryKind::CommandInfo { command, .. } => (Some(command.as_str()), true),
+            _ => (None, false),
+        };
+        let learned = command
+            .and_then(|name| self.discovered.get(name))
+            .ok_or(QueryError::Unavailable)?;
+        Ok(if info {
+            QueryData::CommandInfo(Some(learned.info.clone()))
+        } else {
+            QueryData::Candidates(learned.candidates.clone())
+        })
     }
 
     fn history_matches(&self, query: &str, limit: usize) -> QueryData {
@@ -275,6 +347,15 @@ impl FakeProviders {
     }
 }
 
+/// What the fake Discovery provider learned about one command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredCommand {
+    /// Subcommand and flag candidates returned for every argument position.
+    pub candidates: Vec<Candidate>,
+    /// Command info returned for `CommandInfo` queries.
+    pub info: CommandInfoData,
+}
+
 const fn default_data(kind: &QueryKind) -> QueryData {
     match kind {
         QueryKind::Complete { .. } => QueryData::Candidates(Vec::new()),
@@ -301,6 +382,10 @@ const fn default_data(kind: &QueryKind) -> QueryData {
             items: Vec::new(),
             truncated: false,
         },
+        QueryKind::ResolveCommand { .. } => QueryData::CommandResolved {
+            name: String::new(),
+            path: None,
+        },
     }
 }
 
@@ -319,6 +404,9 @@ pub struct SimConfig {
     pub dsr_latency: Micros,
     /// Safety bound on scheduler steps per advance (detects livelock).
     pub max_steps_per_advance: usize,
+    /// Extra delay of every `Names` frame (the FIFO stays ordered, so later
+    /// frames wait behind it), modelling a slow symbol-table report.
+    pub names_latency: Micros,
     /// Fake shell behavior.
     pub zsh: FakeZshConfig,
 }
@@ -332,6 +420,7 @@ impl Default for SimConfig {
             auto_answer_dsr: true,
             dsr_latency: Micros::from_millis(1),
             max_steps_per_advance: 100_000,
+            names_latency: Micros(0),
             zsh: FakeZshConfig::default(),
         }
     }
@@ -925,7 +1014,12 @@ impl SimWorld {
                     }
                 }
                 ZshOutput::Frame(frame) => {
-                    self.schedule(Channel::Fifo, Event::Shell(*frame), Micros(0));
+                    let latency = if matches!(*frame, ShellFrame::Names(_)) {
+                        self.config.names_latency
+                    } else {
+                        Micros(0)
+                    };
+                    self.schedule(Channel::Fifo, Event::Shell(*frame), latency);
                 }
                 ZshOutput::Closed { exit_code } => {
                     self.schedule(Channel::Pty, Event::PtyClosed { exit_code }, Micros(0));

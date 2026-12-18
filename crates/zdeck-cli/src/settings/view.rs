@@ -277,6 +277,8 @@ fn value_spans(model: &Model, field: Field, selected: bool, theme: &Theme) -> Ve
         let on = match field {
             Field::Icons => values.icons,
             Field::BarIcons => values.statusbar.icons,
+            Field::LocalHistory => values.local_history,
+            Field::Discovery => values.command_discovery,
             _ => values.show_info_panel,
         };
         let (glyph, role) = if on {

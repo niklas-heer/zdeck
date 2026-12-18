@@ -5,6 +5,7 @@ pub mod atuin;
 pub mod carapace;
 pub mod cobra;
 pub mod diagnostics;
+pub mod discovery;
 pub mod files;
 pub mod fs;
 pub mod git;

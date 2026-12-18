@@ -20,6 +20,7 @@ output_capture_bytes = 131072
 guardrails = true
 xray_preview = true
 command_knowledge = true
+command_discovery = true
 cobra_complete = "off"
 
 [abbr]

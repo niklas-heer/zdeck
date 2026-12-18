@@ -58,6 +58,10 @@ impl Deck {
         let Some(ctx) = self.completion_ctx.as_ref() else {
             return;
         };
+        items.retain(|item| item.source != SourceId::Discovery || discovery_fits(item, ctx));
+        if items.is_empty() {
+            return;
+        }
         match ctx.position_kind {
             CursorPositionKind::CommandPosition => enrich_command_candidates(&mut items),
             CursorPositionKind::FlagName | CursorPositionKind::SubcommandOrArg => {
@@ -235,6 +239,9 @@ impl Deck {
                     explicit,
                 },
             }));
+        }
+        if self.deferred_completion.is_none() {
+            self.push_discovery_completion(&ctx, explicit, effects);
         }
         if explicit {
             self.send_zsh_complete(effects);
@@ -426,11 +433,10 @@ impl Deck {
         let (Some(command), subcommands) = key.clone() else {
             return;
         };
-        let flag = match &ctx.position_kind {
-            CursorPositionKind::FlagValue { flag } => Some(flag.clone()),
-            CursorPositionKind::FlagName => ctx.current_word.split('=').next().map(str::to_owned),
-            _ => None,
-        };
+        let flag = info_flag(ctx);
+        let discovery = (!self.names_pending() && !self.package_query_active)
+            .then(|| self.discovery_info_request(ctx, flag.clone()))
+            .flatten();
         self.info_query = Some((self.generation, key));
         let kind = QueryKind::CommandInfo {
             command,
@@ -443,6 +449,9 @@ impl Deck {
                 source: SourceId::Carapace,
                 kind: kind.clone(),
             }));
+        }
+        if let Some(request) = discovery {
+            effects.push(Effect::StartQuery(request));
         }
         if self.config.command_knowledge {
             effects.push(Effect::StartQuery(QueryRequest {
@@ -503,7 +512,162 @@ impl Deck {
                 },
             }));
         }
+        self.push_discovery_completion(&ctx, explicit, effects);
         self.start_info_query(effects);
+    }
+
+    /// Asks Discovery for the subcommands and flags of the command at `ctx`,
+    /// when it is a plain installed command without a curated spec.
+    ///
+    /// The caller decides whether `$PATH` is settled (no pending `Names`).
+    fn push_discovery_completion(
+        &self,
+        ctx: &CursorContext,
+        explicit: bool,
+        effects: &mut Vec<Effect>,
+    ) {
+        if !matches!(
+            ctx.position_kind,
+            CursorPositionKind::SubcommandOrArg | CursorPositionKind::FlagName
+        ) {
+            return;
+        }
+        let Some(context) = self.discovery_context(ctx) else {
+            return;
+        };
+        effects.push(Effect::StartQuery(QueryRequest {
+            generation: self.generation,
+            source: SourceId::Discovery,
+            kind: QueryKind::Complete {
+                context,
+                cwd: self.last_meta.cwd.clone(),
+                explicit,
+            },
+        }));
+    }
+
+    /// Builds the Discovery `CommandInfo` request for `ctx`, if it applies.
+    fn discovery_info_request(
+        &self,
+        ctx: &CursorContext,
+        flag: Option<String>,
+    ) -> Option<QueryRequest> {
+        let context = self.discovery_context(ctx)?;
+        let (Some(command), subcommands) = info_key(&context) else {
+            return None;
+        };
+        Some(QueryRequest {
+            generation: self.generation,
+            source: SourceId::Discovery,
+            kind: QueryKind::CommandInfo {
+                command,
+                subcommands,
+                flag,
+            },
+        })
+    }
+
+    /// Starts Discovery for the open completion once `name` turned out to be
+    /// installed, so a command found mid-line gains its subcommands at once.
+    pub(super) fn start_discovery_for_learned(&self, name: &str, effects: &mut Vec<Effect>) {
+        if self.session.mode() != crate::proto::Mode::Prompt
+            || self.overlay.is_some()
+            || self.names_pending()
+            || self.package_query_active
+            || self.deferred_completion.is_some()
+        {
+            return;
+        }
+        let Some(ctx) = self.completion_ctx.as_ref() else {
+            return;
+        };
+        if self
+            .discovery_context(ctx)
+            .is_none_or(|context| context.command.as_deref() != Some(name))
+        {
+            return;
+        }
+        self.push_discovery_completion(ctx, false, effects);
+        if self.show_info
+            && self
+                .info_query
+                .as_ref()
+                .is_some_and(|(asked, _)| *asked == self.generation)
+            && let Some(request) = self.discovery_info_request(ctx, info_flag(ctx))
+        {
+            effects.push(Effect::StartQuery(request));
+        }
+    }
+
+    /// The context Discovery sees for `ctx`: the real command first, behind
+    /// precommand wrappers and a simple alias.
+    ///
+    /// `None` unless discovery is enabled, the cursor is past the command word,
+    /// and that command is a plain installed external command without a
+    /// curated built-in spec (those are richer than any `--help` parse).
+    pub(super) fn discovery_context(&self, ctx: &CursorContext) -> Option<CursorContext> {
+        if !self.config.command_discovery {
+            return None;
+        }
+        let start = info::argv::command_start(&ctx.words)?;
+        if start.redirected || start.index >= ctx.word_index {
+            return None;
+        }
+        let typed = ctx.words.get(start.index)?;
+        let expansion = self.alias_expansion(typed);
+        let mut words = expansion.clone().unwrap_or_else(|| vec![typed.clone()]);
+        let command = words.first()?.clone();
+        let names = &self.names;
+        let shadowed = |list: &[String]| list.contains(&command);
+        let alias_ok = expansion.is_some() && command == *typed;
+        if command.contains('/')
+            || names.commands.binary_search(&command).is_err()
+            || shadowed(&names.functions)
+            || shadowed(&names.builtins)
+            || (shadowed(&names.aliases) && !alias_ok)
+            || info::builtin::lookup(&command).is_some()
+        {
+            return None;
+        }
+        let replaced = words.len();
+        words.extend(
+            ctx.words
+                .iter()
+                .skip(start.index.saturating_add(1))
+                .cloned(),
+        );
+        let word_index = ctx
+            .word_index
+            .saturating_sub(start.index)
+            .saturating_sub(1)
+            .saturating_add(replaced);
+        Some(CursorContext {
+            command: Some(command),
+            words,
+            word_index,
+            ..ctx.clone()
+        })
+    }
+
+    /// Words of a simple alias body (`k` → `kubectl`, `gst` → `git status`).
+    ///
+    /// Bodies with quotes, expansions, or operators are left alone: only the
+    /// shell can tell what they run.
+    fn alias_expansion(&self, word: &str) -> Option<Vec<String>> {
+        if !self.names.aliases.iter().any(|alias| alias == word) {
+            return None;
+        }
+        let body = self.names.alias_values.get(word)?;
+        let simple = body.chars().all(|ch| {
+            ch.is_alphanumeric()
+                || ch == ' '
+                || matches!(ch, '-' | '_' | '.' | '=' | ':' | ',' | '+' | '@' | '%')
+        });
+        if !simple {
+            return None;
+        }
+        let words: Vec<String> = body.split_whitespace().map(str::to_owned).collect();
+        (!words.is_empty()).then_some(words)
     }
 
     pub(super) fn accept_selected(&mut self, effects: &mut Vec<Effect>) {
@@ -542,6 +706,18 @@ impl Deck {
             self.redraw(effects);
             return;
         }
+        // A command offered from `PATH` exists, whatever the last scan said.
+        if matches!(
+            ctx.position_kind,
+            CursorPositionKind::CommandPosition | CursorPositionKind::Empty
+        ) && (candidate.source == SourceId::PathCommands
+            || matches!(
+                candidate.kind,
+                CandidateKind::Command | CandidateKind::UserCommand
+            ))
+        {
+            self.learn_command(&candidate.value);
+        }
         let replacement = quote_for_insert(ctx.in_quotes, &candidate.value, candidate.suffix);
         self.editor.replace_span(ctx.replace_span, &replacement);
         self.on_buffer_changed(effects);
@@ -554,6 +730,28 @@ impl Deck {
 /// command line is never inserted.
 fn is_insertable(candidate: &Candidate) -> bool {
     candidate.kind != CandidateKind::Package || complete::is_safe_package_name(&candidate.value)
+}
+
+/// Flag the info panel describes at `ctx`, if the cursor is on one or its value.
+fn info_flag(ctx: &CursorContext) -> Option<String> {
+    match &ctx.position_kind {
+        CursorPositionKind::FlagValue { flag } => Some(flag.clone()),
+        CursorPositionKind::FlagName => ctx.current_word.split('=').next().map(str::to_owned),
+        _ => None,
+    }
+}
+
+/// Whether a Discovery candidate suits the word being completed: flags only
+/// once the word starts with `-`, subcommands only while it does not look
+/// like a flag or a path.
+fn discovery_fits(candidate: &Candidate, ctx: &CursorContext) -> bool {
+    let word = ctx.current_word.as_str();
+    let flag_word = word.starts_with('-');
+    let path_word = word.contains('/') || word.starts_with('.') || word.starts_with('~');
+    match candidate.kind {
+        CandidateKind::Flag => flag_word,
+        _ => !flag_word && !path_word,
+    }
 }
 
 /// Command and subcommands describing the info panel's subject at `ctx`.

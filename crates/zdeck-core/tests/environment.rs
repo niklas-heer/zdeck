@@ -184,17 +184,26 @@ fn external_commands_keep_other_shell_names() {
     let mut h = H::boot();
     h.scanned(&["zz"]);
     let names = h.deck.names();
-    assert_eq!(names.commands, ["zz"]);
+    assert_eq!(
+        names.commands,
+        ["git", "rg", "zz"],
+        "union with the shell's list"
+    );
     assert_eq!(names.aliases, ["rgx"]);
     assert_eq!(names.builtins, ["cd"]);
 
-    // A later shell report still replaces every table.
+    // A later shell report replaces every shell table, but its (possibly
+    // stale) command hash never removes what the scan found.
     h.feed(Event::Shell(ShellFrame::Names(ShellNames {
         commands: vec!["sh".into()],
         ..ShellNames::default()
     })));
-    assert_eq!(h.deck.names().commands, ["sh"]);
+    assert_eq!(h.deck.names().commands, ["sh", "zz"]);
     assert_eq!(h.deck.names().aliases, NO_WORDS);
+
+    // The next scan replaces the previous one.
+    h.scanned(&["yy"]);
+    assert_eq!(h.deck.names().commands, ["sh", "yy"]);
 }
 
 #[test]

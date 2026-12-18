@@ -98,7 +98,7 @@ To find the failed command again, press **`Ctrl-R`** and type `@here @failed`. A
 
 Type any command prefix to see grouped completions tagged by kind (`alias`, `builtin`, `function`, `user command`, and `system`), with optional Nerd Font icons (`icons = true`). Aliases display their expansion (`→ git status -s`), shell builtins carry built-in summaries, installed tools show live one-line descriptions from your OS man-page index (`apropos`/`whatis`, disk-cached in the background), and tools in `$HOME` (`~/.local/bin`, `~/.cargo/bin`) rank ahead of generic system binaries. `zdeck` syncs your shell's live `$PATH` across prompts so binaries added by `mise`, `direnv`, or `nix develop` appear right away.
 
-Commands highlight in real time against your live Zsh aliases, functions, builtins, and `$PATH` commands: valid commands stay highlighted, partial prefixes stay neutral while you type, and typos turn red as soon as they stop matching any known command.
+Commands highlight in real time against your live Zsh aliases, functions, builtins, and `$PATH` commands: valid commands stay highlighted, partial prefixes stay neutral while you type, and typos turn red as soon as they stop matching any known command. Before a name turns red, zdeck checks the current `$PATH` itself, so a tool you installed in another terminal is valid right away, without pressing Enter first.
 
 <p align="center">
   <img src="docs/assets/screenshot-commands.png" alt="zdeck command-position completion showing aliases, builtins, functions, user commands, and system tools with Nerd Font icons and color tags" width="90%">
@@ -109,6 +109,8 @@ Commands highlight in real time against your live Zsh aliases, functions, builti
 Type `tar -t` and look for the example that lists an archive. Change `-t` to `-c` to see how to create one. The panel ranks up to two examples by the subcommand and flags you type or highlight. Press `F1` to show or hide it. Built-in examples work offline.
 
 Completions combine Carapace, live Zsh `compadd`, filesystem paths, Zoxide directories, and safe binary-inspected Cobra `__complete` probing on explicit `Tab` (covering Go CLIs like `kubectl`, `gh`, `helm`, and `docker` without executing untrusted binaries). A side-by-side info panel merges Carapace metadata with local command knowledge: disk-cached `apropos`/`whatis` summaries, local `tldr`/`tealdeer` markdown pages (summaries and examples for commands and subcommands), and resolved binary path, symlink target, or `#!` script doc-comment provenance.
+
+Installed CLIs without a built-in spec, such as `cursor-agent` or your own tools, still get subcommand and flag completions. zdeck runs their `--help` once per version in a sandbox that blocks file writes, sockets and terminal access, then caches what it learned. See [commands without a built-in spec](docs/completions.md#commands-without-a-built-in-spec).
 
 <p align="center">
   <img src="docs/assets/screenshot-completion.png" alt="zdeck completion menu grouped by command category next to the contextual info panel for git checkout" width="90%">
@@ -419,6 +421,7 @@ theme = "auto"            # "auto", "omarchy", any built-in preset, or a TOML fi
 up_key_mode = "search"    # "search" (History Recall drawer) or "cycle" (inline only)
 icons = true              # true = Nerd Font glyphs, false = portable Unicode
 cobra_complete = "explicit" # "explicit" (Tab only, binary-inspected) or "off"
+command_discovery = true  # learn other CLIs from their sandboxed --help
 show_info_panel = true
 output_capture = true
 guardrails = true

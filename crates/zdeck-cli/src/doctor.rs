@@ -17,6 +17,9 @@ use std::time::Duration;
 use zdeck_core::keymap::key_label;
 use zdeck_core::{DeckConfig, QueryError};
 use zdeck_providers::CancelToken;
+use zdeck_providers::cobra::cache::default_cache_dir;
+use zdeck_providers::discovery::cache::CACHE_SUBDIR;
+use zdeck_providers::discovery::{SandboxStatus, sandbox_status};
 use zdeck_providers::knowledge::CommandKnowledgeIndex;
 use zdeck_providers::plugin::PluginProvider;
 use zdeck_providers::pool::BoundedCommand;
@@ -1171,6 +1174,11 @@ fn config_checks(
         ),
         icons_check(config.icons, icon_res, term_env.term.as_deref()),
         advisory("cobra_complete", Status::Ok, cobra_detail(config)),
+        command_discovery_check(
+            config.command_discovery_enabled(),
+            &sandbox_status(),
+            default_cache_dir().as_deref(),
+        ),
         plugins_check(config),
         advisory("abbr", Status::Ok, abbr_detail(config.abbr.len())),
         keys_check(config),
@@ -1447,6 +1455,48 @@ fn cobra_detail(config: &FileConfig) -> String {
             } else {
                 format!("allowlist ({})", names.join(", "))
             }
+        }
+    }
+}
+
+/// Reports `command_discovery`, the sandbox that guards its `--help` probes and
+/// where their results are cached.
+///
+/// The sandbox reads `Landlock ABI <n> + seccomp` on Linux, where both layers
+/// are required, and `sandbox-exec` on macOS. Discovery that is on while no
+/// sandbox is available warns: every probe is refused, so nothing is learned.
+#[must_use]
+pub fn command_discovery_check(
+    enabled: bool,
+    sandbox: &SandboxStatus,
+    cache_dir: Option<&Path>,
+) -> Check {
+    if !enabled {
+        return advisory(
+            "command_discovery",
+            Status::Ok,
+            "off (no --help probes)".to_owned(),
+        );
+    }
+    match sandbox {
+        SandboxStatus::Unavailable(_) => advisory(
+            "command_discovery",
+            Status::Warn,
+            format!(
+                "on; sandbox {sandbox}, so --help probes are refused; \
+                 set command_discovery = false to hide this"
+            ),
+        ),
+        SandboxStatus::Landlock { .. } | SandboxStatus::SandboxExec => {
+            let cache = cache_dir.map_or_else(
+                || "memory only".to_owned(),
+                |dir| dir.join(CACHE_SUBDIR).display().to_string(),
+            );
+            advisory(
+                "command_discovery",
+                Status::Ok,
+                format!("on; sandbox {sandbox}; cache {cache}"),
+            )
         }
     }
 }

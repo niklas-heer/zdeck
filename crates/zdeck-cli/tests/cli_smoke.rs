@@ -121,6 +121,18 @@ fn help_flags_print_usage() {
 }
 
 #[test]
+fn help_probe_helper_is_hidden_and_refuses_without_a_binary() {
+    let probe = zdeck_providers::discovery::HELP_PROBE_ARG;
+    for flag in ["--help", "help"] {
+        assert!(!stdout(&zdeck(&[flag])).contains(probe), "{flag}");
+    }
+    let output = zdeck(&[probe, "--"]);
+    assert_eq!(output.status.code(), Some(126), "{output:?}");
+    assert!(stdout(&output).is_empty(), "{output:?}");
+    assert!(stderr(&output).contains(probe), "{output:?}");
+}
+
+#[test]
 fn doctor_prints_a_text_report() {
     let output = zdeck(&["doctor"]);
     let text = stdout(&output);
@@ -140,6 +152,10 @@ fn doctor_json_prints_json() {
         "doctor --json output: {text}"
     );
     assert!(trimmed.contains("\"zsh\""), "doctor --json output: {text}");
+    assert!(
+        trimmed.contains("\"command_discovery\""),
+        "doctor --json output: {text}"
+    );
 }
 
 #[test]

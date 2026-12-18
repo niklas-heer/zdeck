@@ -70,7 +70,8 @@ impl PositionBucket {
                 | SourceId::Cobra
                 | SourceId::XRay
                 | SourceId::CommandKnowledge
-                | SourceId::Packages => 15,
+                | SourceId::Packages
+                | SourceId::Discovery => 15,
             },
             Self::Directory => match source {
                 SourceId::Zoxide => 0,
@@ -86,21 +87,26 @@ impl PositionBucket {
                 | SourceId::Cobra
                 | SourceId::XRay
                 | SourceId::CommandKnowledge
-                | SourceId::Packages => 14,
+                | SourceId::Packages
+                | SourceId::Discovery => 14,
             },
+            // Discovery follows Carapace: both describe the command itself, so
+            // its subcommands rank above Zsh's and the filesystem's fallback
+            // file lists for a command without a completion function.
             Self::Arg => match source {
                 SourceId::Plugin => 0,
                 SourceId::Packages => 1,
                 SourceId::Carapace => 2,
-                SourceId::Zsh => 3,
-                SourceId::Builtin => 4,
-                SourceId::Filesystem => 5,
-                SourceId::PathCommands => 6,
-                SourceId::Atuin => 7,
-                SourceId::Zoxide => 8,
-                SourceId::Git => 9,
+                SourceId::Discovery => 3,
+                SourceId::Zsh => 4,
+                SourceId::Builtin => 5,
+                SourceId::Filesystem => 6,
+                SourceId::PathCommands => 7,
+                SourceId::Atuin => 8,
+                SourceId::Zoxide => 9,
+                SourceId::Git => 10,
                 SourceId::Files | SourceId::Cobra | SourceId::XRay | SourceId::CommandKnowledge => {
-                    15
+                    16
                 }
             },
             Self::Redirect => match source {
@@ -117,7 +123,8 @@ impl PositionBucket {
                 | SourceId::Cobra
                 | SourceId::XRay
                 | SourceId::CommandKnowledge
-                | SourceId::Packages => 13,
+                | SourceId::Packages
+                | SourceId::Discovery => 13,
             },
             Self::Variable => match source {
                 SourceId::Zsh => 0,
@@ -133,7 +140,8 @@ impl PositionBucket {
                 | SourceId::Cobra
                 | SourceId::XRay
                 | SourceId::CommandKnowledge
-                | SourceId::Packages => 13,
+                | SourceId::Packages
+                | SourceId::Discovery => 13,
             },
         }
     }
@@ -230,7 +238,7 @@ impl SortKey {
 mod tests {
     use super::*;
 
-    const ALL_SOURCE_VARIANTS: [SourceId; 14] = [
+    const ALL_SOURCE_VARIANTS: [SourceId; 15] = [
         SourceId::Filesystem,
         SourceId::PathCommands,
         SourceId::Carapace,
@@ -245,6 +253,7 @@ mod tests {
         SourceId::XRay,
         SourceId::CommandKnowledge,
         SourceId::Packages,
+        SourceId::Discovery,
     ];
 
     const fn reference_preferred(position: &CursorPositionKind) -> &'static [SourceId] {
@@ -270,6 +279,7 @@ mod tests {
                 SourceId::Plugin,
                 SourceId::Packages,
                 SourceId::Carapace,
+                SourceId::Discovery,
                 SourceId::Zsh,
                 SourceId::Builtin,
                 SourceId::Filesystem,
@@ -338,13 +348,14 @@ mod tests {
             CursorPositionKind::Empty,
         ];
         for position in positions {
-            let packages = reference_preferred(&position)
-                .contains(&SourceId::Packages)
-                .then_some(SourceId::Packages);
+            let preferred = reference_preferred(&position);
+            let extra = [SourceId::Packages, SourceId::Discovery]
+                .into_iter()
+                .filter(|source| preferred.contains(source));
             let mut priorities: Vec<usize> = ALL_SOURCES
                 .iter()
                 .copied()
-                .chain(packages)
+                .chain(extra)
                 .map(|source| source_priority(&position, source))
                 .collect();
             priorities.sort_unstable();

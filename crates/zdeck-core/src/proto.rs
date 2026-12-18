@@ -587,6 +587,9 @@ pub struct ShellNames {
     /// Alias expansion bodies keyed by alias name (for example `"gs" -> "git status"`).
     pub alias_values: BTreeMap<String, String>,
     /// External commands known to Zsh (`${(ko)commands}`), empty until reported.
+    ///
+    /// In [`Deck::names`](crate::Deck::names) this is the sorted union of the
+    /// shell's list, the last host `$PATH` scan, and commands confirmed since.
     pub commands: Vec<String>,
     /// Live `$PATH` reported by the shell, used to keep host command lookups in sync.
     pub path: Option<String>,
@@ -802,6 +805,10 @@ pub enum SourceId {
     CommandKnowledge,
     /// System package catalogs (`pacman`, Homebrew, APT, and similar).
     Packages,
+    /// Subcommands, flags, and summaries learned from an installed command's own
+    /// `--help` output. The host runs the probe once per binary version, only for
+    /// trusted `PATH` binaries, sandboxed, and caches the parsed result.
+    Discovery,
 }
 
 /// Semantic kind of a completion candidate.
@@ -1148,6 +1155,15 @@ pub enum QueryKind {
     },
     /// Search a system package catalog for the package word under the cursor.
     Packages(PackageQuery),
+    /// Check whether `name` is an executable on the shell's live `$PATH` right now.
+    ///
+    /// Answered by [`SourceId::PathCommands`] with [`QueryData::CommandResolved`].
+    /// The deck asks when a command word looks unknown, so a tool installed after
+    /// the last `$PATH` scan stops showing as invalid without waiting for a prompt.
+    ResolveCommand {
+        /// Plain command word (no `/`), exactly as typed.
+        name: String,
+    },
 }
 
 /// Generation-tagged asynchronous provider request.
@@ -1205,6 +1221,13 @@ pub enum QueryData {
         items: Vec<Candidate>,
         /// Whether more packages matched than `items` holds.
         truncated: bool,
+    },
+    /// Answer to [`QueryKind::ResolveCommand`].
+    CommandResolved {
+        /// The command word that was looked up.
+        name: String,
+        /// Absolute path of the executable the live `$PATH` resolves it to, if any.
+        path: Option<String>,
     },
 }
 
@@ -1501,8 +1524,10 @@ pub enum Event {
     OutputEditor(String),
     /// External command names from a fresh `$PATH` scan, in any order.
     ///
-    /// Replaces [`ShellNames::commands`]. An empty list means the scan found
-    /// nothing usable and leaves the known commands untouched.
+    /// Replaces the previous scan. [`ShellNames::commands`] becomes the union
+    /// of this scan and the shell's own list, so a stale shell hash table never
+    /// hides a scanned command. An empty list means the scan found nothing
+    /// usable and leaves the known commands untouched.
     ExternalCommands(Vec<String>),
 }
 
@@ -2155,6 +2180,9 @@ pub struct DeckConfig {
     pub xray_preview: bool,
     /// Whether local command knowledge (`whatis`/man, local `tldr`, path provenance) is enabled.
     pub command_knowledge: bool,
+    /// Whether subcommands, flags, and summaries learned from an installed
+    /// command's own `--help` ([`SourceId::Discovery`]) are requested.
+    pub command_discovery: bool,
     /// Validated user aliases for picker shortcuts (`[keys]`). They only add
     /// keys the built-in keymap leaves unbound.
     pub key_aliases: crate::keymap::KeyAliases,
@@ -2210,6 +2238,7 @@ impl Default for DeckConfig {
             guardrails: true,
             xray_preview: true,
             command_knowledge: true,
+            command_discovery: true,
             key_aliases: crate::keymap::KeyAliases::default(),
             low_distraction: false,
         }

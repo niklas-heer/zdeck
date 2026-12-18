@@ -481,6 +481,7 @@ output_capture_bytes = 65536
 guardrails = true
 xray_preview = true
 command_knowledge = true
+command_discovery = true
 
 [statusbar]
 position = "top"

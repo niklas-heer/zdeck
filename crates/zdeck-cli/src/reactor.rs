@@ -34,6 +34,7 @@ use zdeck_providers::CancelToken;
 use zdeck_providers::atuin::AtuinProvider;
 use zdeck_providers::carapace::CarapaceProvider;
 use zdeck_providers::cobra::{CobraConfig, CobraProvider};
+use zdeck_providers::discovery::{DiscoveryConfig, DiscoveryProvider, ProbeLauncher};
 use zdeck_providers::files::FileWalkProvider;
 use zdeck_providers::fs::{FilesystemProvider, PathCommandsProvider, PathDirectoryScanner};
 use zdeck_providers::git::GitProvider;
@@ -64,7 +65,16 @@ use crate::statusbar;
 use crate::theme_watch::{self, LiveTheme, ReloadSource, ThemeReloader};
 
 /// Number of provider worker threads.
-const PROVIDER_WORKERS: usize = 4;
+///
+/// Discovery queries wait for a cold `--help` probe, up to
+/// [`zdeck_providers::discovery::PROBE_TIMEOUT`] plus
+/// [`zdeck_providers::discovery::QUERY_WAIT_MARGIN`]. The deck sends
+/// Discovery one `Complete` and one `CommandInfo` per typing generation, both
+/// waiting for the same probe, so two workers may be busy. The other four keep
+/// Git, the filesystem, and the other fast providers as responsive as before
+/// discovery existed. Probes run on their own threads, and a query cancelled
+/// by the next keystroke stops waiting, so stale waits do not pile up.
+const PROVIDER_WORKERS: usize = 6;
 
 /// Read buffer size for the stdin, PTY, and FIFO reader threads.
 const READ_CHUNK: usize = 8192;
@@ -543,9 +553,80 @@ fn build_provider_pool(
         ..CobraConfig::default()
     });
     pool.register(Arc::new(cobra.with_shared_path(shared_path.clone())));
+    pool.register(Arc::new(
+        DiscoveryProvider::new(discovery_config(deck_config.command_discovery))
+            .with_shared_path(shared_path.clone()),
+    ));
     pool.register(Arc::new(XRayProvider::new()));
     pool.register(Arc::new(plugin_provider));
     (pool, knowledge)
+}
+
+/// Settings for `--help` discovery: probes run through this binary's sandbox
+/// helper and are cached under the zdeck cache directory.
+///
+/// Discovery stays off when no trustworthy helper executable is found,
+/// because probes are never started without the sandbox.
+fn discovery_config(enabled: bool) -> DiscoveryConfig {
+    let cache_dir = zdeck_providers::cobra::cache::default_cache_dir();
+    match probe_helper() {
+        Some(helper) => DiscoveryConfig {
+            enabled,
+            cache_dir,
+            launcher: ProbeLauncher::Sandboxed { helper },
+            ..DiscoveryConfig::default()
+        },
+        None => DiscoveryConfig {
+            enabled: false,
+            cache_dir,
+            ..DiscoveryConfig::default()
+        },
+    }
+}
+
+/// The executable that sandboxes every help probe: the running `zdeck` image.
+///
+/// Every probe executes this path, so it must keep naming this binary. On
+/// Linux, `/proc/self/exe` does: nobody can retarget it, and it still runs
+/// after a package upgrade replaced or removed the file. Elsewhere the stable
+/// `$PATH` link (Homebrew deletes `Cellar/zdeck/<version>` on upgrade) or the
+/// executable itself is used, but only if it passes the trust checks probed
+/// commands pass and still resolves to the running executable.
+fn probe_helper() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let image = Path::new("/proc/self/exe");
+        if image.exists() {
+            return Some(image.to_path_buf());
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let stable = crate::daily::resolve_stable_bin(&exe, std::env::var_os("PATH").as_deref());
+    [stable, exe.clone()]
+        .into_iter()
+        .find(|candidate| is_trusted_helper(candidate, &exe))
+}
+
+/// Whether `candidate` is the running executable `exe`, in a directory and
+/// file owned by root or the user and writable by nobody else.
+///
+/// The workspace check sees the temporary directory, where other users may
+/// plant files, so a helper inside it is refused too.
+fn is_trusted_helper(candidate: &Path, exe: &Path) -> bool {
+    let (Some(dir), Some(name), Ok(running)) = (
+        candidate.parent(),
+        candidate.file_name().and_then(|name| name.to_str()),
+        exe.canonicalize(),
+    ) else {
+        return false;
+    };
+    zdeck_providers::cobra::trust::resolve_trusted_in(
+        name,
+        &[dir.to_path_buf()],
+        &std::env::temp_dir(),
+        zdeck_providers::cobra::trust::current_uid(),
+    )
+    .is_ok_and(|trusted| trusted.path == running)
 }
 
 /// Starts the background theme watcher, if this platform has one.
@@ -1791,6 +1872,44 @@ mod tests {
     use zdeck_shell::codec::{decode_request, encode_frame};
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn probe_helper_is_the_running_image() {
+        let helper = probe_helper().expect("a helper on a normal host");
+        assert_eq!(
+            helper.canonicalize().ok(),
+            std::env::current_exe()
+                .and_then(|exe| exe.canonicalize())
+                .ok()
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(helper, Path::new("/proc/self/exe"));
+    }
+
+    #[test]
+    fn helper_link_is_trusted_only_outside_world_writable_directories() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let exe = std::env::current_exe().expect("test executable");
+        // Next to the test binary, outside the temporary directory, so only
+        // the directory mode decides.
+        let base = tempfile::tempdir_in(exe.parent().expect("exe dir")).expect("tempdir");
+        let link_in = |name: &str, mode: u32| {
+            let dir = base.path().join(name);
+            std::fs::create_dir(&dir).expect("dir");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            let link = dir.join("zdeck");
+            symlink(&exe, &link).expect("symlink");
+            link
+        };
+        assert!(is_trusted_helper(&link_in("private", 0o755), &exe));
+        assert!(!is_trusted_helper(&link_in("open", 0o777), &exe));
+    }
+
+    #[test]
+    fn helper_that_is_another_binary_is_refused() {
+        let exe = std::env::current_exe().expect("test executable");
+        assert!(!is_trusted_helper(Path::new("/bin/sh"), &exe));
+    }
 
     #[test]
     fn hex_encode_is_lowercase_and_padded() {

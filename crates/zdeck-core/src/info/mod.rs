@@ -69,8 +69,22 @@ pub fn build_info_view(
                 .map(str::to_owned)
         })?;
 
-    let summary = provider
-        .and_then(|info| non_empty(&info.summary))
+    // Provider metadata describes the typed command, not the subcommand the
+    // menu highlights, so the highlighted subcommand's own description wins:
+    // its built-in spec when known, otherwise the candidate's description.
+    let highlighted_subcommand = selected.filter(|cand| {
+        cand.kind == CandidateKind::Subcommand
+            && ctx.position_kind == CursorPositionKind::SubcommandOrArg
+    });
+    let subcommand_desc = highlighted_subcommand.and_then(|cand| {
+        deepest
+            .filter(|spec| chain.len() > 1 && spec.name == cand.value)
+            .map(|spec| spec.summary)
+            .and_then(non_empty)
+            .or(selected_desc)
+    });
+    let summary = subcommand_desc
+        .or_else(|| provider.and_then(|info| non_empty(&info.summary)))
         .or_else(|| deepest.map(|spec| spec.summary))
         .or(selected_desc)
         .unwrap_or_default()

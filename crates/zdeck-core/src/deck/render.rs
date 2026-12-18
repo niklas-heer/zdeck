@@ -241,7 +241,14 @@ impl Deck {
                 .selected_candidate()
                 .map(|ranked: &RankedCandidate| &ranked.candidate);
             let merged = self.merged_info_data();
-            self.with_xray(info::build_info_view(&ctx, selected, merged.as_ref()))
+            let mut view = info::build_info_view(&ctx, selected, merged.as_ref());
+            if let Some(view) = view.as_mut()
+                && view.expected_arg.is_none()
+                && ctx.position_kind == crate::proto::CursorPositionKind::SubcommandOrArg
+            {
+                view.expected_arg = self.learned_subcommands_hint();
+            }
+            self.with_xray(view)
         } else {
             None
         };
@@ -255,45 +262,70 @@ impl Deck {
         }
     }
 
-    /// Merges live Carapace metadata (authoritative for subcommands and flags)
-    /// with local command knowledge (top-level summary, `tldr` examples, and
-    /// path provenance).
+    /// Tells how many subcommands the command's own `--help` listed, while
+    /// the menu offers them, so they are easy to discover.
+    fn learned_subcommands_hint(&self) -> Option<String> {
+        if !self.menu.is_open() {
+            return None;
+        }
+        let count = self
+            .menu
+            .items()
+            .iter()
+            .filter(|row| {
+                row.candidate.source == crate::proto::SourceId::Discovery
+                    && row.candidate.kind == crate::proto::CandidateKind::Subcommand
+            })
+            .count();
+        match count {
+            0 => None,
+            1 => Some("1 subcommand".to_owned()),
+            _ => Some(format!("{count} subcommands")),
+        }
+    }
+
+    /// Merges live Carapace metadata (authoritative for subcommands and flags),
+    /// what the command's own `--help` taught Discovery, and local command
+    /// knowledge (top-level summary, `tldr` examples, and path provenance).
+    ///
+    /// Each text field comes from the first source that has it, in that order;
+    /// examples from every source are ranked together.
     pub(super) fn merged_info_data(&self) -> Option<CommandInfoData> {
-        let primary = self.carapace_info.as_ref().map(|(_, data)| data);
-        let fallback = self.knowledge_info.as_ref().map(|(_, data)| data);
-        match (primary, fallback) {
-            (None, None) => None,
-            (Some(data), None) | (None, Some(data)) => Some(data.clone()),
-            (Some(carapace), Some(knowledge)) => Some(CommandInfoData {
-                synopsis: if carapace.synopsis.is_empty() {
-                    knowledge.synopsis.clone()
-                } else {
-                    carapace.synopsis.clone()
-                },
-                summary: if carapace.summary.is_empty() {
-                    knowledge.summary.clone()
-                } else {
-                    carapace.summary.clone()
-                },
-                active_flag: carapace
-                    .active_flag
-                    .clone()
-                    .or_else(|| knowledge.active_flag.clone()),
-                expected_arg: carapace
-                    .expected_arg
-                    .clone()
-                    .or_else(|| knowledge.expected_arg.clone()),
-                // Rank both sources together. A generic example from one
-                // provider must not hide an exact flag match from the other.
-                examples: carapace
-                    .examples
+        let sources: Vec<&CommandInfoData> = [
+            &self.carapace_info,
+            &self.discovery_info,
+            &self.knowledge_info,
+        ]
+        .into_iter()
+        .filter_map(|info| info.as_ref().map(|(_, data)| data))
+        .collect();
+        match sources.as_slice() {
+            [] => None,
+            [only] => Some((*only).clone()),
+            many => Some(CommandInfoData {
+                synopsis: first_text(many, |data| &data.synopsis),
+                summary: first_text(many, |data| &data.summary),
+                active_flag: many.iter().find_map(|data| data.active_flag.clone()),
+                expected_arg: many.iter().find_map(|data| data.expected_arg.clone()),
+                // Rank every source together. A generic example from one
+                // provider must not hide an exact flag match from another.
+                examples: many
                     .iter()
-                    .chain(&knowledge.examples)
-                    .cloned()
+                    .flat_map(|data| data.examples.iter().cloned())
                     .collect(),
             }),
         }
     }
+}
+
+/// The first non-empty text of `field` across `sources`, or an empty string.
+fn first_text(sources: &[&CommandInfoData], field: impl Fn(&CommandInfoData) -> &String) -> String {
+    sources
+        .iter()
+        .map(|data| field(data))
+        .find(|text| !text.is_empty())
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Show the first declared line and make additional steps visible even on a

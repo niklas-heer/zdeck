@@ -218,3 +218,37 @@ pub fn highlight_with_names_at(
 ) -> Vec<HighlightSpan> {
     highlight::highlight_by(input, |word| validity::classify(names, word, Some(cursor)))
 }
+
+/// Returns the command words of `input` that would be flagged as unknown.
+///
+/// Uses the same rules as [`highlight_with_names_at`] (or
+/// [`highlight_with_names`] when `cursor` is `None`): a word the user is still
+/// typing that prefixes a known name is not unknown yet. Each name appears once,
+/// unquoted, in first-seen order.
+///
+/// ```
+/// use zdeck_core::proto::ShellNames;
+/// use zdeck_core::syntax::unknown_commands;
+///
+/// let names = ShellNames {
+///     commands: vec!["git".to_owned()],
+///     ..ShellNames::default()
+/// };
+/// assert_eq!(unknown_commands("agent x | git y | agent", None, &names), ["agent"]);
+/// assert!(unknown_commands("gi", Some(2), &names).is_empty());
+/// ```
+#[must_use]
+pub fn unknown_commands(input: &str, cursor: Option<usize>, names: &ShellNames) -> Vec<String> {
+    let found = std::cell::RefCell::new(Vec::<String>::new());
+    highlight::highlight_by(input, |word| {
+        let role = validity::classify(names, word, cursor);
+        if role == crate::proto::Role::SyntaxCommandInvalid {
+            let mut found = found.borrow_mut();
+            if !found.iter().any(|name| name == word.name) {
+                found.push(word.name.to_owned());
+            }
+        }
+        role
+    });
+    found.into_inner()
+}

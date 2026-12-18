@@ -72,6 +72,7 @@ Pass `--config <path>` to load a different file for one session.
 | `guardrails` | boolean | `true` | `true` or `false` | Show advisory X-Ray warnings for prompt commands and project tasks. Warnings never block Enter. |
 | `xray_preview` | boolean | `true` | `true` or `false` | Show declared task commands, approximate glob matches and shell variable status (`set` / `empty` / `unset`). Turn off `guardrails` separately to hide warnings. |
 | `command_knowledge` | boolean | `true` | `true` or `false` | Enrich command completions and the info panel from disk-cached `apropos`/`whatis` summaries, local `tldr`/`tealdeer` pages, and binary path/script provenance (never executes user binaries). |
+| `command_discovery` | boolean | `true` | `true` or `false` | Learn subcommands, flags and usage of installed commands without a built-in spec by running their `--help` once per version in a sandbox. See [Commands without a built-in spec](completions.md#commands-without-a-built-in-spec). |
 | `max_menu_rows` | integer | `8` | `1` to `30` | Maximum visible completion, recall, or overlay rows. |
 | `max_editor_lines` | integer | `8` | `1` to `24` | Maximum visible editor lines before vertical scrolling. |
 | `duration_threshold_ms` | integer | `2000` | `0` or greater | Minimum command duration in milliseconds before showing the status bar duration badge. |
@@ -101,6 +102,7 @@ theme = "auto"
 up_key_mode = "search"
 icons = true
 cobra_complete = "explicit"
+command_discovery = true
 show_info_panel = true
 max_menu_rows = 8
 max_editor_lines = 8

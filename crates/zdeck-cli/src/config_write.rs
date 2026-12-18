@@ -48,6 +48,8 @@ pub struct ConfigPatch {
     pub icons: Option<bool>,
     /// New `cobra_complete` value.
     pub cobra_complete: Option<CobraSetting>,
+    /// New `command_discovery` value.
+    pub command_discovery: Option<bool>,
     /// Save completed commands to the local history file.
     pub local_history: Option<bool>,
     /// New `show_info_panel` value.
@@ -186,6 +188,9 @@ pub fn apply_patch(source: &str, patch: &ConfigPatch) -> Result<String, String> 
     }
     if let Some(cobra) = patch.cobra_complete {
         set_value(root, "cobra_complete", Value::from(cobra.as_str()));
+    }
+    if let Some(discovery) = patch.command_discovery {
+        set_value(root, "command_discovery", Value::from(discovery));
     }
     if let Some(save) = patch.local_history {
         set_value(root, "local_history", Value::from(save));
@@ -567,6 +572,7 @@ mod tests {
             up_key_mode: Some(UpKeySetting::Cycle),
             icons: Some(true),
             cobra_complete: Some(CobraSetting::Off),
+            command_discovery: Some(false),
             local_history: Some(true),
             show_info_panel: Some(false),
             max_menu_rows: Some(12),
@@ -588,6 +594,7 @@ mod tests {
         assert_eq!(config.up_key_mode, Some(UpKeySetting::Cycle));
         assert_eq!(config.icons, Some(true));
         assert_eq!(config.cobra_complete, Some(CobraSetting::Off));
+        assert_eq!(config.command_discovery, Some(false));
         assert!(config.local_history);
         assert_eq!(config.show_info_panel, Some(false));
         assert_eq!(config.max_menu_rows, Some(12));

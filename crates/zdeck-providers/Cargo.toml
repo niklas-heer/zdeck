@@ -10,12 +10,17 @@ description = "Bounded worker pool and completion/history/context providers for 
 
 [dependencies]
 morrow.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["event"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
 toml.workspace = true
 zdeck-core.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+libc.workspace = true
+seccompiler.workspace = true
 
 [build-dependencies]
 morrow.workspace = true
