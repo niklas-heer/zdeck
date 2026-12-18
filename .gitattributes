@@ -1,0 +1,2 @@
+# Captured help output, kept byte for byte (some fixtures test CR and escape handling).
+crates/zdeck-core/tests/fixtures/help/*.txt -text -whitespace

@@ -1,0 +1,17 @@
+NNAAMMEE
+       ls - list directory contents
+
+SSYYNNOOPPSSIISS
+       llss [_O_P_T_I_O_N]... [_F_I_L_E]...
+
+DDEESSCCRRIIPPTTIIOONN
+       List  information  about the FILEs (the current directory by default).
+
+       --aa, ----aallll
+              do not ignore entries starting with .
+
+       ----ccoolloorr[=_W_H_E_N]
+              color the output WHEN; more info below
+
+[1mSEE ALSO[0m
+       ]8;;man:dircolors(1)dircolors(1)]8;;

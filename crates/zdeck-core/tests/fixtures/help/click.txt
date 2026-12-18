@@ -1,0 +1,21 @@
+Usage: repo [OPTIONS] COMMAND [ARGS]...
+
+  Repo is a command line tool that showcases how to build complex
+  command line interfaces with Click.
+
+  This tool is supposed to look like a distributed version control
+  system to show how something like this can be structured.
+
+Options:
+  --repo-home REPO_HOME  Changes the repository folder location.
+  --config KEY VALUE     Overrides a config key/value pair.
+  -v, --verbose          Enables verbose mode.
+  --version              Show the version and exit.
+  --help                 Show this message and exit.
+
+Commands:
+  clone    Clones a repository.
+  commit   Commits outstanding changes.
+  copy     Copies one or multiple files to a new location.
+  delete   Deletes a repository.
+  setuser  Sets the user credentials.

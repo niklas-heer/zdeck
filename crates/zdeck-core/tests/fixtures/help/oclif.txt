@@ -1,0 +1,20 @@
+CLI to interact with Heroku
+
+VERSION
+  heroku/8.11.5 linux-x64 node-v20.10.0
+
+USAGE
+  $ heroku [COMMAND]
+
+TOPICS
+  access          manage user access to apps
+  addons          tools and services for developing, extending, and operating your app
+  apps            manage apps on Heroku
+
+COMMANDS
+  access          list who has access to an app
+  addons          lists your add-ons and attachments
+  apps            list your apps
+  autocomplete    display autocomplete installation instructions
+  help            Display help for heroku.
+  login           login with your Heroku credentials

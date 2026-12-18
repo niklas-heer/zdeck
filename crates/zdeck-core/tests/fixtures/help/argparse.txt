@@ -1,0 +1,23 @@
+usage: todo [-h] [-v] [-c PATH] [--color {auto,always,never}] [--dry-run]
+            [files ...] {add,list,ls,done} ...
+
+Track tasks from the command line. Stores data locally.
+
+positional arguments:
+  files                 task files to load
+
+options:
+  -h, --help            show this help message and exit
+  -v, --verbose         increase output verbosity
+  -c, --config PATH     read settings from PATH instead of the default file
+  --color {auto,always,never}
+                        when to use colors
+  --dry-run             show what would change without writing anything
+
+  {add,list,ls,done}
+    add                 add a new task
+    list (ls)           list tasks
+    done                mark a task as finished
+
+Examples:
+  todo add 'buy milk'

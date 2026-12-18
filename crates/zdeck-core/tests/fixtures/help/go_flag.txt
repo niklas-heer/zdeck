@@ -1,0 +1,8 @@
+Usage of greet:
+  -count int
+    	how many times to greet (default 1)
+  -name string
+    	who to greet (default "world")
+  -v	print the version and exit
+  -verbose
+    	log every step

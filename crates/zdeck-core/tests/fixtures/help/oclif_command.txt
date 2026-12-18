@@ -1,0 +1,24 @@
+Create a new app
+
+USAGE
+  $ heroku apps:create [APP] [--addons <value>] [-b <value>] [-n] [-s <value>] [--space <value>]
+
+ARGUMENTS
+  APP  name of app to create
+
+FLAGS
+  -b, --buildpack=<value>  buildpack url to use for this app
+  -n, --no-remote          do not create a git remote
+  -s, --stack=<value>      the stack to create the app on
+      --addons=<value>     comma-delimited list of addons to install
+      --space=<value>      the private space to create the app in
+
+DESCRIPTION
+  Create a new app
+
+ALIASES
+  $ heroku create
+
+EXAMPLES
+  $ heroku apps:create
+  Creating app... done, stunning-velociraptor-1234

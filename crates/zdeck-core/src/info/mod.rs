@@ -12,9 +12,11 @@ pub(crate) mod argv;
 pub mod builtin;
 pub mod complete;
 mod examples;
+pub mod help;
 pub mod spec;
 
 pub use complete::{builtin_candidates, builtin_candidates_with_names};
+pub use help::{HelpFlag, HelpPositional, HelpSpec, HelpSubcommand, parse_help};
 pub use spec::{CommandSpec, FlagSpec};
 
 use argv::{WRAPPERS, command_start};
