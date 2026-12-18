@@ -1147,8 +1147,11 @@ fn names_report_editor_variables_and_stamp_their_changes() {
 }
 
 #[test]
+// `${PWD:A}` is Zsh, not a format argument.
+#[allow(clippy::literal_string_with_formatting_args)]
 fn user_precmd_changes_reach_the_same_prompt() {
     // Works like direnv: the hook edits the environment after a `cd`.
+    // `:A` resolves links: on macOS `$HOME` is below `/var`, `$PWD` below `/private/var`.
     let (mut shell, boot) = Shell::boot(|home| {
         let bin = home.join("proj/bin");
         fs::create_dir_all(&bin).unwrap();
@@ -1156,7 +1159,7 @@ fn user_precmd_changes_reach_the_same_prompt() {
         fs::write(
             home.join(".zshrc"),
             "_envhook() {\n\
-               if [[ $PWD == $HOME/proj && $path[1] != $PWD/bin ]]; then\n\
+               if [[ ${PWD:A} == ${HOME:A}/proj && $path[1] != $PWD/bin ]]; then\n\
                  path=($PWD/bin $path)\n\
                  export EDITOR=proj-editor VIRTUAL_ENV=$PWD/venv\n\
                fi\n\

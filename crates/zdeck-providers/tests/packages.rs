@@ -1158,7 +1158,8 @@ fn other_queries_are_not_answered() {
 #[test]
 fn a_hanging_package_manager_times_out() {
     let mut machine = Machine::new();
-    machine.env.tool_timeout = Duration::from_millis(200);
+    // Long enough for the fake tool to log its start on a busy machine.
+    machine.env.tool_timeout = Duration::from_secs(1);
     machine.tool("pacman", "sleep 30");
     let provider = machine.provider();
     let available = query(M::Pacman, S::Available, "rip");
