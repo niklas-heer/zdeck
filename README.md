@@ -26,9 +26,7 @@
 
 **[Install zdeck](#install-and-quickstart)** and run `zdeck`. zdeck follows your Bash or Zsh login shell. It also works when only one of them is installed.
 
-**[1.1.1 makes the first task search faster](#measured-performance)**. On our 2,000-package test project, `Alt-T` found tasks in 10.68 ms, down from 70.46 ms. Completions, file searches and output capture also take less time.
-
-**New in [1.1](docs/roadmap.md#included-in-11)** · Type `tar -c`, press `Alt-X` and choose a command example. Tab through its arguments, then press Enter to review the command. The same form works for [saved workflows](docs/workflows.md#finding-saved-commands-with-f4) in F4.
+**New in [1.2](docs/roadmap.md#included-in-12)** · Type `brew install rip` or `yay -S studio` and pick a [package](docs/completions.md#package-name-completion) from the list. Tools without a built-in spec, such as `cursor-agent`, now complete their subcommands and flags. zdeck [learns them from `--help`](docs/completions.md#commands-without-a-built-in-spec) in a sandbox. A tool you install while a prompt is open stops showing as unknown before you press Enter.
 
 Already using zdeck? [Upgrade to 1.x](docs/upgrading.md) and check your [Morrow extensions](docs/extension-compatibility.md).
 

@@ -6,6 +6,15 @@ On a fresh machine, you should get a useful prompt, completions, history search 
 
 Optional tools should improve the same experience. For example, `Ctrl-R` should open one history search with the same filters and shortcuts whether or not you use Atuin.
 
+## Included in 1.2
+
+- Complete [package names](completions.md#package-name-completion) offline for Homebrew (including third-party taps), `pacman`, `yay`, `paru`, `omarchy pkg`, APT, DNF, APK, Zypper, Flatpak and Nix profiles.
+- Complete subcommands and flags for [tools without a built-in spec](completions.md#commands-without-a-built-in-spec). zdeck reads their `--help` once per version in a sandbox and caches the result.
+- See a tool you just installed turn valid while you type. zdeck checks the current `$PATH` before it marks a command as unknown.
+- Use tools from Homebrew when a desktop launcher starts zdeck. Completions, the status bar, Starship and your editor all follow the shell's current `$PATH`.
+- Keep [daily startup](daily.md) working after `brew upgrade`. `zdeck doctor` warns about a startup block that points at a removed Homebrew version.
+- Install completions for the `zdeck` command itself with `zdeck completions bash`, `zsh` or `fish`.
+
 ## Included in 1.1.1
 
 - Open `Alt-T` without waiting for the bundled Morrow plugins to compile. Cargo now compiles them when it builds zdeck.
