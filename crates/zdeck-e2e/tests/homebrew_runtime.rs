@@ -107,6 +107,18 @@ fn launcher(shell: Shell) -> SessionBuilder {
         .arg(shell.name())
 }
 
+/// An interactive `shell` started directly by a terminal, without zdeck.
+///
+/// `skip_global_compinit=1` stops Ubuntu's `/etc/zsh/zshrc` from asking about
+/// insecure completion directories on CI runners; zdeck's own shim sets it too.
+fn plain_shell(shell: Shell) -> SessionBuilder {
+    let builder = Session::builder().arg("-i").env("PATH", LAUNCHER_PATH);
+    match shell {
+        Shell::Zsh => builder.file(".zshenv", "skip_global_compinit=1\n"),
+        Shell::Bash => builder,
+    }
+}
+
 /// Spawns `builder` and waits for the first idle prompt.
 fn boot(builder: SessionBuilder) -> Session {
     let session = builder.spawn().unwrap();
@@ -401,10 +413,8 @@ fn daily_startup_survives_a_homebrew_upgrade() {
         assert!(!report.contains("no longer exists"), "{report}");
 
         // A new terminal runs the shell, and its startup block opens zdeck.
-        let mut terminal = Session::builder()
-            .arg("-i")
+        let mut terminal = plain_shell(shell)
             .file(shell.rc(), rc.as_str())
-            .env("PATH", LAUNCHER_PATH)
             .spawn_binary(&shell.path())
             .unwrap();
         terminal.wait_for_prompt(T).unwrap();
@@ -469,13 +479,11 @@ fn a_startup_file_that_runs_zdeck_does_not_start_session_after_session() {
 fn a_plain_shell_whose_startup_file_runs_zdeck_opens_one_session() {
     let zdeck = zdeck_binary().unwrap().display().to_string();
     for shell in Shell::BOTH {
-        let mut s = Session::builder()
-            .arg("-i")
+        let mut s = plain_shell(shell)
             .file(
                 shell.rc(),
                 format!("'{zdeck}' --shell {}\nexit 0\n", shell.name()),
             )
-            .env("PATH", LAUNCHER_PATH)
             .spawn_binary(&shell.path())
             .unwrap();
         // The hosted shell reads the same file, is refused, and then exits.

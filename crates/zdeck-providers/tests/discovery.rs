@@ -21,12 +21,16 @@ use zdeck_core::{
     Candidate, CandidateKind, CommandInfoData, CursorContext, Generation, QueryData, QueryError,
     QueryKind, QueryReply, QueryRequest, SourceId,
 };
+#[cfg(target_os = "linux")]
+use zdeck_providers::discovery::ProbeLauncher;
 use zdeck_providers::discovery::cache::CACHE_SUBDIR;
 use zdeck_providers::discovery::resolve::{self, Refusal};
 use zdeck_providers::discovery::{
     DiscoveryConfig, DiscoveryProvider, HELP_PROBE_ARG, MAX_CONCURRENT_PROBES, MAX_PENDING_PROBES,
-    ProbeLauncher, QUERY_WAIT_MARGIN, SandboxStatus, run_probe_helper, sandbox_status,
+    QUERY_WAIT_MARGIN, run_probe_helper,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use zdeck_providers::discovery::{SandboxStatus, sandbox_status};
 use zdeck_providers::knowledge::shared_path::SharedPath;
 use zdeck_providers::{CancelToken, Provider};
 
@@ -993,6 +997,14 @@ fn sandbox_status_reports_landlock_and_seccomp() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn sandbox_status_reports_sandbox_exec() {
+    let status = sandbox_status();
+    assert_eq!(status, SandboxStatus::SandboxExec, "{status}");
+    assert_eq!(status.to_string(), "sandbox-exec");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn sandboxed_probe_cannot_write_outside_its_directory_use_sockets_or_the_terminal() {
@@ -1061,6 +1073,7 @@ fn sandboxed_probe_cannot_write_outside_its_directory_use_sockets_or_the_termina
 
 /// Python run inside the sandboxed probe: reports whether sockets, `TIOCSTI`,
 /// and `/dev/tty` work, and whether the probe's shell leads its own session.
+#[cfg(target_os = "linux")]
 const SANDBOX_CHECKS: &str = "\
 import errno, fcntl, os, socket, termios
 def name(err):
