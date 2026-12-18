@@ -345,8 +345,10 @@ fn homebrew(prefix: &Path, linked: bool) -> PathBuf {
 #[test]
 fn homebrew_binaries_resolve_to_a_link_that_survives_upgrades() {
     let tmp = tempfile::tempdir().unwrap();
+    // Real prefixes have no symlinked parent; macOS puts temp dirs below `/var -> /private/var`.
+    let root = tmp.path().canonicalize().unwrap();
     for name in ["home/linuxbrew/.linuxbrew", "opt/homebrew", "usr/local"] {
-        let prefix = tmp.path().join(name);
+        let prefix = root.join(name);
         let bin = homebrew(&prefix, true);
         let link = prefix.join("bin/zdeck");
         let keg_bin = bin.parent().unwrap().as_os_str();
@@ -371,12 +373,13 @@ fn homebrew_binaries_resolve_to_a_link_that_survives_upgrades() {
 #[test]
 fn unlinked_homebrew_formula_resolves_to_its_opt_path() {
     let tmp = tempfile::tempdir().unwrap();
-    let bin = homebrew(tmp.path(), false);
+    let root = tmp.path().canonicalize().unwrap();
+    let bin = homebrew(&root, false);
     // Another program's `bin/zdeck` is not a link to this binary.
-    write_bin(&tmp.path().join("bin/zdeck"));
+    write_bin(&root.join("bin/zdeck"));
     assert_eq!(
         daily::resolve_stable_bin(&bin, None),
-        tmp.path().join("opt/zdeck/bin/zdeck")
+        root.join("opt/zdeck/bin/zdeck")
     );
 }
 

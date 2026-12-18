@@ -1037,6 +1037,8 @@ fn symlinked_caches_are_not_read() {
 #[test]
 fn oversized_caches_are_not_read() {
     let machine = Machine::new();
+    // An empty repository list, so the host's own `pacman` never answers.
+    machine.prints("pacman", "");
     let path = "home/.cache/paru/packages.aur";
     // Padding is not a package name, so only its size counts.
     let names = "name-a\n";
