@@ -1172,8 +1172,13 @@ fn names_report_editor_variables_and_stamp_their_changes() {
         assert_eq!(second.editor.as_deref(), Some("nvim"));
         assert_eq!(second.manpath.as_deref(), Some("/opt/other"));
 
-        // The limit counts bytes: 20,000 two-byte characters are too long.
-        shell.run("printf -v EDITOR '%020000d' 0; EDITOR=${EDITOR//0/\u{00fc}}");
+        // The limit counts bytes: 20,480 two-byte characters are too long.
+        // Doubling builds the value quickly; Bash 3.2 replaces `${x//0/ü}`
+        // on 20,000 characters too slowly for the marker timeout.
+        shell.run(
+            "x=\u{00fc}; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do x=$x$x; done; \
+             EDITOR=$x$x$x$x$x; unset x i",
+        );
         let third = names(&mut shell);
         assert_eq!(third.editor, None);
         assert_eq!(third.manpath.as_deref(), Some("/opt/other"));
