@@ -1359,6 +1359,41 @@ fn moving_to_another_word_closes_the_menu() {
 }
 
 #[test]
+fn deleting_the_whole_line_closes_the_menu_until_typing_resumes() {
+    let mut h = H::new();
+    h.boot();
+    h.stdin(b"g");
+    let generation = h.deck.generation();
+    h.feed(Event::Timer(TimerId::COMPLETION_DEBOUNCE));
+    h.reply(
+        SourceId::Carapace,
+        QueryData::Candidates(vec![
+            cand("git", SourceId::Carapace),
+            cand("__internal", SourceId::Carapace),
+        ]),
+    );
+    assert!(h.deck.is_menu_open());
+    h.stdin(b"\x7f");
+    assert_eq!(h.deck.editor_text(), "");
+    assert!(!h.deck.is_menu_open());
+    // Late replies for the deleted word never reopen the menu.
+    h.reply_at(
+        generation,
+        SourceId::Carapace,
+        QueryData::Candidates(vec![cand("git", SourceId::Carapace)]),
+    );
+    assert!(!h.deck.is_menu_open());
+    // Typing again brings the menu back through the usual debounce.
+    h.stdin(b"g");
+    h.feed(Event::Timer(TimerId::COMPLETION_DEBOUNCE));
+    h.reply(
+        SourceId::Carapace,
+        QueryData::Candidates(vec![cand("git", SourceId::Carapace)]),
+    );
+    assert!(h.deck.is_menu_open());
+}
+
+#[test]
 fn tab_on_speculative_menu_still_asks_zsh_once() {
     let mut h = H::new();
     h.boot();

@@ -260,10 +260,13 @@ impl Deck {
                 }
             }
         }
-        if self.menu.is_open() {
+        // An empty line has nothing to complete: refiltering would list every
+        // command name, so the menu closes until something is typed again.
+        if self.menu.is_open() && !text.is_empty() {
             let ctx = syntax::cursor_context(&text, self.editor.cursor());
             self.refilter_menu(ctx);
         } else {
+            self.menu.close();
             self.raw_candidates.clear();
             self.completion_ctx = None;
             self.reset_package_query();
