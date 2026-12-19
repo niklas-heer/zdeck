@@ -724,6 +724,25 @@ fn kind_for(tag: &str, suffix: Suffix) -> CandidateKind {
     }
 }
 
+/// Removes the backslash escapes Zsh adds to a match so it can be inserted.
+///
+/// The value keeps them for insertion; the menu label shows the plain name,
+/// so `\[` reads as `[` and `my\ file` as `my file`.
+fn unescape(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut chars = word.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(next) = chars.next()
+        {
+            out.push(next);
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Builds a candidate from `[word, display, tag, suffix]`, skipping empty words.
 fn candidate([word, display, tag, suffix]: &[Vec<u8>; CANDIDATE_FIELDS]) -> Option<Candidate> {
     if word.is_empty() {
@@ -737,14 +756,14 @@ fn candidate([word, display, tag, suffix]: &[Vec<u8>; CANDIDATE_FIELDS]) -> Opti
             let desc = desc.trim();
             (
                 if label.is_empty() {
-                    value.clone()
+                    unescape(&value)
                 } else {
                     label.to_owned()
                 },
                 (!desc.is_empty()).then(|| desc.to_owned()),
             )
         }
-        None if display.is_empty() => (value.clone(), None),
+        None if display.is_empty() => (unescape(&value), None),
         None => (display, None),
     };
     let tag = utf8(tag);
@@ -966,6 +985,39 @@ mod tests {
         assert_eq!(items[1].description, None);
         assert_eq!(items[2].kind, CandidateKind::Flag);
         assert_eq!(items[2].suffix, Suffix::None);
+    }
+
+    #[test]
+    fn escaped_zsh_matches_show_their_plain_name() {
+        let bytes = encode_raw(
+            "candidates",
+            3,
+            &[
+                "\\[",
+                "",
+                "commands",
+                " ",
+                "my\\ file",
+                "",
+                "files",
+                " ",
+                "a\\",
+                "",
+                "",
+                " ",
+            ],
+        );
+        let (ShellFrame::Candidates { items, .. }, _) = decode_frame(&bytes).unwrap() else {
+            panic!("expected candidates");
+        };
+        let pairs: Vec<_> = items
+            .iter()
+            .map(|item| (item.value.as_str(), item.display.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [("\\[", "["), ("my\\ file", "my file"), ("a\\", "a\\")]
+        );
     }
 
     #[test]
