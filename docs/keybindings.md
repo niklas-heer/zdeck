@@ -78,7 +78,7 @@ An empty line has nothing to complete, so `Tab` shows the commands you ran in th
 | `Ctrl-T` | Open streaming fuzzy file picker overlay. |
 | `Alt-T`, `F3` | Search project tasks by command, description, package or path. |
 | `Alt-H` | [Search recent output](workspace.md) here. Enter opens tokens, Alt-P pins a baseline and Alt-S saves a filtered snapshot. |
-| `Alt-R` | Put the last failed command here back at the prompt. Also works in Output and Problems. |
+| `Alt-R` | When the status bar asks `did you mean …?`, fix the mistyped command name. Otherwise put the last failed command here back at the prompt. Also works in Output and Problems. |
 | `Alt-O`, `Ctrl-O` | Open last-command output token picker overlay (`Alt-o` or `Ctrl-O`, safe on macOS where Option-o types `ø`). |
 | `Alt-P` | Open repository plugin trust review overlay (or inspect plugin notices). |
 | `Alt-C` | Jump to a recent directory and keep the draft. Zoxide can add more results. |

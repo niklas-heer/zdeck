@@ -460,3 +460,32 @@ fn output_editor_updates_the_open_picker_and_the_prepared_command() {
     h.feed(Event::OutputEditor(String::new()));
     assert_eq!(h.deck.config().output_editor, "");
 }
+
+#[test]
+fn a_mistyped_command_offers_a_fix_that_alt_r_applies() {
+    let mut h = H::boot();
+    h.stdin(b"gti status");
+    assert_eq!(h.role_of("gti"), Some(Role::SyntaxCommandInvalid));
+    assert_eq!(
+        h.deck.view().status.shortcut_hint.as_deref(),
+        Some("did you mean git? Alt-R")
+    );
+
+    h.stdin(b"\x1b[D\x1b[D");
+    let cursor = h.deck.editor_cursor();
+    h.stdin(b"\x1br");
+    assert_eq!(h.deck.editor_text(), "git status");
+    assert_eq!(h.deck.editor_cursor(), cursor, "same character");
+    assert_eq!(h.deck.view().status.shortcut_hint, None);
+}
+
+#[test]
+fn no_fix_is_offered_while_a_known_name_is_still_being_typed() {
+    let mut h = H::boot();
+    h.stdin(b"gi");
+    assert_eq!(h.deck.view().status.shortcut_hint, None);
+    h.stdin(CTRL_U);
+    h.stdin(b"qqqqqq x");
+    assert_eq!(h.role_of("qqqqqq"), Some(Role::SyntaxCommandInvalid));
+    assert_eq!(h.deck.view().status.shortcut_hint, None, "nothing close");
+}

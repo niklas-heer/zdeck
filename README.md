@@ -98,7 +98,7 @@ Type any command prefix to see grouped completions tagged by kind (`alias`, `bui
 
 Shell functions whose names start with `_`, such as Zsh completion functions and plugin helpers, stay out of the list. Type `_` first to see them.
 
-Commands highlight in real time against your live Zsh aliases, functions, builtins, and `$PATH` commands: valid commands stay highlighted, partial prefixes stay neutral while you type, and typos turn red as soon as they stop matching any known command. Before a name turns red, zdeck checks the current `$PATH` itself, so a tool you installed in another terminal is valid right away, without pressing Enter first.
+Commands highlight in real time against your live Zsh aliases, functions, builtins, and `$PATH` commands: valid commands stay highlighted, partial prefixes stay neutral while you type, and typos turn red as soon as they stop matching any known command. Before a name turns red, zdeck checks the current `$PATH` itself, so a tool you installed in another terminal is valid right away, without pressing Enter first. When a red name is a likely typo, such as `gti` for `git`, the status bar asks `did you mean git? Alt-R`, and `Alt-R` fixes the name. After a failed run, the first `Alt-R` brings the command back and the second fixes it.
 
 <p align="center">
   <img src="docs/assets/screenshot-commands.png" alt="zdeck command-position completion showing aliases, builtins, functions, user commands, and system tools with Nerd Font icons and color tags" width="90%">
@@ -396,7 +396,7 @@ See [upgrading and removing zdeck](docs/upgrading.md) for archive verification a
 | `Alt-T`, `F3` | Search project tasks and press `Enter` to edit the selected command |
 | `Alt-O`, `Ctrl-O` | Pick from the last output. [Insert, edit, open a URL, change directory or copy](docs/keybindings.md#workspace-actions) |
 | `Alt-H` | Search recent output here. Use `Alt-P` to pin a run or `Alt-S` to save a filtered snapshot |
-| `Alt-R` | Bring this directory’s last eligible failed command back to the prompt for editing |
+| `Alt-R` | Fix a mistyped command name on the line, or bring this directory’s last eligible failed command back to the prompt for editing |
 | `Alt-P` | Open non-modal repository plugin trust review (or view plugin notices) |
 | `Alt-C` | Jump to a recent directory and keep your draft |
 | `Alt-.` | Insert the last argument from recent history (press repeatedly to cycle older commands) |

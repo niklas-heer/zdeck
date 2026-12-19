@@ -44,6 +44,10 @@ const BUDGET_FILES_REFILTER_NS: u64 = 8_000_000;
 /// p95 budget for live command-validity highlighting against 5,000 known
 /// commands (measured p95 about 15 µs).
 const BUDGET_SYNTAX_VALIDITY_NS: u64 = 50_000;
+/// p95 budget for finding a "did you mean" fix for a mistyped command among
+/// 5,000 known commands (measured p95 about 220 µs). The deck caches the
+/// answer per word, so only the first frame after a new typo pays this.
+const BUDGET_COMMAND_FIX_NS: u64 = 2_000_000;
 /// p95 budget for building and ranking recall over 500 history entries plus
 /// `to_view(8)` (measured p95 about 90 µs).
 const BUDGET_RECALL_RANK_NS: u64 = 350_000;
@@ -585,7 +589,8 @@ fn bench_files_refilter(scale: usize) -> Result<BenchRecord, String> {
     Ok(record)
 }
 
-fn bench_syntax_validity(scale: usize) -> BenchRecord {
+/// Known names shared by the command validity and typo fix benchmarks.
+fn bench_shell_names() -> ShellNames {
     const STEMS: &[&str] = &[
         "git", "cargo", "kubectl", "docker", "python", "node", "rg", "fd", "jq", "zstd",
     ];
@@ -593,13 +598,31 @@ fn bench_syntax_validity(scale: usize) -> BenchRecord {
         .map(|idx| format!("{}-{idx}", cycle(STEMS, idx, "cmd")))
         .chain(STEMS.iter().map(|stem| (*stem).to_owned()))
         .collect();
-    let names = ShellNames {
+    ShellNames {
         aliases: vec!["gs".to_owned(), "ll".to_owned()],
         functions: vec!["gclean".to_owned()],
         builtins: vec!["cd".to_owned(), "echo".to_owned(), "export".to_owned()],
         commands,
         ..ShellNames::default()
-    };
+    }
+}
+
+fn bench_command_fix(scale: usize) -> BenchRecord {
+    let names = bench_shell_names();
+    let line = "kubetcl get pods -n web";
+    measure(
+        "command_fix_5000",
+        200usize.saturating_mul(scale),
+        BUDGET_COMMAND_FIX_NS,
+        || {
+            let fix = syntax::command_fix(black_box(line), None, &names, |_| 0);
+            black_box(fix);
+        },
+    )
+}
+
+fn bench_syntax_validity(scale: usize) -> BenchRecord {
+    let names = bench_shell_names();
     let line = "git log --oneline | rg fix && kubectl-4321 get pods; docker-99 ps -a || nosuchcmd";
     let cursor = line.len();
     measure(
@@ -815,6 +838,7 @@ fn run() -> Result<bool, String> {
         bench_files_refilter(args.scale)?,
         bench_files_search(args.scale)?,
         bench_syntax_validity(args.scale),
+        bench_command_fix(args.scale),
         bench_recall_rank(args.scale)?,
         bench_package_search(
             "package_search_150k_narrow",

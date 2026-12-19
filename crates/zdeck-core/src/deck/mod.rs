@@ -121,6 +121,8 @@ pub struct Deck {
     names: ShellNames,
     /// Sources of `names.commands` and the unknown-command lookup memo.
     commands: environment::CommandSources,
+    /// The last "did you mean" answer. Cleared whenever `names` changes.
+    typo_cache: std::cell::RefCell<Option<TypoCache>>,
     git: Option<GitStatusInfo>,
     last_exit: i32,
     last_duration_ms: Option<u64>,
@@ -157,6 +159,14 @@ pub struct Deck {
     plugins_synced_cwd: Option<String>,
     /// Advisory X-Ray risk diagnostics and live glob/variable previews.
     xray: XRayState,
+}
+
+/// A cached "did you mean" answer for one mistyped command word.
+#[derive(Debug, Clone)]
+struct TypoCache {
+    word: String,
+    history_len: usize,
+    suggestion: Option<String>,
 }
 
 impl Deck {
@@ -200,6 +210,7 @@ impl Deck {
             last_meta: ShellMeta::default(),
             names: ShellNames::default(),
             commands: environment::CommandSources::default(),
+            typo_cache: std::cell::RefCell::new(None),
             git: None,
             last_exit: 0,
             last_duration_ms: None,
