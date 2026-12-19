@@ -412,9 +412,9 @@ __zdeck_start() {
 # its -d display string, the current tag, and the suffix, then adds it for real.
 __zdeck_compadd() {
   local -A apre hpre dscrs suf wdir _oad
-  local -a isfile expl __zdeck_unused
+  local -a isfile expl rawq __zdeck_unused
   zparseopts -E -a __zdeck_unused P:=apre p:=hpre d:=dscrs S:=suf W:=wdir X+:=expl \
-    O:=_oad A:=_oad D:=_oad f=isfile i: s: I: x: r: R: F: M+: E: q e Q n U C \
+    O:=_oad A:=_oad D:=_oad f=isfile i: s: I: x: r: R: F: M+: E: q e Q=rawq n U C \
     J: V: a l k o:: 1 2
   if (( $#_oad )); then
     builtin compadd "$@"
@@ -443,8 +443,13 @@ __zdeck_compadd() {
     fi
     __zdeck_cw+=("$h")
     # Without a -d label the match is quoted for insertion (`\[`, `my\ file`),
-    # so send the plain name as the label the menu shows.
-    __zdeck_cd+=("${__dscr[i]:-${(Q)h}}")
+    # so send the plain name as the label the menu shows. A -Q match is
+    # inserted exactly as given, so it is its own label.
+    if (( $#rawq )); then
+      __zdeck_cd+=("${__dscr[i]-}")
+    else
+      __zdeck_cd+=("${__dscr[i]:-${(Q)h}}")
+    fi
     __zdeck_ct+=("${curtag-}")
     __zdeck_cs+=("$s")
   done

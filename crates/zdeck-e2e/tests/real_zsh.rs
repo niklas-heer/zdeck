@@ -352,21 +352,33 @@ fn e10_completion_menu_shows_every_candidate() {
     s.wait_for_screen_contains("alpha_two.txt", T).unwrap();
 }
 
+/// A completer only Zsh knows about: no other source can offer these matches,
+/// so seeing them proves the Zsh answer arrived.
+const QUOTED_LABELS_RC: &str = r"autoload -Uz compinit && compinit -u -D
+_zqlabels() {
+  compadd 'spaced one' 'spaced two'
+  compadd -Q 'raw\ q'
+}
+compdef _zqlabels zqlabels
+zqlabels() { : }
+";
+
 #[test]
 fn e10_completion_menu_shows_quoted_matches_by_their_plain_name() {
-    let s = boot(
-        Session::builder()
-            .file("spaced one.txt", "")
-            .file("spaced two.txt", ""),
-    );
-    s.send_bytes(b"ls spaced").unwrap();
-    s.wait_for_screen_contains("ls spaced", T).unwrap();
+    let s = boot(Session::builder().file(".zshrc", QUOTED_LABELS_RC));
+    s.send_bytes(b"zqlabels ").unwrap();
+    s.wait_for_screen_contains("zqlabels", T).unwrap();
     s.send_bytes(TAB).unwrap();
-    s.wait_for_screen_contains("spaced one.txt", T).unwrap();
-    s.wait_for_screen_contains("spaced two.txt", T).unwrap();
-    // Zsh's answer arrives after the first Tab; its quoted form must not
-    // replace the plain label.
-    std::thread::sleep(Duration::from_millis(500));
+    s.wait_until("all Zsh matches in the menu", T, |s| {
+        let screen = s.screen_text();
+        ["spaced one", "spaced two", "raw\\ q"]
+            .iter()
+            .all(|label| screen.contains(label))
+    })
+    .unwrap();
+    // Zsh quotes plain matches for insertion; the menu shows them unquoted.
+    // A `-Q` match is inserted exactly as given, so its label keeps the
+    // backslash.
     let screen = s.screen_text();
     assert!(!screen.contains("spaced\\ "), "{screen}");
 }
