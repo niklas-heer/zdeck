@@ -425,7 +425,7 @@ __zdeck_compadd() {
     __dscr=("${(@P)dscrs[-d]}")
   fi
   builtin compadd -A __hits -D __dscr "$@"
-  local h s path_ i
+  local h s path_ i sq="'" sqesc="'\\''"
   for (( i = 1; i <= $#__hits; i++ )); do
     h=${__hits[i]}
     (( ${+__zdeck_cseen[$h]} )) && continue
@@ -444,9 +444,12 @@ __zdeck_compadd() {
     __zdeck_cw+=("$h")
     # Without a -d label the match is quoted for insertion (`\[`, `my\ file`),
     # so send the plain name as the label the menu shows. A -Q match is
-    # inserted exactly as given, so it is its own label.
+    # inserted exactly as given, so it is its own label. Inside single quotes
+    # a backslash is literal and only `'` is written as `'\''`.
     if (( $#rawq )); then
       __zdeck_cd+=("${__dscr[i]-}")
+    elif [[ ${compstate[quote]-} == \' ]]; then
+      __zdeck_cd+=("${__dscr[i]:-${h//$sqesc/$sq}}")
     else
       __zdeck_cd+=("${__dscr[i]:-${(Q)h}}")
     fi

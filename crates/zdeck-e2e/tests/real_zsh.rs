@@ -354,33 +354,41 @@ fn e10_completion_menu_shows_every_candidate() {
 
 /// A completer only Zsh knows about: no other source can offer these matches,
 /// so seeing them proves the Zsh answer arrived.
-const QUOTED_LABELS_RC: &str = r"autoload -Uz compinit && compinit -u -D
+const QUOTED_LABELS_RC: &str = r#"autoload -Uz compinit && compinit -u -D
 _zqlabels() {
-  compadd 'spaced one' 'spaced two'
+  compadd 'spaced one' 'a\b' "it's"
   compadd -Q 'raw\ q'
 }
 compdef _zqlabels zqlabels
 zqlabels() { : }
-";
+"#;
 
 #[test]
 fn e10_completion_menu_shows_quoted_matches_by_their_plain_name() {
     let s = boot(Session::builder().file(".zshrc", QUOTED_LABELS_RC));
-    s.send_bytes(b"zqlabels ").unwrap();
-    s.wait_for_screen_contains("zqlabels", T).unwrap();
-    s.send_bytes(TAB).unwrap();
-    s.wait_until("all Zsh matches in the menu", T, |s| {
+    // Zsh quotes each match for where it is inserted: `spaced\ one` bare,
+    // `it'\''s` inside single quotes. The menu shows the plain name. A `-Q`
+    // match is inserted exactly as given, so its label keeps the backslash.
+    for (typed, labels) in [
+        ("zqlabels ", &["spaced one", "a\\b", "it's", "raw\\ q"][..]),
+        ("zqlabels '", &["spaced one", "a\\b", "it's"][..]),
+    ] {
+        s.send_bytes(typed.as_bytes()).unwrap();
+        s.wait_for_screen_contains(typed.trim_end(), T).unwrap();
+        s.send_bytes(TAB).unwrap();
+        s.wait_until(&format!("plain labels after {typed:?}"), T, |s| {
+            let screen = s.screen_text();
+            labels.iter().all(|label| screen.contains(label))
+        })
+        .unwrap();
         let screen = s.screen_text();
-        ["spaced one", "spaced two", "raw\\ q"]
-            .iter()
-            .all(|label| screen.contains(label))
-    })
-    .unwrap();
-    // Zsh quotes plain matches for insertion; the menu shows them unquoted.
-    // A `-Q` match is inserted exactly as given, so its label keeps the
-    // backslash.
-    let screen = s.screen_text();
-    assert!(!screen.contains("spaced\\ "), "{screen}");
+        for quoted in ["spaced\\ ", "it'\\''s"] {
+            assert!(!screen.contains(quoted), "{typed:?}: {screen}");
+        }
+        s.send_bytes(CTRL_C).unwrap();
+        s.wait_until("cleared prompt", T, |s| cursor_row(s) == idle_prompt())
+            .unwrap();
+    }
 }
 
 const CUSTOM_RC: &str = "\
