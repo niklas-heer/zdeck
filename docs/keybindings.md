@@ -17,11 +17,13 @@ You can give pickers extra keys with the `[keys]` config table. Extra keys never
 | Key | Menu closed | Menu open, passive (no selection) | Menu open, row highlighted |
 | --- | --- | --- | --- |
 | `Enter` | Submits the visible buffer to Zsh | Submits the visible buffer to Zsh | Accepts the highlighted item without submitting |
-| `Tab` | Starts explicit completion (including Cobra `__complete`) | Inserts shared prefix, accepts sole match, or selects next row | Inserts shared prefix, accepts sole match, or selects next row |
-| `Shift-Tab` | Starts explicit completion | Selects previous row (or last row) | Selects previous row |
+| `Tab` | Starts explicit completion (including Cobra `__complete`). On an empty line, opens `Ctrl-R` history filtered to `@here` | Inserts shared prefix, accepts sole match, or selects next row | Inserts shared prefix, accepts sole match, or selects next row |
+| `Shift-Tab` | Starts explicit completion. On an empty line, acts like `Tab` | Selects previous row (or last row) | Selects previous row |
 | `Esc` | Clears ghost text; line unchanged | Closes the menu | Closes the menu |
 
 Bracketed paste always inserts text literally and never submits, even when it contains newlines.
+
+An empty line has nothing to complete, so `Tab` shows the commands you ran in this directory instead of every command on your system. Press `Ctrl-U` to clear `@here` and search all history. The completion menu also closes when you delete the whole line, and reopens when you type again.
 
 ## Editor
 

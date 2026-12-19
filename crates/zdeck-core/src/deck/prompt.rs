@@ -66,6 +66,13 @@ impl Deck {
             Action::OpenDirectoryOverlay => self.open_overlay(OverlayKind::Directory, effects),
             Action::OpenFilesOverlay => self.open_files_overlay(effects),
             Action::OpenThemeOverlay => self.open_theme_overlay(effects),
+            // An empty line has nothing to complete. Every command name would
+            // be noise, so Tab offers what already ran in this directory.
+            Action::TabComplete | Action::TabCompletePrev
+                if self.editor.is_empty() && !self.menu.is_open() =>
+            {
+                self.open_search(OverlayKind::History, "@here ", effects);
+            }
             Action::TabComplete => self.tab_complete(effects),
             Action::TabCompletePrev => {
                 if self.menu.is_open() {
@@ -123,7 +130,9 @@ impl Deck {
             }
             Action::OpenExamples => self.open_examples(effects),
             Action::OpenSuggestions => self.open_overlay(OverlayKind::Suggestions, effects),
-            Action::OpenFailedHistory => self.open_search(OverlayKind::History, true, effects),
+            Action::OpenFailedHistory => {
+                self.open_search(OverlayKind::History, "@failed ", effects);
+            }
             Action::OpenActionsOverlay => self.open_overlay(OverlayKind::Actions, effects),
             Action::OpenTasksOverlay => self.open_overlay(OverlayKind::Tasks, effects),
             Action::OpenTrustOverlay => self.open_trust_overlay(effects),

@@ -386,7 +386,7 @@ See [upgrading and removing zdeck](docs/upgrading.md) for archive verification a
 | --- | --- |
 | `Enter` | Submit the command (or accept the highlighted completion row when selected) |
 | `Alt-Enter` | Insert a newline for multi-line editing |
-| `Tab` / `Shift-Tab` | Trigger completions (including Cobra `__complete`), insert LCP, or move selection |
+| `Tab` / `Shift-Tab` | Trigger completions (including Cobra `__complete`), insert LCP, or move selection. On an empty line, search the commands you ran in this directory |
 | `Right` / `End` / `Ctrl-E` | Accept inline ghost text at the end of the line (`Alt-F` accepts one word) |
 | `Up` / `Down` | Open and browse History Recall mode (or cycle history / move completion selection) |
 | `F4`, `Alt-K` | Search actions by name and see their shortcuts |
