@@ -248,13 +248,16 @@ impl MenuState {
     }
 }
 
-/// Stably groups ranked candidates by `tag` within prefix vs. fuzzy match tiers.
+/// Stably groups ranked candidates by `tag` within exact, prefix and other
+/// match tiers.
 ///
-/// Exact and prefix matches (whose first matched character is index `0`, or
-/// unfiltered empty queries) stay grouped ahead of non-prefix fuzzy matches, so
-/// a weak fuzzy hit in an earlier group never pushes a strong prefix match off
-/// the first page. Within each tier, groups are ordered by where their first
-/// candidate appears, and candidates keep rank order inside each group.
+/// Exact matches come first, then rows that start with the query, then
+/// everything else (acronyms such as `gs` for `git-shell`, and fuzzy hits).
+/// Unfiltered rows count as prefix matches. Tiering keeps a weak hit in an
+/// early group from pushing a strong match off the first page: an exact
+/// `/usr/bin/gs` no longer drags `git-shell` ahead of your `gsfunc` function.
+/// Within each tier, groups are ordered by where their first candidate
+/// appears, and candidates keep rank order inside each group.
 ///
 /// ```
 /// use zdeck_core::complete::RankedCandidate;
@@ -280,14 +283,14 @@ impl MenuState {
 /// ```
 #[must_use]
 pub fn group_by_tag(items: Vec<RankedCandidate>) -> Vec<RankedCandidate> {
-    let mut prefix_groups: Vec<(Option<String>, Vec<RankedCandidate>)> = Vec::new();
-    let mut fuzzy_groups: Vec<(Option<String>, Vec<RankedCandidate>)> = Vec::new();
+    let mut exact: Vec<(Option<String>, Vec<RankedCandidate>)> = Vec::new();
+    let mut prefix: Vec<(Option<String>, Vec<RankedCandidate>)> = Vec::new();
+    let mut other: Vec<(Option<String>, Vec<RankedCandidate>)> = Vec::new();
     for item in items {
-        let is_prefix = item.match_indices.first().is_none_or(|&index| index == 0);
-        let groups = if is_prefix {
-            &mut prefix_groups
-        } else {
-            &mut fuzzy_groups
+        let groups = match match_tier(&item) {
+            MatchTier::Exact => &mut exact,
+            MatchTier::Prefix => &mut prefix,
+            MatchTier::Other => &mut other,
         };
         let tag = item.candidate.tag.as_deref();
         if let Some((_, members)) = groups.iter_mut().find(|(group, _)| group.as_deref() == tag) {
@@ -296,11 +299,48 @@ pub fn group_by_tag(items: Vec<RankedCandidate>) -> Vec<RankedCandidate> {
             groups.push((item.candidate.tag.clone(), vec![item]));
         }
     }
-    prefix_groups
+    exact
         .into_iter()
-        .chain(fuzzy_groups)
+        .chain(prefix)
+        .chain(other)
         .flat_map(|(_, members)| members)
         .collect()
+}
+
+/// Display tier of a ranked row, in the order [`group_by_tag`] lists them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchTier {
+    Exact,
+    Prefix,
+    Other,
+}
+
+/// Classifies a row by its match indices.
+///
+/// A prefix match covers the characters `0..n` without gaps. It is exact when
+/// those are all the characters of the shown text.
+fn match_tier(item: &RankedCandidate) -> MatchTier {
+    let indices = &item.match_indices;
+    if indices.is_empty() {
+        return MatchTier::Prefix;
+    }
+    if !indices
+        .iter()
+        .enumerate()
+        .all(|(position, &index)| position == index)
+    {
+        return MatchTier::Other;
+    }
+    let shown = if item.candidate.display.is_empty() {
+        &item.candidate.value
+    } else {
+        &item.candidate.display
+    };
+    if shown.chars().nth(indices.len()).is_none() {
+        MatchTier::Exact
+    } else {
+        MatchTier::Prefix
+    }
 }
 
 /// Candidate identity used to track the selection across list updates.

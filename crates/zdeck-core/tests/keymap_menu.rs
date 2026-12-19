@@ -1183,3 +1183,63 @@ fn ghost_accept_word_loop_reaches_full_suggestion() {
     assert_eq!(buffer, full);
     assert_eq!(ghost.suggestion(), None);
 }
+
+#[test]
+fn acronym_matches_do_not_pull_a_system_group_ahead_of_your_functions() {
+    let sourced = |value: &str, kind: CandidateKind, tag: &str, source: SourceId| Candidate {
+        source,
+        ..candidate(value, kind, Some(tag))
+    };
+    let candidates = vec![
+        sourced(
+            "gs",
+            CandidateKind::Command,
+            "system",
+            SourceId::PathCommands,
+        ),
+        sourced(
+            "git-shell",
+            CandidateKind::Command,
+            "system",
+            SourceId::PathCommands,
+        ),
+        sourced(
+            "g13-syshelp",
+            CandidateKind::Command,
+            "system",
+            SourceId::PathCommands,
+        ),
+        sourced(
+            "gsettings",
+            CandidateKind::Command,
+            "system",
+            SourceId::PathCommands,
+        ),
+        sourced(
+            "gsfunc_hello",
+            CandidateKind::Function,
+            "functions",
+            SourceId::Builtin,
+        ),
+    ];
+    let ranked = merge_and_rank(&candidates, "gs", &CursorPositionKind::CommandPosition);
+    let mut menu = MenuState::new();
+    menu.open_with(ranked, false);
+    let values: Vec<_> = menu
+        .items()
+        .iter()
+        .map(|item| item.candidate.value.as_str())
+        .collect();
+    // The exact match leads, your function comes before system commands that
+    // merely start with `gs`, and acronym matches come last.
+    assert_eq!(
+        values,
+        [
+            "gs",
+            "gsfunc_hello",
+            "gsettings",
+            "git-shell",
+            "g13-syshelp"
+        ]
+    );
+}

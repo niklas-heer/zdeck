@@ -94,7 +94,7 @@ To find the failed command again, press **`Ctrl-R`** and type `@here @failed`. A
 
 ### Live command tags, alias expansions, and validity highlighting
 
-Type any command prefix to see grouped completions tagged by kind (`alias`, `builtin`, `function`, `user command`, and `system`), with optional Nerd Font icons (`icons = true`). Aliases display their expansion (`→ git status -s`), shell builtins carry built-in summaries, installed tools show live one-line descriptions from your OS man-page index (`apropos`/`whatis`, disk-cached in the background), and tools in `$HOME` (`~/.local/bin`, `~/.cargo/bin`) rank ahead of generic system binaries. `zdeck` syncs your shell's live `$PATH` across prompts so binaries added by `mise`, `direnv`, or `nix develop` appear right away.
+Type any command prefix to see grouped completions tagged by kind (`alias`, `builtin`, `function`, `user command`, and `system`), with optional Nerd Font icons (`icons = true`). Aliases display their expansion (`→ git status -s`), shell builtins carry built-in summaries, installed tools show live one-line descriptions from your OS man-page index (`apropos`/`whatis`, disk-cached in the background), and tools in `$HOME` (`~/.local/bin`, `~/.cargo/bin`) rank ahead of generic system binaries. An exact match comes first, then names that start with what you typed, with your own aliases and functions ahead of system commands. Looser matches such as `git-shell` for `gs` come last. `zdeck` syncs your shell's live `$PATH` across prompts so binaries added by `mise`, `direnv`, or `nix develop` appear right away.
 
 Shell functions whose names start with `_`, such as Zsh completion functions and plugin helpers, stay out of the list. Type `_` first to see them.
 
