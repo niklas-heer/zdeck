@@ -11,6 +11,9 @@ use crate::proto::{
 use crate::term;
 use crate::{syntax, view};
 
+/// Longest line `Alt-W` copies. Some terminals cap OSC 52 payloads lower.
+const MAX_COPY_BYTES: usize = 64 * 1024;
+
 impl Deck {
     // ------------------------------------------------------------------
     // Prompt input
@@ -45,6 +48,7 @@ impl Deck {
     }
 
     pub(super) fn on_prompt_action(&mut self, action: Action, effects: &mut Vec<Effect>) {
+        self.prompt_notice = None;
         if self.is_recall_open() && self.on_recall_action(&action, effects) {
             return;
         }
@@ -115,6 +119,7 @@ impl Deck {
                     self.on_buffer_changed(effects);
                 }
             }
+            Action::CopyLine => self.copy_line(effects),
             Action::ToggleSudo => {
                 if self.toggle_sudo() {
                     self.on_buffer_changed(effects);
@@ -144,6 +149,30 @@ impl Deck {
             Action::Noop => {}
             other => self.edit(&other, effects),
         }
+    }
+
+    /// Sends the line, or the previous command on an empty line, to the
+    /// terminal clipboard with OSC 52. The status bar confirms the request;
+    /// whether it lands depends on the terminal's clipboard support.
+    fn copy_line(&mut self, effects: &mut Vec<Effect>) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let text = if self.editor.is_empty() {
+            self.history.entries().last().map(String::as_str)
+        } else {
+            Some(self.editor.text())
+        };
+        self.prompt_notice = Some(match text {
+            None => "Nothing to copy",
+            Some(text) if text.len() > MAX_COPY_BYTES => "Too long to copy",
+            Some(text) => {
+                let encoded = STANDARD.encode(text);
+                effects.push(Effect::WriteTerminal(
+                    format!("\x1b]52;c;{encoded}\x07").into_bytes(),
+                ));
+                "Copied to the terminal clipboard"
+            }
+        });
+        self.redraw(effects);
     }
 
     /// Handles a key while the Up-key recall list is open.

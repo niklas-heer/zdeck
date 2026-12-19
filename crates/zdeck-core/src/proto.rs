@@ -479,6 +479,9 @@ pub enum Action {
     /// Put `sudo` in front of the line, or take it away (Alt+S). On an empty
     /// line, recall the previous command with `sudo` in front.
     ToggleSudo,
+    /// Copy the line, or the previous command on an empty line, to the
+    /// terminal clipboard with OSC 52 (Alt+W).
+    CopyLine,
     /// Toggle the multi-select mark on the selected overlay row (Tab in the
     /// `Files` overlay). Overlays without marking ignore it.
     OverlayToggleMark,

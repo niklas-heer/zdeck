@@ -24,6 +24,7 @@ const CTRL_U: &[u8] = b"\x15";
 const UNDO: &[u8] = b"\x1f";
 const ALT_DOT: &[u8] = b"\x1b.";
 const ALT_S: &[u8] = b"\x1bs";
+const ALT_W: &[u8] = b"\x1bw";
 const F2: &[u8] = b"\x1bOQ";
 
 // ---------------------------------------------------------------------------
@@ -686,6 +687,42 @@ fn alt_s_on_an_empty_line_recalls_the_last_command_with_sudo() {
         empty.deck.editor_text(),
         "",
         "no history, nothing to recall"
+    );
+}
+
+fn clipboard_writes(effects: &[Effect]) -> Vec<String> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::WriteTerminal(bytes) => String::from_utf8(bytes.clone()).ok(),
+            _ => None,
+        })
+        .filter(|text| text.starts_with("\x1b]52;c;"))
+        .collect()
+}
+
+#[test]
+fn alt_w_copies_the_line_or_the_previous_command() {
+    let mut h = H::with_history(base_config(), &["make test"]);
+    assert_eq!(
+        clipboard_writes(&h.stdin(ALT_W)),
+        ["\x1b]52;c;bWFrZSB0ZXN0\x07"],
+        "empty line copies `make test`"
+    );
+    assert_eq!(
+        h.deck.view().status.shortcut_hint.as_deref(),
+        Some("Copied to the terminal clipboard")
+    );
+    h.typed("ls");
+    assert_eq!(h.deck.view().status.shortcut_hint, None, "the next key clears it");
+    assert_eq!(clipboard_writes(&h.stdin(ALT_W)), ["\x1b]52;c;bHM=\x07"]);
+    assert_eq!(h.deck.editor_text(), "ls", "copying leaves the line alone");
+
+    let mut empty = H::boot(base_config());
+    assert!(clipboard_writes(&empty.stdin(ALT_W)).is_empty());
+    assert_eq!(
+        empty.deck.view().status.shortcut_hint.as_deref(),
+        Some("Nothing to copy")
     );
 }
 

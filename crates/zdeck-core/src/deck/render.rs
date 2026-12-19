@@ -133,19 +133,23 @@ impl Deck {
             },
             plugin_badge: self.plugin_badge(),
             shortcut_hint: self
-                .typo_hint()
+                .prompt_hint()
                 .or_else(|| self.shortcut_hint().map(str::to_owned)),
         }
     }
 
-    /// "did you mean git? Alt-R" while the line has a mistyped command.
-    fn typo_hint(&self) -> Option<String> {
+    /// A one-key notice, or "did you mean git? Alt-R" while the line has a
+    /// mistyped command.
+    fn prompt_hint(&self) -> Option<String> {
         if self.session.mode() != Mode::Prompt
             || self.overlay.is_some()
             || self.recall.is_some()
             || self.menu.is_open()
         {
             return None;
+        }
+        if let Some(notice) = self.prompt_notice {
+            return Some(notice.to_owned());
         }
         let fix = self.command_fix()?;
         Some(format!("did you mean {}? Alt-R", fix.suggestion))

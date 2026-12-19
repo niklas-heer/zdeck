@@ -401,6 +401,7 @@ See [upgrading and removing zdeck](docs/upgrading.md) for archive verification a
 | `Alt-C` | Jump to a recent directory and keep your draft |
 | `Alt-.` | Insert the last argument from recent history (press repeatedly to cycle older commands) |
 | `Alt-S` | Put `sudo` in front of the line or take it away. On an empty line, bring back the previous command with `sudo` |
+| `Alt-W` | Copy the line, or the previous command on an empty line, to the clipboard (OSC 52) |
 | `Alt-X` | Edit a contextual command example |
 | `F1` | Show or hide the contextual info panel |
 | `F2` | Open live theme switcher (`Up`/`Down` preview, `Enter` saves, `Esc` reverts) |
