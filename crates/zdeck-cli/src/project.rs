@@ -1562,6 +1562,8 @@ fn main() {}
     #[test]
     fn brewfile_adds_homebrew_setup_steps() {
         let dir = tempfile::tempdir().unwrap();
+        // Mark the project root, so a `.git` above the temp dir is never used.
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
         write(dir.path(), "Brewfile", "brew \"jq\"\ncask \"ghostty\"\n");
         write(dir.path(), "mise.toml", "[tools]\nnode = \"24\"\n");
         write(
