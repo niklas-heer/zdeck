@@ -1321,42 +1321,36 @@ static LARGE_CATALOG: LazyLock<PackageCatalog> = LazyLock::new(|| {
         .collect()
 });
 
+/// Speed is checked by the release benchmarks (`mise run bench-check`), which
+/// CI runs with p95 budgets. A wall-clock limit here would measure a debug
+/// build on a shared runner, so this test checks only what every search shape
+/// returns and how much memory the catalog keeps.
 #[test]
-fn large_catalog_search_is_fast_and_compact() {
+fn large_catalog_search_is_compact_and_capped() {
     let _gate = GATE.lock().unwrap_or_else(PoisonError::into_inner);
     let catalog = &*LARGE_CATALOG;
     assert_eq!(catalog.len(), 150_004);
     assert!(catalog.heap_bytes() < 12 * 1024 * 1024);
 
-    let typical = Duration::from_millis(50);
-    // Nothing starts with these letters, yet they occur in most names. That is
-    // the worst case: a few ms in release, but slow without optimization.
-    let worst_case = Duration::from_millis(500);
-    for (text, limit) in [
-        ("ripgrep", typical),
-        ("", typical),
-        ("l", typical),
-        ("pyth", typical),
-        ("gtkplay", typical),
-        ("zzzz", typical),
-        ("aur/", worst_case),
-        ("extra/rip", worst_case),
-        ("rip", worst_case),
-        ("re", worst_case),
+    // `aur/` and `extra/rip` match nothing at the start of a name but occur
+    // inside most of them, the slowest shapes of search.
+    for text in [
+        "ripgrep",
+        "",
+        "l",
+        "pyth",
+        "gtkplay",
+        "zzzz",
+        "aur/",
+        "extra/rip",
+        "rip",
+        "re",
     ] {
         let asked = query(M::Yay, S::RepoAndAur, text);
-        let (best, (items, truncated)) = (0..5)
-            .map(|_| {
-                let started = Instant::now();
-                let found = catalog
-                    .search(&asked, MAX_PACKAGE_RESULTS, &CancelToken::new())
-                    .unwrap();
-                (started.elapsed(), found)
-            })
-            .min_by_key(|(elapsed, _)| *elapsed)
+        let (items, truncated) = catalog
+            .search(&asked, MAX_PACKAGE_RESULTS, &CancelToken::new())
             .unwrap();
-        assert!(best < limit, "{text:?} took {best:?}");
-        assert!(items.len() <= MAX_PACKAGE_RESULTS);
+        assert!(items.len() <= MAX_PACKAGE_RESULTS, "{text:?}");
         assert!(!truncated || items.len() == MAX_PACKAGE_RESULTS, "{text:?}");
     }
 }
