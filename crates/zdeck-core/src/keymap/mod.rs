@@ -236,8 +236,17 @@ const fn resolve_prompt(key: &Key, ctx: KeymapContext) -> Action {
         (KeyCode::Char(ch), Mods::Ctrl) => resolve_ctrl_char(ch),
         (KeyCode::Char(ch), Mods::Alt) => resolve_alt_char(ch),
         (code, Mods::Plain) => resolve_plain_special(code),
-        (KeyCode::Left, Mods::Ctrl) => Action::MoveWordLeft,
-        (KeyCode::Right, Mods::Ctrl) => Action::MoveWordRight,
+        (KeyCode::Left, Mods::Alt) if ctx.buffer_empty => {
+            Action::StepDirectory(crate::DirStep::Back)
+        }
+        (KeyCode::Right, Mods::Alt) if ctx.buffer_empty => {
+            Action::StepDirectory(crate::DirStep::Forward)
+        }
+        (KeyCode::Up, Mods::Alt) if ctx.buffer_empty => {
+            Action::StepDirectory(crate::DirStep::Parent)
+        }
+        (KeyCode::Left, Mods::Ctrl | Mods::Alt) => Action::MoveWordLeft,
+        (KeyCode::Right, Mods::Ctrl | Mods::Alt) => Action::MoveWordRight,
         (KeyCode::Backspace, Mods::Alt) => Action::DeletePathSegmentBackward,
         _ => Action::Noop,
     }

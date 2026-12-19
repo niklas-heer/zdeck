@@ -42,8 +42,8 @@ An empty line has nothing to complete, so `Tab` shows the commands you ran in th
 | --- | --- |
 | `Left`, `Ctrl-B` | Move left one character. |
 | `Right`, `Ctrl-F` | Move right one character (accepts ghost text at end of line). |
-| `Ctrl-Left`, `Alt-B` | Move left one word. |
-| `Ctrl-Right`, `Alt-F` | Move right one word (`Alt-F` accepts one word of ghost text at end of line). |
+| `Ctrl-Left`, `Alt-B` | Move left one word. `Alt-Left` does the same when the line has text. |
+| `Ctrl-Right`, `Alt-F` | Move right one word (`Alt-F` accepts one word of ghost text at end of line). `Alt-Right` does the same when the line has text. |
 | `Home`, `Ctrl-A` | Move to start of line. |
 | `End`, `Ctrl-E` | Move to end of line (accepts ghost text at end of line). |
 
@@ -83,6 +83,8 @@ An empty line has nothing to complete, so `Tab` shows the commands you ran in th
 | `Alt-O`, `Ctrl-O` | Open last-command output token picker overlay (`Alt-o` or `Ctrl-O`, safe on macOS where Option-o types `ø`). |
 | `Alt-P` | Open repository plugin trust review overlay (or inspect plugin notices). |
 | `Alt-C` | Jump to a recent directory and keep the draft. Zoxide can add more results. |
+| `Alt-Left`, `Alt-Right` | On an empty line, go back to the previous directory or forward again, like a browser. A plain `cd` back counts as going back. |
+| `Alt-Up` | On an empty line, go to the parent directory. |
 | `F1` | Toggle contextual command info panel. |
 | `F2` | Preview themes and [status bar placement](status-bar.md). |
 | `Ctrl-Z` | Run `fg` on an empty prompt when jobs exist; no-op otherwise. |

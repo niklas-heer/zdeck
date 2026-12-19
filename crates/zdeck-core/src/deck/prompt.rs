@@ -120,6 +120,7 @@ impl Deck {
                 }
             }
             Action::CopyLine => self.copy_line(effects),
+            Action::StepDirectory(step) => self.step_directory(step, effects),
             Action::ToggleSudo => {
                 if self.toggle_sudo() {
                     self.on_buffer_changed(effects);

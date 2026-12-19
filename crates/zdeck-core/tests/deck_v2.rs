@@ -714,16 +714,49 @@ fn alt_w_copies_the_line_or_the_previous_command() {
         Some("Copied to the terminal clipboard")
     );
     h.typed("ls");
-    assert_eq!(h.deck.view().status.shortcut_hint, None, "the next key clears it");
+    assert_eq!(
+        h.deck.view().status.shortcut_hint,
+        None,
+        "the next key clears it"
+    );
     assert_eq!(clipboard_writes(&h.stdin(ALT_W)), ["\x1b]52;c;bHM=\x07"]);
     assert_eq!(h.deck.editor_text(), "ls", "copying leaves the line alone");
 
     let mut empty = H::boot(base_config());
-    assert!(clipboard_writes(&empty.stdin(ALT_W)).is_empty());
+    assert_eq!(clipboard_writes(&empty.stdin(ALT_W)), Vec::<String>::new());
     assert_eq!(
         empty.deck.view().status.shortcut_hint.as_deref(),
         Some("Nothing to copy")
     );
+}
+
+#[test]
+fn alt_arrows_step_through_directories_on_an_empty_line() {
+    const ALT_LEFT: &[u8] = b"\x1b[1;3D";
+    const ALT_RIGHT: &[u8] = b"\x1b[1;3C";
+    const ALT_UP: &[u8] = b"\x1b[1;3A";
+    let mut h = H::boot(base_config());
+    assert_eq!(submits(&h.stdin(ALT_LEFT)), Vec::<String>::new());
+    assert_eq!(
+        h.deck.view().status.shortcut_hint.as_deref(),
+        Some("No earlier directory")
+    );
+    for (command, cwd_after) in [("cd /tmp", "/tmp"), ("cd /srv/www", "/srv/www")] {
+        h.typed(command);
+        h.stdin(ENTER);
+        h.finish(0, "2000.000000", "2000.100000", cwd_after);
+    }
+
+    assert_eq!(submits(&h.stdin(ALT_LEFT)), ["cd -- /tmp"]);
+    h.finish(0, "2001.000000", "2001.100000", "/tmp");
+    assert_eq!(submits(&h.stdin(ALT_RIGHT)), ["cd -- /srv/www"]);
+    h.finish(0, "2002.000000", "2002.100000", "/srv/www");
+    assert_eq!(submits(&h.stdin(ALT_UP)), ["cd -- /srv"]);
+    h.finish(0, "2003.000000", "2003.100000", "/srv");
+
+    h.typed("ls -la");
+    assert_eq!(submits(&h.stdin(ALT_LEFT)), Vec::<String>::new());
+    assert_eq!(h.deck.editor_cursor(), "ls -".len(), "a word left instead");
 }
 
 // ---------------------------------------------------------------------------

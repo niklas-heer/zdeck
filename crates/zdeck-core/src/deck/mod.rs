@@ -20,6 +20,7 @@ struct ShortcutHints {
 }
 
 mod completion;
+mod dirs;
 mod environment;
 pub use completion::quote_for_insert as completion_insert;
 mod forms;
@@ -124,6 +125,8 @@ pub struct Deck {
     /// One-key confirmation such as "Copied to the terminal clipboard",
     /// cleared by the next prompt key.
     prompt_notice: Option<&'static str>,
+    /// Directories for `Alt-Left` and `Alt-Right`.
+    dirs: dirs::DirHistory,
     /// The last "did you mean" answer. Cleared whenever `names` changes.
     typo_cache: std::cell::RefCell<Option<TypoCache>>,
     git: Option<GitStatusInfo>,
@@ -215,6 +218,7 @@ impl Deck {
             commands: environment::CommandSources::default(),
             typo_cache: std::cell::RefCell::new(None),
             prompt_notice: None,
+            dirs: dirs::DirHistory::default(),
             git: None,
             last_exit: 0,
             last_duration_ms: None,

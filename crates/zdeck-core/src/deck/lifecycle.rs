@@ -479,6 +479,7 @@ impl Deck {
             ShellFrame::State(meta) => {
                 let changed_dir = meta.cwd != self.last_meta.cwd;
                 if changed_dir {
+                    self.dirs.on_change(&self.last_meta.cwd, &meta.cwd);
                     self.note_directory(&meta.cwd);
                     if self.git_queried.take().is_some() || !self.last_meta.cwd.is_empty() {
                         self.git_generation = self.git_generation.next();

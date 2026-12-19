@@ -265,7 +265,7 @@ Run `zdeck doctor --shell bash` to inspect your installed Bash version, active t
 
 Start with Bash or Zsh. zdeck includes its own prompt, editor, fuzzy file search and Morrow runtime. You’ll still need the tools that run your project’s commands. For example, zdeck can show a Makefile target before you install Make.
 
-These integrations add to the built-in features. The `Alt-C` picker ranks directories you visit by frequency and recency. Zoxide can add more destinations. Starship runs only if you [enable it](docs/status-bar.md#use-starship-with-morrow).
+These integrations add to the built-in features. The `Alt-C` picker ranks directories you visit by frequency and recency. On an empty line, `Alt-Left` and `Alt-Right` step back and forward through the directories you visited, and `Alt-Up` goes to the parent. Zoxide can add more destinations. Starship runs only if you [enable it](docs/status-bar.md#use-starship-with-morrow).
 
 | Tool | Required | What it adds |
 | --- | --- | --- |
@@ -399,6 +399,7 @@ See [upgrading and removing zdeck](docs/upgrading.md) for archive verification a
 | `Alt-R` | Fix a mistyped command name on the line, or bring this directory’s last eligible failed command back to the prompt for editing |
 | `Alt-P` | Open non-modal repository plugin trust review (or view plugin notices) |
 | `Alt-C` | Jump to a recent directory and keep your draft |
+| `Alt-Left` / `Alt-Right` / `Alt-Up` | On an empty line, go back, forward or up one directory |
 | `Alt-.` | Insert the last argument from recent history (press repeatedly to cycle older commands) |
 | `Alt-S` | Put `sudo` in front of the line or take it away. On an empty line, bring back the previous command with `sudo` |
 | `Alt-W` | Copy the line, or the previous command on an empty line, to the clipboard (OSC 52) |

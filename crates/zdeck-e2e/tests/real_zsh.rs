@@ -526,3 +526,34 @@ fn e16_background_job_output_keeps_editor_usable() {
     run(&s, "");
     assert!(has_line(&s, "still_usable"), "{}", s.history_text());
 }
+
+#[test]
+fn e17_alt_arrows_step_through_real_directories() {
+    const ALT_LEFT: &[u8] = b"\x1b[1;3D";
+    const ALT_RIGHT: &[u8] = b"\x1b[1;3C";
+    const ALT_UP: &[u8] = b"\x1b[1;3A";
+    let s = boot_default();
+    let home = s.home().to_path_buf();
+    let here = |s: &Session| {
+        run(s, "pwd > \"$HOME/where.txt\"");
+        fs::read_to_string(home.join("where.txt"))
+            .unwrap()
+            .trim_end()
+            .to_owned()
+    };
+    let canonical = |dir: &str| home.join(dir).canonicalize().unwrap();
+    run(&s, "mkdir -p one two && cd one");
+    run(&s, "cd ../two");
+    for (key, expected) in [(ALT_LEFT, "one"), (ALT_RIGHT, "two")] {
+        let mark = s.raw_len();
+        s.send_bytes(key).unwrap();
+        wait_new_prompt(&s, mark);
+        let now = std::path::PathBuf::from(here(&s)).canonicalize().unwrap();
+        assert_eq!(now, canonical(expected), "{}", s.history_text());
+    }
+    let mark = s.raw_len();
+    s.send_bytes(ALT_UP).unwrap();
+    wait_new_prompt(&s, mark);
+    let now = std::path::PathBuf::from(here(&s)).canonicalize().unwrap();
+    assert_eq!(now, home.canonicalize().unwrap());
+}
