@@ -352,6 +352,25 @@ fn e10_completion_menu_shows_every_candidate() {
     s.wait_for_screen_contains("alpha_two.txt", T).unwrap();
 }
 
+#[test]
+fn e10_completion_menu_shows_quoted_matches_by_their_plain_name() {
+    let s = boot(
+        Session::builder()
+            .file("spaced one.txt", "")
+            .file("spaced two.txt", ""),
+    );
+    s.send_bytes(b"ls spaced").unwrap();
+    s.wait_for_screen_contains("ls spaced", T).unwrap();
+    s.send_bytes(TAB).unwrap();
+    s.wait_for_screen_contains("spaced one.txt", T).unwrap();
+    s.wait_for_screen_contains("spaced two.txt", T).unwrap();
+    // Zsh's answer arrives after the first Tab; its quoted form must not
+    // replace the plain label.
+    std::thread::sleep(Duration::from_millis(500));
+    let screen = s.screen_text();
+    assert!(!screen.contains("spaced\\ "), "{screen}");
+}
+
 const CUSTOM_RC: &str = "\
 alias zhi='echo alias_ok'
 precmd() { PROMPT='custom%# '; PRECMD_RAN=yes }

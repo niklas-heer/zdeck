@@ -442,7 +442,9 @@ __zdeck_compadd() {
       [[ -d $path_ ]] && s=/
     fi
     __zdeck_cw+=("$h")
-    __zdeck_cd+=("${__dscr[i]-}")
+    # Without a -d label the match is quoted for insertion (`\[`, `my\ file`),
+    # so send the plain name as the label the menu shows.
+    __zdeck_cd+=("${__dscr[i]:-${(Q)h}}")
     __zdeck_ct+=("${curtag-}")
     __zdeck_cs+=("$s")
   done
