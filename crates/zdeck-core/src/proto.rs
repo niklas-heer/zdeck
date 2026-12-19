@@ -482,6 +482,8 @@ pub enum Action {
     /// Copy the line, or the previous command on an empty line, to the
     /// terminal clipboard with OSC 52 (Alt+W).
     CopyLine,
+    /// Replace the alias under or before the cursor with its expansion (Alt+A).
+    ExpandAlias,
     /// Change to the previous, next or parent directory (Alt+Left, Alt+Right
     /// and Alt+Up on an empty line).
     StepDirectory(DirStep),

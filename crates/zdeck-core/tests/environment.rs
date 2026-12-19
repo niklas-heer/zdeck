@@ -489,3 +489,44 @@ fn no_fix_is_offered_while_a_known_name_is_still_being_typed() {
     assert_eq!(h.role_of("qqqqqq"), Some(Role::SyntaxCommandInvalid));
     assert_eq!(h.deck.view().status.shortcut_hint, None, "nothing close");
 }
+
+#[test]
+fn alt_a_expands_the_alias_under_the_cursor() {
+    let mut h = H::boot();
+    h.feed(Event::Shell(ShellFrame::Names(ShellNames {
+        aliases: vec!["gs".into(), "ll".into()],
+        alias_values: [
+            ("gs".to_owned(), "git status -s".to_owned()),
+            ("ll".to_owned(), "ls -la".to_owned()),
+        ]
+        .into(),
+        commands: vec!["git".into(), "ls".into()],
+        ..ShellNames::default()
+    })));
+    h.stdin(b"gs && ll /tmp");
+    h.stdin(b"\x1ba");
+    assert_eq!(
+        h.deck.editor_text(),
+        "gs && ls -la /tmp",
+        "the nearest alias"
+    );
+    assert_eq!(h.deck.editor_cursor(), h.deck.editor_text().len());
+
+    h.stdin(b"\x01");
+    h.stdin(b"\x1ba");
+    assert_eq!(h.deck.editor_text(), "git status -s && ls -la /tmp");
+    assert_eq!(h.deck.editor_cursor(), "git status -s".len());
+
+    h.stdin(b"\x1f");
+    assert_eq!(h.deck.editor_text(), "gs && ls -la /tmp", "one undo step");
+
+    h.stdin(b"\x05");
+    h.stdin(CTRL_U);
+    h.stdin(b"git log");
+    h.stdin(b"\x1ba");
+    assert_eq!(h.deck.editor_text(), "git log");
+    assert_eq!(
+        h.deck.view().status.shortcut_hint.as_deref(),
+        Some("No alias to expand here")
+    );
+}

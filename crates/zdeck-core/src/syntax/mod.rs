@@ -340,3 +340,29 @@ pub fn suggest_command(
     }
     best.map(|(name, _)| name.to_owned())
 }
+
+/// The span and unquoted name of the last command word that starts at or
+/// before `cursor`, if it is written without quotes.
+///
+/// ```
+/// use zdeck_core::syntax::command_word_before;
+///
+/// let (span, name) = command_word_before("gs && ll -a", 9).unwrap();
+/// assert_eq!((name.as_str(), span.start, span.end), ("ll", 6, 8));
+/// assert_eq!(command_word_before("gs", 0).unwrap().1, "gs");
+/// assert!(command_word_before("'gs' x", 6).is_none());
+/// ```
+#[must_use]
+pub fn command_word_before(input: &str, cursor: usize) -> Option<(ByteSpan, String)> {
+    let found = std::cell::RefCell::new(None::<(ByteSpan, String, bool)>);
+    highlight::highlight_by(input, |word| {
+        if word.span.start <= cursor {
+            *found.borrow_mut() = Some((word.span, word.name.to_owned(), word.raw == word.name));
+        }
+        Role::SyntaxCommand
+    });
+    found
+        .into_inner()
+        .filter(|(_, _, plain)| *plain)
+        .map(|(span, name, _)| (span, name))
+}

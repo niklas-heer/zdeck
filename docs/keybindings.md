@@ -53,6 +53,7 @@ An empty line has nothing to complete, so `Tab` shows the commands you ran in th
 | --- | --- |
 | `Space` | Expands a matching `[abbr]` at command position, then inserts a space. |
 | `Alt-.` | Insert the last argument from recent history (press repeatedly to cycle older commands). |
+| `Alt-A` | Replace the alias under or before the cursor with what it stands for, so you can edit it before running. A `[keys]` alias on `Alt-A` takes precedence. |
 | `Alt-S` | Put `sudo` in front of the line, or take it away. On an empty line, bring back the previous command with `sudo` in front. |
 | `Alt-W` | Copy the line to the clipboard, or the previous command when the line is empty. This uses OSC 52, so your terminal needs clipboard support. A `[keys]` alias on `Alt-W` takes precedence. |
 | `Backspace`, `Ctrl-H` | Delete one character before cursor. |

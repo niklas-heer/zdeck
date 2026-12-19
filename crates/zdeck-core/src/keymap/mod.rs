@@ -154,11 +154,12 @@ pub fn resolve_with(event: &InputEvent, ctx: KeymapContext, aliases: &KeyAliases
         InputEvent::Key(key) if !ctx.overlay_open && action == Action::Noop => {
             aliases.lookup(key).map_or_else(
                 || {
-                    // Alt-X was free in 1.0 and Alt-W in 1.2. A user binding
-                    // for either key takes precedence over the built-in action.
+                    // Alt-X was free in 1.0, Alt-A and Alt-W in 1.2. A user
+                    // binding for any of them takes precedence.
                     match (key.code, Mods::of(key)) {
                         (KeyCode::Char('x'), Mods::Alt) => Action::OpenExamples,
                         (KeyCode::Char('w'), Mods::Alt) => Action::CopyLine,
+                        (KeyCode::Char('a'), Mods::Alt) => Action::ExpandAlias,
                         _ => Action::Noop,
                     }
                 },

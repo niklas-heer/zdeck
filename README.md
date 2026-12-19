@@ -240,6 +240,7 @@ Run `zdeck settings` and press `4` to choose a layout. You can [write a Morrow w
 
 - **Fish-style `[abbr]`:** Define abbreviations in `config.toml` (`gs = "git status -s"`). They expand when you press `Space` at command position, never on `Enter`, so `Enter` always runs the exact line you see.
 - **`Alt-.` last argument:** Insert the last argument of your previous command and press again to cycle older commands.
+- **`Alt-A` expands an alias:** Replace the alias under the cursor with what it stands for, then edit it before you run it.
 - **`Alt-S` sudo:** Put `sudo` in front of the line, or take it away. On an empty line, it brings back the command that just failed for lack of permissions, with `sudo` in front.
 - **`Enter` runs what you see.** Passive suggestions open with no row highlighted, so `Enter` still submits your line. After you pick a row with `Tab` or `Down`, `Enter` inserts that choice without running it.
 - **`Esc` never edits your line.** It closes the open menu, recall drawer, or overlay without changing your buffer.
@@ -401,6 +402,7 @@ See [upgrading and removing zdeck](docs/upgrading.md) for archive verification a
 | `Alt-C` | Jump to a recent directory and keep your draft |
 | `Alt-Left` / `Alt-Right` / `Alt-Up` | On an empty line, go back, forward or up one directory |
 | `Alt-.` | Insert the last argument from recent history (press repeatedly to cycle older commands) |
+| `Alt-A` | Expand the alias under the cursor in place, for example `gs` to `git status -s` |
 | `Alt-S` | Put `sudo` in front of the line or take it away. On an empty line, bring back the previous command with `sudo` |
 | `Alt-W` | Copy the line, or the previous command on an empty line, to the clipboard (OSC 52) |
 | `Alt-X` | Edit a contextual command example |

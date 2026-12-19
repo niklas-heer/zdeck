@@ -119,13 +119,10 @@ impl Deck {
                     self.on_buffer_changed(effects);
                 }
             }
-            Action::CopyLine => self.copy_line(effects),
-            Action::StepDirectory(step) => self.step_directory(step, effects),
-            Action::ToggleSudo => {
-                if self.toggle_sudo() {
-                    self.on_buffer_changed(effects);
-                }
-            }
+            Action::CopyLine
+            | Action::ExpandAlias
+            | Action::ToggleSudo
+            | Action::StepDirectory(_) => self.on_line_tool(&action, effects),
             Action::AcceptGhost | Action::AcceptGhostWord => self.accept_ghost(&action, effects),
             Action::ToggleInfoPanel => {
                 self.show_info = !self.show_info;
@@ -174,6 +171,57 @@ impl Deck {
             }
         });
         self.redraw(effects);
+    }
+
+    /// Keys that rewrite, copy or redirect the whole line (Alt-A, Alt-S,
+    /// Alt-W and the directory steps).
+    fn on_line_tool(&mut self, action: &Action, effects: &mut Vec<Effect>) {
+        match *action {
+            Action::CopyLine => self.copy_line(effects),
+            Action::ExpandAlias => {
+                if self.expand_alias() {
+                    self.on_buffer_changed(effects);
+                } else {
+                    self.prompt_notice = Some("No alias to expand here");
+                    self.redraw(effects);
+                }
+            }
+            Action::StepDirectory(step) => self.step_directory(step, effects),
+            Action::ToggleSudo if self.toggle_sudo() => self.on_buffer_changed(effects),
+            _ => {}
+        }
+    }
+
+    /// Replaces the alias under or before the cursor with its expansion, as
+    /// one undo step. A cursor inside the alias moves to the end of the
+    /// expansion; a cursor after it keeps its character. Returns whether the
+    /// line changed.
+    fn expand_alias(&mut self) -> bool {
+        let cursor = self.editor.cursor();
+        let Some((span, name)) = syntax::command_word_before(self.editor.text(), cursor) else {
+            return false;
+        };
+        let Some(body) = self
+            .names
+            .alias_values
+            .get(&name)
+            .filter(|_| self.names.aliases.contains(&name))
+            .cloned()
+        else {
+            return false;
+        };
+        if !self.editor.replace_span(span, &body) {
+            return false;
+        }
+        if cursor > span.end {
+            self.editor.set_cursor(
+                cursor
+                    .saturating_sub(span.end)
+                    .saturating_add(span.start)
+                    .saturating_add(body.len()),
+            );
+        }
+        true
     }
 
     /// Handles a key while the Up-key recall list is open.
