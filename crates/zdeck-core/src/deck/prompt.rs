@@ -115,6 +115,11 @@ impl Deck {
                     self.on_buffer_changed(effects);
                 }
             }
+            Action::ToggleSudo => {
+                if self.toggle_sudo() {
+                    self.on_buffer_changed(effects);
+                }
+            }
             Action::AcceptGhost | Action::AcceptGhostWord => self.accept_ghost(&action, effects),
             Action::ToggleInfoPanel => {
                 self.show_info = !self.show_info;

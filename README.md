@@ -240,6 +240,7 @@ Run `zdeck settings` and press `4` to choose a layout. You can [write a Morrow w
 
 - **Fish-style `[abbr]`:** Define abbreviations in `config.toml` (`gs = "git status -s"`). They expand when you press `Space` at command position, never on `Enter`, so `Enter` always runs the exact line you see.
 - **`Alt-.` last argument:** Insert the last argument of your previous command and press again to cycle older commands.
+- **`Alt-S` sudo:** Put `sudo` in front of the line, or take it away. On an empty line, it brings back the command that just failed for lack of permissions, with `sudo` in front.
 - **`Enter` runs what you see.** Passive suggestions open with no row highlighted, so `Enter` still submits your line. After you pick a row with `Tab` or `Down`, `Enter` inserts that choice without running it.
 - **`Esc` never edits your line.** It closes the open menu, recall drawer, or overlay without changing your buffer.
 - **Clean scrollback.** Submitted commands collapse to `❯ command` with no right-side clutter.
@@ -399,6 +400,7 @@ See [upgrading and removing zdeck](docs/upgrading.md) for archive verification a
 | `Alt-P` | Open non-modal repository plugin trust review (or view plugin notices) |
 | `Alt-C` | Jump to a recent directory and keep your draft |
 | `Alt-.` | Insert the last argument from recent history (press repeatedly to cycle older commands) |
+| `Alt-S` | Put `sudo` in front of the line or take it away. On an empty line, bring back the previous command with `sudo` |
 | `Alt-X` | Edit a contextual command example |
 | `F1` | Show or hide the contextual info panel |
 | `F2` | Open live theme switcher (`Up`/`Down` preview, `Enter` saves, `Esc` reverts) |

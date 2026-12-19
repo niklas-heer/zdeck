@@ -53,6 +53,7 @@ An empty line has nothing to complete, so `Tab` shows the commands you ran in th
 | --- | --- |
 | `Space` | Expands a matching `[abbr]` at command position, then inserts a space. |
 | `Alt-.` | Insert the last argument from recent history (press repeatedly to cycle older commands). |
+| `Alt-S` | Put `sudo` in front of the line, or take it away. On an empty line, bring back the previous command with `sudo` in front. |
 | `Backspace`, `Ctrl-H` | Delete one character before cursor. |
 | `Delete` | Delete one character at cursor. |
 | `Ctrl-D` | Delete at cursor, or exit when the prompt is empty. |

@@ -476,6 +476,9 @@ pub enum Action {
     OpenTrustOverlay,
     /// Insert the last argument of the previous command at the cursor (Alt+.).
     InsertLastArg,
+    /// Put `sudo` in front of the line, or take it away (Alt+S). On an empty
+    /// line, recall the previous command with `sudo` in front.
+    ToggleSudo,
     /// Toggle the multi-select mark on the selected overlay row (Tab in the
     /// `Files` overlay). Overlays without marking ignore it.
     OverlayToggleMark,

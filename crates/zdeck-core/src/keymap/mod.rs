@@ -276,6 +276,7 @@ const fn resolve_alt_char(ch: char) -> Action {
         't' => Action::OpenTasksOverlay,
         'p' => Action::OpenTrustOverlay,
         '.' => Action::InsertLastArg,
+        's' => Action::ToggleSudo,
         'b' => Action::MoveWordLeft,
         'f' => Action::MoveWordRight,
         'y' => Action::YankPop,

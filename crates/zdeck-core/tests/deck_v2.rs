@@ -23,6 +23,7 @@ const CTRL_T: &[u8] = b"\x14";
 const CTRL_U: &[u8] = b"\x15";
 const UNDO: &[u8] = b"\x1f";
 const ALT_DOT: &[u8] = b"\x1b.";
+const ALT_S: &[u8] = b"\x1bs";
 const F2: &[u8] = b"\x1bOQ";
 
 // ---------------------------------------------------------------------------
@@ -653,6 +654,39 @@ fn alt_dot_inserts_and_cycles_last_arguments() {
     assert_eq!(h.deck.editor_text(), "cat /tmp/b", "no older command");
     h.stdin(UNDO);
     assert_eq!(h.deck.editor_text(), "cat notes.md");
+}
+
+#[test]
+fn alt_s_toggles_sudo_and_keeps_the_cursor_on_its_character() {
+    let mut h = H::with_history(base_config(), &["pacman -Syu"]);
+    h.typed("  apt install vim");
+    h.stdin(b"\x1b[D\x1b[D\x1b[D");
+    let before = h.deck.editor_cursor();
+    h.stdin(ALT_S);
+    assert_eq!(h.deck.editor_text(), "  sudo apt install vim");
+    assert_eq!(h.deck.editor_cursor(), before + "sudo ".len());
+    h.stdin(ALT_S);
+    assert_eq!(h.deck.editor_text(), "  apt install vim");
+    assert_eq!(h.deck.editor_cursor(), before);
+    h.stdin(ALT_S);
+    h.stdin(UNDO);
+    assert_eq!(h.deck.editor_text(), "  apt install vim", "one undo step");
+}
+
+#[test]
+fn alt_s_on_an_empty_line_recalls_the_last_command_with_sudo() {
+    let mut h = H::with_history(base_config(), &["ls", "pacman -Syu"]);
+    h.stdin(ALT_S);
+    assert_eq!(h.deck.editor_text(), "sudo pacman -Syu");
+    assert_eq!(submits(&h.stdin(ENTER)), ["sudo pacman -Syu"]);
+
+    let mut empty = H::boot(base_config());
+    empty.stdin(ALT_S);
+    assert_eq!(
+        empty.deck.editor_text(),
+        "",
+        "no history, nothing to recall"
+    );
 }
 
 // ---------------------------------------------------------------------------

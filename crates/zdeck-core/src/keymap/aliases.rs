@@ -545,7 +545,7 @@ mod tests {
             text,
             [
                 "keys.files = \"ctrl-r\": Ctrl-R already does the history shortcut; pick a free key",
-                "keys.files = \"alt-s\": Alt-S already does save output; pick a free key",
+                "keys.files = \"alt-s\": Alt-S already does toggle sudo; pick a free key",
             ]
         );
     }
