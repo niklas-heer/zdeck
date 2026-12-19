@@ -374,8 +374,8 @@ fn f2_theme_abbr_and_alt_dot(s: &Session) {
 }
 
 /// A `.bashrc` with an alias, a function, and a programmable completion.
-const COMPLETION_RC: &str = r#"alias gs='git status -s'
-gsfunc_hello() { echo gsfunc_ran; }
+const COMPLETION_RC: &str = r#"alias zqs='git status -s'
+zqsfunc_hello() { echo zqsfunc_ran; }
 _zdeck_e2e_mycmd() {
   COMPREPLY=($(compgen -W 'zeta_one zeta_two' -- "${COMP_WORDS[COMP_CWORD]}"))
 }
@@ -398,24 +398,22 @@ fn bash_completion_menu_and_live_names() {
     run(&s, "echo names_loaded");
 
     // Command position: aliases (with their expansion) and functions, tagged.
-    s.send_bytes(b"gs").unwrap();
-    wait_buffer(&s, "gs");
+    // No installed command matches `zqs`, so `PATH` results arriving later
+    // cannot push either row out of view.
+    s.send_bytes(b"zqs").unwrap();
+    wait_buffer(&s, "zqs");
     s.send_bytes(TAB).unwrap();
-    s.wait_for_screen_contains("git status -s", T).unwrap();
-    s.wait_for_screen_contains("gsfunc_hello", T).unwrap();
-    let screen = s.screen_text();
-    assert!(
-        screen.lines().any(|l| l.contains(" gs ")
-            && l.contains("\u{2192} git status -s")
-            && l.contains("alias")),
-        "alias row missing:\n{screen}"
-    );
-    assert!(
-        screen
+    s.wait_until("alias and function rows", T, |s| {
+        let screen = s.screen_text();
+        let alias = screen.lines().any(|l| {
+            l.contains(" zqs ") && l.contains("\u{2192} git status -s") && l.contains("alias")
+        });
+        let function = screen
             .lines()
-            .any(|l| l.contains("gsfunc_hello") && l.contains("function")),
-        "function row missing:\n{screen}"
-    );
+            .any(|l| l.contains("zqsfunc_hello") && l.contains("function"));
+        alias && function
+    })
+    .unwrap();
     cancel_line(&s);
 
     // Argument position: the custom `complete -F` function's COMPREPLY.

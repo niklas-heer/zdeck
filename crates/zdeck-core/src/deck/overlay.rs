@@ -424,13 +424,16 @@ impl Deck {
     }
 
     pub(super) fn open_overlay(&mut self, kind: OverlayKind, effects: &mut Vec<Effect>) {
-        self.open_search(kind, false, effects);
+        self.open_search(kind, "", effects);
     }
 
+    /// Opens a search overlay. For history, `filter` (such as `"@failed "`)
+    /// starts the search as if typed, so it narrows the list and stays
+    /// editable; the prompt draft is then left out of the search.
     pub(super) fn open_search(
         &mut self,
         kind: OverlayKind,
-        failed: bool,
+        filter: &str,
         effects: &mut Vec<Effect>,
     ) {
         match kind {
@@ -469,11 +472,11 @@ impl Deck {
         }
         if kind == OverlayKind::History {
             overlay.set_history_cwd(&self.last_meta.cwd);
-            if failed {
-                overlay.seed_history("", self.local_history_entries());
-                overlay.insert_str("@failed ");
-            } else {
+            if filter.is_empty() {
                 overlay.seed_history(self.editor.text(), self.local_history_entries());
+            } else {
+                overlay.seed_history("", self.local_history_entries());
+                overlay.insert_str(filter);
             }
             overlay.note_history_request();
         }

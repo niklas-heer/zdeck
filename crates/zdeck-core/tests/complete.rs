@@ -1355,3 +1355,44 @@ fn typing_before_debounce_preserves_the_menu_for_early_shell_replies() {
     deck.handle(Event::Timer(TimerId::COMPLETION_DEBOUNCE), &mut out);
     assert_eq!(values(deck.menu().items()), ["zen"]);
 }
+
+#[test]
+fn internal_shell_functions_stay_hidden_until_the_query_starts_with_underscore() {
+    let items = [
+        candidate("_7zip", CandidateKind::Function, SourceId::Builtin),
+        candidate("__atuin_mark", CandidateKind::Function, SourceId::Builtin),
+        candidate("atuin", CandidateKind::UserCommand, SourceId::PathCommands),
+        candidate("mkcd", CandidateKind::Function, SourceId::Builtin),
+        candidate(
+            "_private_tool",
+            CandidateKind::Command,
+            SourceId::PathCommands,
+        ),
+    ];
+    let command = CursorPositionKind::CommandPosition;
+
+    let all = merge_and_rank(&items, "", &command);
+    let mut shown = values(&all);
+    shown.sort_unstable();
+    assert_eq!(shown, ["_private_tool", "atuin", "mkcd"]);
+    let atuin = merge_and_rank(&items, "atuin", &command);
+    assert_eq!(values(&atuin), ["atuin"]);
+
+    let underscore = merge_and_rank(&items, "_", &command);
+    assert!(values(&underscore).contains(&"_7zip"), "{underscore:?}");
+    assert!(
+        values(&underscore).contains(&"__atuin_mark"),
+        "{underscore:?}"
+    );
+
+    // Refiltering an open menu applies the same rule.
+    let typed = merge_and_rank(&items, "__", &command);
+    assert_eq!(
+        values(&refilter(&typed, "__atuin", &command)),
+        ["__atuin_mark"]
+    );
+
+    // Outside command position an underscore name is an ordinary value.
+    let arg = merge_and_rank(&items, "", &CursorPositionKind::SubcommandOrArg);
+    assert!(values(&arg).contains(&"_7zip"), "{arg:?}");
+}

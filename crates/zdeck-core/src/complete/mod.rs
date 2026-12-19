@@ -14,6 +14,9 @@
 //!    lists by source, frecency, and name rather than shortest name first.
 //!    The final `value` and `kind` tiebreak makes this a strict total order, so
 //!    provider arrival order never changes the result.
+//!
+//! In command position, shell functions named `_*` are internal helpers and
+//! stay out of the result unless the query starts with `_`.
 
 mod lcp;
 mod matching;
@@ -25,7 +28,7 @@ pub use matching::{MatchClass, ScoreMatcher, ascii_char_mask, match_score_only};
 pub(crate) use merge::{GroupHasher, dedup_kind};
 pub use packages::{detect_package_query, is_safe_package_name, sanitize_package_description};
 
-use crate::proto::{Candidate, CursorPositionKind};
+use crate::proto::{Candidate, CandidateKind, CursorPositionKind};
 
 use matching::{AsciiQuery, QueryMatcher};
 use merge::MergedCandidate;
@@ -104,6 +107,33 @@ pub fn refilter(
     )
 }
 
+/// Merges and ranks borrowed candidates, leaving out internal shell helpers.
+///
+/// In command position, a shell function whose name starts with `_` is a
+/// completion function (`_git`) or a plugin internal (`__atuin_mark_output_end`)
+/// that nobody types by hand. Those rows stay hidden until the query itself
+/// starts with `_`.
+pub(crate) fn merge_and_rank_refs<'a, I>(
+    candidates: I,
+    capacity_hint: usize,
+    query: &str,
+    position: &CursorPositionKind,
+) -> Vec<RankedCandidate>
+where
+    I: Iterator<Item = &'a Candidate> + Clone,
+{
+    if matches!(position, CursorPositionKind::CommandPosition) && !query.starts_with('_') {
+        let visible = candidates.filter(|candidate| !is_internal_function(candidate));
+        return rank_refs(visible, capacity_hint, query, position);
+    }
+    rank_refs(candidates, capacity_hint, query, position)
+}
+
+/// Whether `candidate` is a shell function named like an internal helper.
+fn is_internal_function(candidate: &Candidate) -> bool {
+    candidate.kind == CandidateKind::Function && candidate.value.starts_with('_')
+}
+
 /// Zero-copy merge, match, and total-order ranking over borrowed candidates.
 ///
 /// For non-empty ASCII queries, performs a single pass to check whether every
@@ -111,7 +141,7 @@ pub fn refilter(
 /// ASCII values. When that invariant holds, merged displays are guaranteed to
 /// equal `value`, so non-matching candidates never enter the dedup table and
 /// the table is sized to the exact survivor count.
-pub(crate) fn merge_and_rank_refs<'a, I>(
+fn rank_refs<'a, I>(
     candidates: I,
     capacity_hint: usize,
     query: &str,

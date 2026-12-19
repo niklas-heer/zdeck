@@ -53,6 +53,10 @@ const BUDGET_DECK_KEYSTROKE_NS: u64 = 300_000;
 /// p95 budget for one search of 150,000 package names, the size of the Arch
 /// repositories plus the AUR.
 const BUDGET_PACKAGE_SEARCH_150K_NS: u64 = 5_000_000;
+/// p95 budget for listing one whole repository of the 150,000 names, such as
+/// `aur/` with no name yet: about 133,000 packages to rank (measured p95 about
+/// 15 ms on a busy machine).
+const BUDGET_PACKAGE_REPO_LISTING_150K_NS: u64 = 30_000_000;
 
 #[derive(Debug, Default)]
 struct Args {
@@ -717,6 +721,7 @@ fn bench_package_search(
     name: &'static str,
     catalog: &PackageCatalog,
     texts: &[&str],
+    budget_ns: u64,
     scale: usize,
 ) -> Result<BenchRecord, String> {
     let queries: Vec<PackageQuery> = texts
@@ -731,22 +736,17 @@ fn bench_package_search(
     let cancel = CancelToken::new();
     let mut remaining = queries.iter().cycle();
     let mut empty = 0_usize;
-    let record = measure(
-        name,
-        100usize.saturating_mul(scale),
-        BUDGET_PACKAGE_SEARCH_150K_NS,
-        || {
-            let found = remaining.next().and_then(|query| {
-                catalog
-                    .search(black_box(query), MAX_PACKAGE_RESULTS, &cancel)
-                    .ok()
-            });
-            if found.as_ref().is_none_or(|(items, _)| items.is_empty()) {
-                empty = empty.saturating_add(1);
-            }
-            black_box(found);
-        },
-    );
+    let record = measure(name, 100usize.saturating_mul(scale), budget_ns, || {
+        let found = remaining.next().and_then(|query| {
+            catalog
+                .search(black_box(query), MAX_PACKAGE_RESULTS, &cancel)
+                .ok()
+        });
+        if found.as_ref().is_none_or(|(items, _)| items.is_empty()) {
+            empty = empty.saturating_add(1);
+        }
+        black_box(found);
+    });
     if empty > 0 {
         return Err(format!("{name} had {empty} searches without a match"));
     }
@@ -820,12 +820,30 @@ fn run() -> Result<bool, String> {
             "package_search_150k_narrow",
             &packages,
             &["ripgr", "ripgrep"],
+            BUDGET_PACKAGE_SEARCH_150K_NS,
             args.scale,
         )?,
         bench_package_search(
             "package_search_150k_broad",
             &packages,
             &["eo", "rs"],
+            BUDGET_PACKAGE_SEARCH_150K_NS,
+            args.scale,
+        )?,
+        bench_package_search(
+            "package_search_150k_qualified",
+            &packages,
+            &["extra/rip"],
+            BUDGET_PACKAGE_SEARCH_150K_NS,
+            args.scale,
+        )?,
+        // A repository with no name yet lists every package in it: the
+        // slowest search a user can type.
+        bench_package_search(
+            "package_repo_listing_150k",
+            &packages,
+            &["aur/"],
+            BUDGET_PACKAGE_REPO_LISTING_150K_NS,
             args.scale,
         )?,
         bench_sim_world(args.scale),

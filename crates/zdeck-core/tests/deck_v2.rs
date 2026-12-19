@@ -1409,3 +1409,34 @@ fn the_next_command_depends_on_a_successful_local_build() {
     h.stdin(b"\x1bOSnext\r");
     assert_eq!(h.deck.overlay().unwrap().selected_key(), Some("ls -a"));
 }
+
+#[test]
+fn tab_on_an_empty_line_offers_commands_that_ran_here() {
+    for key in [TAB, b"\x1b[Z".as_slice()] {
+        let mut h = H::boot(base_config());
+        for (command, cwd_after) in [
+            ("make test", "/home/me"),
+            ("cd /tmp", "/tmp"),
+            ("pwd", "/home/me"),
+        ] {
+            h.typed(command);
+            h.stdin(ENTER);
+            h.finish(0, "2000.000000", "2000.300000", cwd_after);
+        }
+        h.stdin(key);
+        assert_eq!(h.overlay_kind(), Some(OverlayKind::History));
+        let overlay = h.deck.overlay().unwrap();
+        assert_eq!(overlay.query(), "@here ");
+        let rows: Vec<_> = overlay
+            .to_view(8)
+            .rows
+            .into_iter()
+            .map(|row| row.primary)
+            .collect();
+        assert_eq!(rows, ["cd /tmp", "make test"], "pwd ran in /tmp");
+        h.typed("make");
+        assert_eq!(submits(&h.stdin(ENTER)), Vec::<String>::new());
+        assert_eq!(h.deck.editor_text(), "make test");
+        assert_eq!(h.overlay_kind(), None);
+    }
+}

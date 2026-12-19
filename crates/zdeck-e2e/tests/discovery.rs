@@ -22,6 +22,7 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use tempfile::TempDir;
@@ -88,6 +89,21 @@ fn sandbox_ready(test: &str) -> Option<SandboxStatus> {
 }
 
 /// A temporary directory with a `bin` directory for fake commands.
+/// Orders executable-script creation against process spawns in this test binary.
+///
+/// Writing a script while another test forks can leave a write handle open in
+/// the child, and `exec` of the script then fails with `ETXTBSY`. Tests that
+/// spawn hold the gate shared; tests that create scripts hold it exclusively.
+static FORK_GATE: RwLock<()> = RwLock::new(());
+
+fn spawn_shared() -> RwLockReadGuard<'static, ()> {
+    FORK_GATE.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn spawn_exclusive() -> RwLockWriteGuard<'static, ()> {
+    FORK_GATE.write().unwrap_or_else(PoisonError::into_inner)
+}
+
 struct Fixture {
     dir: TempDir,
 }
@@ -113,6 +129,7 @@ impl Fixture {
     /// Writes an executable `bin/<name>`.
     fn command(&self, name: &str, script: &str) -> PathBuf {
         let path = self.bin().join(name);
+        let _gate = spawn_exclusive();
         fs::write(&path, script).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path
@@ -121,6 +138,7 @@ impl Fixture {
     /// Starts `shell` with this fixture's commands first on `PATH` and the zdeck
     /// cache in `cache`.
     fn boot(&self, shell: &str, cache: &Path) -> Session {
+        let gate = spawn_shared();
         let session = Session::builder()
             .size(160, 40)
             .arg("--shell")
@@ -132,6 +150,7 @@ impl Fixture {
             .env("XDG_CACHE_HOME", cache)
             .spawn()
             .unwrap();
+        drop(gate);
         session.wait_for_prompt(T).unwrap();
         session
     }
@@ -249,6 +268,7 @@ fn discovery_can_be_turned_off() {
     let fixture = Fixture::new();
     let cache = fixture.path("cache");
     fixture.command("fakecli", &FAKE_CLI.replace("@MARKER@", "/nonexistent"));
+    let gate = spawn_shared();
     let session = Session::builder()
         .arg("--shell")
         .arg("zsh")
@@ -260,6 +280,7 @@ fn discovery_can_be_turned_off() {
         .file(".config/zdeck/config.toml", "command_discovery = false\n")
         .spawn()
         .unwrap();
+    drop(gate);
     session.wait_for_prompt(T).unwrap();
     session.send_bytes(b"fakecli ").unwrap();
     std::thread::sleep(Duration::from_secs(2));
@@ -347,11 +368,13 @@ fn the_probe_sandbox_blocks_writes_and_network_but_keeps_the_help() {
     );
 
     // Outside the sandbox the same script does write the file.
+    let gate = spawn_shared();
     let direct = Command::new(&script)
         .arg("--help")
         .env("HOME", &home)
         .output()
         .unwrap();
+    drop(gate);
     assert!(direct.status.success());
     assert!(target.exists(), "the script cannot write even unsandboxed");
     fs::remove_file(&target).unwrap();
@@ -422,6 +445,7 @@ fn run_probe(script: &Path, home: &Path) -> std::process::Output {
         .tempdir()
         .unwrap();
     fs::set_permissions(probe_tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let _gate = spawn_shared();
     Command::new(zdeck_binary().unwrap())
         .arg(HELP_PROBE_ARG)
         .arg("--")
@@ -463,7 +487,9 @@ fn the_linux_probe_sandbox_denies_unix_sockets() {
     );
 
     // Outside the sandbox the same script creates the socket.
+    let gate = spawn_shared();
     let direct = Command::new(&script).arg("--help").output().unwrap();
+    drop(gate);
     let direct = String::from_utf8_lossy(&direct.stdout);
     assert!(direct.contains("--unix-open"), "{direct}");
 
