@@ -256,18 +256,24 @@ impl Deck {
             let Some(last) = self.history.entries().last() else {
                 return false;
             };
-            let line = match last.strip_prefix(PREFIX) {
-                Some(_) => last.clone(),
-                None => format!("{PREFIX}{last}"),
+            // A leading blank keeps a command out of history, so it stays.
+            let rest = last.trim_start_matches(SHELL_BLANKS);
+            let indent = last
+                .get(..last.len().saturating_sub(rest.len()))
+                .unwrap_or_default();
+            let line = if after_sudo(rest).is_some() {
+                last.clone()
+            } else {
+                format!("{indent}{PREFIX}{rest}")
             };
             self.editor.set_text(line);
             return true;
         }
         let text = self.editor.text();
-        let rest = text.trim_start();
+        let rest = text.trim_start_matches(SHELL_BLANKS);
         let start = text.len().saturating_sub(rest.len());
         let cursor = self.editor.cursor();
-        let (span, replacement, target) = rest.strip_prefix(PREFIX).map_or_else(
+        let (span, replacement, target) = after_sudo(rest).map_or_else(
             || {
                 let target = if cursor >= start {
                     cursor.saturating_add(PREFIX.len())
@@ -277,7 +283,9 @@ impl Deck {
                 (ByteSpan { start, end: start }, PREFIX, target)
             },
             |after| {
-                let end = text.len().saturating_sub(after.trim_start().len());
+                let end = text
+                    .len()
+                    .saturating_sub(after.trim_start_matches(SHELL_BLANKS).len());
                 let target = if cursor >= end {
                     cursor.saturating_sub(end.saturating_sub(start))
                 } else {
@@ -292,6 +300,16 @@ impl Deck {
         self.editor.set_cursor(target);
         true
     }
+}
+
+/// Characters that separate words on one shell line.
+const SHELL_BLANKS: [char; 2] = [' ', '\t'];
+
+/// The text after a leading `sudo` command word, or `None` when `line` does
+/// not start with one. `sudoedit` is a different command.
+fn after_sudo(line: &str) -> Option<&str> {
+    let after = line.strip_prefix("sudo")?;
+    (after.is_empty() || after.starts_with(SHELL_BLANKS)).then_some(after)
 }
 
 #[cfg(test)]

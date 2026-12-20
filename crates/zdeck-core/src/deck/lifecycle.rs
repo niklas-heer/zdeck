@@ -258,6 +258,9 @@ impl Deck {
             });
         }
         let was_abort = std::mem::replace(&mut self.session.awaiting_abort_end, false);
+        if self.dirs.finish_step(if was_abort { 0 } else { exit_code }) {
+            self.prompt_notice = Some("Dropped a directory that no longer opens");
+        }
         if was_abort {
             self.session.command_start = None;
         } else {
@@ -558,6 +561,7 @@ impl Deck {
                 self.resolve_unknown_commands(effects);
             }
             ShellFrame::History(entries) => {
+                self.typo_cache.take();
                 self.history.seed(entries);
                 self.on_history_seeded(effects);
             }

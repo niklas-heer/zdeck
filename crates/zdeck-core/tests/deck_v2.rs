@@ -759,6 +759,51 @@ fn alt_arrows_step_through_directories_on_an_empty_line() {
     assert_eq!(h.deck.editor_cursor(), "ls -".len(), "a word left instead");
 }
 
+#[test]
+fn alt_s_understands_tabs_and_indented_history() {
+    let mut h = H::with_history(base_config(), &["  sudo ls"]);
+    h.stdin(ALT_S);
+    assert_eq!(h.deck.editor_text(), "  sudo ls", "no second sudo");
+
+    let mut h = H::with_history(base_config(), &["  ls"]);
+    h.stdin(ALT_S);
+    assert_eq!(
+        h.deck.editor_text(),
+        "  sudo ls",
+        "the blank keeps it private"
+    );
+
+    let mut h = H::boot(base_config());
+    h.stdin(b"\x1b[200~sudo\tls\x1b[201~");
+    h.stdin(ALT_S);
+    assert_eq!(h.deck.editor_text(), "ls");
+    h.stdin(b"\x15sudoedit /etc/hosts");
+    h.stdin(ALT_S);
+    assert_eq!(h.deck.editor_text(), "sudo sudoedit /etc/hosts");
+}
+
+#[test]
+fn a_key_that_changes_nothing_still_clears_a_notice() {
+    let mut h = H::boot(base_config());
+    h.stdin(ALT_W);
+    assert_eq!(
+        h.deck.view().status.shortcut_hint.as_deref(),
+        Some("Nothing to copy")
+    );
+    // Ctrl-Z with no jobs does nothing, yet the screen must lose the notice.
+    let effects = h.stdin(b"\x1a");
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Present(zdeck_core::PresentOp::Draw))),
+        "{effects:?}"
+    );
+    assert_ne!(
+        h.deck.view().status.shortcut_hint.as_deref(),
+        Some("Nothing to copy")
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Cobra completion
 // ---------------------------------------------------------------------------

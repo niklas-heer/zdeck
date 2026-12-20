@@ -530,3 +530,13 @@ fn alt_a_expands_the_alias_under_the_cursor() {
         Some("No alias to expand here")
     );
 }
+
+#[test]
+fn fixing_a_later_command_leaves_an_earlier_cursor_alone() {
+    let mut h = H::boot();
+    h.stdin(b"rg x; gti status");
+    h.stdin(b"\x01");
+    h.stdin(b"\x1br");
+    assert_eq!(h.deck.editor_text(), "rg x; git status");
+    assert_eq!(h.deck.editor_cursor(), 0);
+}

@@ -241,7 +241,7 @@ Run `zdeck settings` and press `4` to choose a layout. You can [write a Morrow w
 - **Fish-style `[abbr]`:** Define abbreviations in `config.toml` (`gs = "git status -s"`). They expand when you press `Space` at command position, never on `Enter`, so `Enter` always runs the exact line you see.
 - **`Alt-.` last argument:** Insert the last argument of your previous command and press again to cycle older commands.
 - **`Alt-A` expands an alias:** Replace the alias under the cursor with what it stands for, then edit it before you run it.
-- **`Alt-S` sudo:** Put `sudo` in front of the line, or take it away. On an empty line, it brings back the command that just failed for lack of permissions, with `sudo` in front.
+- **`Alt-S` sudo:** Put `sudo` in front of the line, or take it away. On an empty line, it brings back the previous command with `sudo` in front.
 - **`Enter` runs what you see.** Passive suggestions open with no row highlighted, so `Enter` still submits your line. After you pick a row with `Tab` or `Down`, `Enter` inserts that choice without running it.
 - **`Esc` never edits your line.** It closes the open menu, recall drawer, or overlay without changing your buffer.
 - **Clean scrollback.** Submitted commands collapse to `❯ command` with no right-side clutter.

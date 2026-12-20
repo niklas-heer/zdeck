@@ -14,9 +14,6 @@ const MIN_WORD_CHARS: usize = 2;
 /// Words up to this many characters allow one edit; longer words allow two.
 const ONE_EDIT_MAX_CHARS: usize = 4;
 
-/// Most suggestions returned, best first.
-pub(super) const MAX_SUGGESTIONS: usize = 8;
-
 /// Known names closest to `word`, best first.
 ///
 /// Every returned name has the smallest edit distance found. Ties keep a
@@ -66,7 +63,6 @@ pub(super) fn closest_names<'a>(names: &'a ShellNames, word: &str) -> Vec<&'a st
         let b_len = b.chars().count().abs_diff(typed.len());
         a_len.cmp(&b_len).then_with(|| a.cmp(b))
     });
-    best.truncate(MAX_SUGGESTIONS);
     best
 }
 
@@ -208,6 +204,21 @@ mod tests {
         assert_eq!(closest_names(&names, "kubetcl"), ["kubectl"]);
         assert_eq!(closest_names(&names, "kubctel"), ["kubectl"]);
         assert!(closest_names(&names, "m").is_empty(), "too short");
+    }
+
+    #[test]
+    fn history_breaks_ties_among_any_number_of_close_names() {
+        let close: Vec<String> = ('a'..='h')
+            .chain(['z'])
+            .map(|ch| format!("git{ch}"))
+            .collect();
+        let names = ShellNames {
+            commands: close,
+            ..ShellNames::default()
+        };
+        let fix =
+            crate::syntax::suggest_command(&names, "gitx", |name| usize::from(name == "gitz"));
+        assert_eq!(fix.as_deref(), Some("gitz"));
     }
 
     #[test]

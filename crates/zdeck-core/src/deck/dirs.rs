@@ -17,9 +17,30 @@ const MAX_STEPS: usize = 64;
 pub(super) struct DirHistory {
     back: Vec<String>,
     forward: Vec<String>,
+    /// The back or forward step whose `cd` is still running.
+    pending: Option<(DirStep, String)>,
 }
 
 impl DirHistory {
+    /// Settles the pending step once its `cd` exits. A failed `cd` means the
+    /// directory is gone or closed to you, so it leaves its stack instead of
+    /// blocking every older entry. Returns whether a directory was dropped.
+    pub(super) fn finish_step(&mut self, exit_code: i32) -> bool {
+        let Some((step, target)) = self.pending.take() else {
+            return false;
+        };
+        let stack = match step {
+            DirStep::Back => &mut self.back,
+            DirStep::Forward => &mut self.forward,
+            DirStep::Parent => return false,
+        };
+        if exit_code == 0 || stack.last() != Some(&target) {
+            return false;
+        }
+        stack.pop();
+        true
+    }
+
     /// Records that the shell moved from `old` to `new`.
     pub(super) fn on_change(&mut self, old: &str, new: &str) {
         if old.is_empty() || old == new {
@@ -73,16 +94,25 @@ impl Deck {
             DirStep::Parent => parent(cwd),
             _ => self.dirs.target(step),
         };
-        let Some(command) = target.and_then(crate::overlay::cd_command) else {
-            self.prompt_notice = Some(match step {
+        let notice = match target.map(|dir| (dir, crate::overlay::cd_command(dir))) {
+            Some((dir, Some(command))) => {
+                if step != DirStep::Parent {
+                    self.dirs.pending = Some((step, dir.to_owned()));
+                }
+                self.submit(command, effects);
+                return;
+            }
+            // `cd_command` refuses names with control characters, such as a
+            // newline, because they cannot be typed back safely.
+            Some((_, None)) => "Can't go there: the directory name has control characters",
+            None => match step {
                 DirStep::Back => "No earlier directory",
                 DirStep::Forward => "No later directory",
                 DirStep::Parent => "Already at the top",
-            });
-            self.redraw(effects);
-            return;
+            },
         };
-        self.submit(command, effects);
+        self.prompt_notice = Some(notice);
+        self.redraw(effects);
     }
 }
 
@@ -122,6 +152,21 @@ mod tests {
         }
         assert_eq!(dirs.back.len(), MAX_STEPS);
         assert_eq!(dirs.target(DirStep::Back), Some("/d99"));
+    }
+
+    #[test]
+    fn a_failed_step_drops_its_directory() {
+        let mut dirs = DirHistory::default();
+        dirs.on_change("/a", "/gone");
+        dirs.on_change("/gone", "/c");
+        dirs.pending = Some((DirStep::Back, "/gone".to_owned()));
+        assert!(dirs.finish_step(1));
+        assert_eq!(dirs.target(DirStep::Back), Some("/a"));
+        assert!(!dirs.finish_step(1), "nothing pending");
+
+        dirs.pending = Some((DirStep::Back, "/a".to_owned()));
+        assert!(!dirs.finish_step(0), "success keeps it for on_change");
+        assert_eq!(dirs.target(DirStep::Back), Some("/a"));
     }
 
     #[test]

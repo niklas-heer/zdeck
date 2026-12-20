@@ -127,7 +127,8 @@ pub struct Deck {
     prompt_notice: Option<&'static str>,
     /// Directories for `Alt-Left` and `Alt-Right`.
     dirs: dirs::DirHistory,
-    /// The last "did you mean" answer. Cleared whenever `names` changes.
+    /// The last "did you mean" answer. Cleared whenever `names` or the
+    /// history changes, since history breaks ties between names.
     typo_cache: std::cell::RefCell<Option<TypoCache>>,
     git: Option<GitStatusInfo>,
     last_exit: i32,
@@ -171,7 +172,6 @@ pub struct Deck {
 #[derive(Debug, Clone)]
 struct TypoCache {
     word: String,
-    history_len: usize,
     suggestion: Option<String>,
 }
 

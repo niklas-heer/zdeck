@@ -180,7 +180,9 @@ impl Deck {
     }
 
     pub(super) fn retry(&mut self, effects: &mut Vec<Effect>) {
-        if self.fix_command() {
+        // Inside Output or Problems, Alt-R recalls the failure, never edits
+        // the hidden draft.
+        if self.overlay.is_none() && self.fix_command() {
             self.on_buffer_changed(effects);
             return;
         }
@@ -214,8 +216,10 @@ impl Deck {
                 .saturating_sub(fix.span.end)
                 .saturating_add(fix.span.start)
                 .saturating_add(fix.suggestion.len())
-        } else {
+        } else if cursor > fix.span.start {
             fix.span.start.saturating_add(fix.suggestion.len())
+        } else {
+            cursor
         };
         self.editor.set_cursor(target);
         true

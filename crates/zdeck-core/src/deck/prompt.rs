@@ -48,7 +48,16 @@ impl Deck {
     }
 
     pub(super) fn on_prompt_action(&mut self, action: Action, effects: &mut Vec<Effect>) {
-        self.prompt_notice = None;
+        // Any key dismisses a notice. Redraw when the key itself changed
+        // nothing visible, so the notice does not linger.
+        let had_notice = self.prompt_notice.take().is_some();
+        self.dispatch_prompt_action(action, effects);
+        if had_notice && self.prompt_notice.is_none() {
+            self.redraw(effects);
+        }
+    }
+
+    fn dispatch_prompt_action(&mut self, action: Action, effects: &mut Vec<Effect>) {
         if self.is_recall_open() && self.on_recall_action(&action, effects) {
             return;
         }
@@ -419,6 +428,7 @@ impl Deck {
         // Capture the directory before Zsh runs the line, so `cd /tmp` is
         // attributed to the directory it ran in.
         let cwd = Some(self.last_meta.cwd.clone()).filter(|cwd| !cwd.is_empty());
+        self.typo_cache.take();
         self.history.push_with_meta(HistoryEntry {
             command: text.clone(),
             cwd,

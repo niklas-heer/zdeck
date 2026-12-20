@@ -341,8 +341,13 @@ pub fn suggest_command(
     best.map(|(name, _)| name.to_owned())
 }
 
-/// The span and unquoted name of the last command word that starts at or
-/// before `cursor`, if it is written without quotes.
+/// The span and name of the command word of the command the cursor is in,
+/// when that word is written without quotes or escapes.
+///
+/// The command is the last one that starts at or before `cursor`. A quoted
+/// command word (`'ll'`) yields `None`, as does a cursor right after `&&` or
+/// `|` before the next command starts. Leading `NAME=value` assignments and
+/// redirections are skipped.
 ///
 /// ```
 /// use zdeck_core::syntax::command_word_before;
@@ -350,19 +355,67 @@ pub fn suggest_command(
 /// let (span, name) = command_word_before("gs && ll -a", 9).unwrap();
 /// assert_eq!((name.as_str(), span.start, span.end), ("ll", 6, 8));
 /// assert_eq!(command_word_before("gs", 0).unwrap().1, "gs");
+/// assert_eq!(command_word_before("FOO=1 gs x", 9).unwrap().1, "gs");
 /// assert!(command_word_before("'gs' x", 6).is_none());
+/// assert!(command_word_before("gs && 'll' x", 12).is_none());
+/// assert_eq!(command_word_before("gs|ll", 1).unwrap().1, "gs");
 /// ```
 #[must_use]
 pub fn command_word_before(input: &str, cursor: usize) -> Option<(ByteSpan, String)> {
-    let found = std::cell::RefCell::new(None::<(ByteSpan, String, bool)>);
-    highlight::highlight_by(input, |word| {
-        if word.span.start <= cursor {
-            *found.borrow_mut() = Some((word.span, word.name.to_owned(), word.raw == word.name));
+    use crate::proto::TokenKind;
+    let tokens = lex(input);
+    let mut found = None;
+    let mut awaiting = true;
+    let mut skip_until: Option<usize> = None;
+    for (index, token) in tokens.iter().enumerate() {
+        if token.span.start > cursor {
+            break;
         }
-        Role::SyntaxCommand
-    });
+        if matches!(token.kind, TokenKind::Operator | TokenKind::Pipe) {
+            awaiting = true;
+            found = None;
+            continue;
+        }
+        if !awaiting || token.kind == TokenKind::Comment {
+            continue;
+        }
+        // An assignment value or redirection target glued to its token is
+        // part of it, not the command.
+        if skip_until == Some(token.span.start) {
+            skip_until = Some(token.span.end);
+            continue;
+        }
+        match token.kind {
+            TokenKind::Assignment => {
+                skip_until = Some(token.span.end);
+                continue;
+            }
+            TokenKind::Redirect => {
+                skip_until = tokens
+                    .get(index.saturating_add(1))
+                    .map(|next| next.span.start);
+                continue;
+            }
+            _ => {}
+        }
+        awaiting = false;
+        let glued = tokens.get(index.saturating_add(1)).is_some_and(|next| {
+            next.span.start == token.span.end
+                && !matches!(
+                    next.kind,
+                    TokenKind::Operator
+                        | TokenKind::Pipe
+                        | TokenKind::Redirect
+                        | TokenKind::Comment
+                )
+        });
+        found = token
+            .span
+            .slice(input)
+            .filter(|raw| {
+                token.kind == TokenKind::Command && !glued && !raw.contains(['\\', '\'', '"'])
+            })
+            .map(|raw| (token.span, raw.to_owned()));
+    }
     found
-        .into_inner()
-        .filter(|(_, _, plain)| *plain)
-        .map(|(span, name, _)| (span, name))
 }
