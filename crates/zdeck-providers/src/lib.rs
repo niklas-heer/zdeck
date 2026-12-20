@@ -12,6 +12,7 @@ pub mod git;
 pub mod knowledge;
 pub mod packages;
 pub mod plugin;
+pub mod plugin_editor;
 pub mod pool;
 pub mod registry;
 pub mod tool_path;

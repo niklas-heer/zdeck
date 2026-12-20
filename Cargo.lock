@@ -1031,6 +1031,7 @@ dependencies = [
  "landlock",
  "libc",
  "morrow-lang",
+ "morrow-syntax",
  "rustix",
  "seccompiler",
  "serde",

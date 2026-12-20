@@ -1,0 +1,12 @@
+# Lets the morrow CLI and language server check, test and run the diagnostic
+# parsers in this folder without --lib flags: `import zdeck` means the
+# diagnostics.mr interface here. Keep [limits] equal to zdeck's limits for
+# diagnostic parsers; tests/morrow_manifests.rs checks every manifest.
+
+[libs]
+zdeck = "../../diagnostics.mr"
+
+[limits]
+fuel = 5000000
+memory = 8388608
+depth = 64

@@ -26,4 +26,6 @@ mise run check
 
 This runs formatting (`cargo fmt`), strict Clippy lints (`cargo clippy --workspace --all-targets --all-features -- -D warnings`), unit/integration/doc tests, and `vrdx validate --json`.
 
+The Morrow files under `crates/zdeck-providers` work with the stock `morrow` CLI and language server: `morrow check`, `morrow test` and `morrow run` need no `--lib` flags. The nearest `morrow.toml` binds `import zdeck` to the right interface. Completers use the manifest at the crate root. Each `widgets/` and `diagnostics/` folder has its own. Put a new widget or parser in such a folder, and keep the manifests' limits in step with the Rust constants (`tests/morrow_manifests.rs` checks this).
+
 Keep production code free of `unwrap`, `expect`, `panic`, and unchecked indexing (configured in workspace Clippy lints; test allowances live in `clippy.toml`). Remove heavy debug artifacts with `mise run clean-debug` when disk space matters.

@@ -23,13 +23,15 @@
 pub mod bindings;
 
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 
 use morrow::{
-    CallError, CompileLimits, CompileOptions, Instance, Limits, Program, RenderOptions, SourceSet,
-    Vm, compile_with_sources,
+    CallError, CompileLimits, CompileOptions, FuzzOptions, Instance, Limits, Program,
+    RenderOptions, SourceSet, Vm, compile_with_sources, run_tests_with,
 };
 
+use crate::plugin::PluginTestRun;
 use crate::plugin::iface::{has_unsafe_chars, sanitize_display};
 
 /// Module name widgets import.
@@ -144,25 +146,16 @@ impl Widget {
     /// fails to compile, does not export `status` with the expected
     /// signature, or declares any extern.
     pub fn compile(source: &str) -> Result<Self, String> {
-        if source.len() > MAX_SOURCE_BYTES {
-            return Err(format!(
-                "widget source is {} bytes; the limit is {MAX_SOURCE_BYTES}",
-                source.len()
-            ));
-        }
-        let mut sources = SourceSet::new();
-        sources
-            .add(WIDGET_INTERFACE_MODULE, WIDGET_INTERFACE)
-            .map_err(|err| err.to_string())?;
-        sources
-            .add(WIDGET_MODULE, source)
-            .map_err(|err| err.to_string())?;
-        let options = CompileOptions {
-            limits: CompileLimits::default(),
-            include_tests: false,
-        };
-        let (program, compiled) = compile_with_sources(&sources, WIDGET_MODULE, &options)
-            .map_err(|err| err.render(RenderOptions::plain()).trim_end().to_owned())?;
+        Self::compile_from(source, None)
+    }
+
+    /// Same as [`Self::compile`], naming `origin` as the file in compile errors.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::compile`].
+    pub fn compile_from(source: &str, origin: Option<&Path>) -> Result<Self, String> {
+        let (program, compiled) = compile_source(source, false, origin)?;
         reject_externs(&program)?;
         let instance = bindings::instantiate::<NoHost>(&program).map_err(|err| err.to_string())?;
         Ok(Self {
@@ -181,14 +174,14 @@ impl Widget {
     /// style, or an over-long icon.
     pub fn render(&self, ctx: &WidgetContext) -> Result<WidgetSegment, String> {
         let mut vm = Vm::new();
-        let limits = Limits {
-            fuel: WIDGET_FUEL_LIMIT,
-            memory_bytes: WIDGET_MEMORY_LIMIT_BYTES,
-            call_depth: WIDGET_CALL_DEPTH,
-        };
-        let (segment, _stats) =
-            bindings::status(&self.instance, &mut vm, &mut NoHost, to_morrow(ctx), limits)
-                .map_err(|err| self.render_invoke_error(err))?;
+        let (segment, _stats) = bindings::status(
+            &self.instance,
+            &mut vm,
+            &mut NoHost,
+            to_morrow(ctx),
+            widget_limits(),
+        )
+        .map_err(|err| self.render_invoke_error(err))?;
         validate_segment(segment)
     }
 
@@ -201,6 +194,62 @@ impl Widget {
             other => format!("widget failed: {other}"),
         }
     }
+}
+
+/// Compiles widget `source` with its `test` blocks and runs them under the
+/// widget fuel and memory limits, with `fuzz` options for property tests.
+/// Compile errors name `origin` as the file.
+///
+/// # Errors
+///
+/// Returns a plain human-readable message when the source fails to compile,
+/// declares an extern, or does not export `status` with the expected signature.
+pub fn test_widget_run(
+    source: &str,
+    origin: Option<&Path>,
+    fuzz: &FuzzOptions,
+) -> Result<PluginTestRun, String> {
+    let (program, sources) = compile_source(source, true, origin)?;
+    reject_externs(&program)?;
+    bindings::verify(&program).map_err(|err| err.to_string())?;
+    let report = run_tests_with(&program, widget_limits(), fuzz);
+    Ok(PluginTestRun { report, sources })
+}
+
+const fn widget_limits() -> Limits {
+    Limits {
+        fuel: WIDGET_FUEL_LIMIT,
+        memory_bytes: WIDGET_MEMORY_LIMIT_BYTES,
+        call_depth: WIDGET_CALL_DEPTH,
+    }
+}
+
+fn compile_source(
+    source: &str,
+    include_tests: bool,
+    origin: Option<&Path>,
+) -> Result<(Arc<Program>, SourceSet), String> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(format!(
+            "widget source is {} bytes; the limit is {MAX_SOURCE_BYTES}",
+            source.len()
+        ));
+    }
+    let mut sources = SourceSet::new();
+    sources
+        .add(WIDGET_INTERFACE_MODULE, WIDGET_INTERFACE)
+        .map_err(|err| err.to_string())?;
+    match origin {
+        Some(path) => sources.add_with_origin(WIDGET_MODULE, source, path.display().to_string()),
+        None => sources.add(WIDGET_MODULE, source),
+    }
+    .map_err(|err| err.to_string())?;
+    let options = CompileOptions {
+        limits: CompileLimits::default(),
+        include_tests,
+    };
+    compile_with_sources(&sources, WIDGET_MODULE, &options)
+        .map_err(|err| err.render(RenderOptions::plain()).trim_end().to_owned())
 }
 
 fn reject_externs(program: &Arc<Program>) -> Result<(), String> {

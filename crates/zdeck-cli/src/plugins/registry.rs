@@ -25,6 +25,7 @@ use zdeck_providers::registry::{
 use crate::config::FileConfig;
 
 use super::CHECK_FAILURE;
+use zdeck_providers::plugin_editor::{self, FolderState};
 
 /// Most bytes `diagnose` reads from stdin (8 MiB). The rest is ignored.
 pub const MAX_DIAGNOSE_INPUT_BYTES: u64 = 8 * 1024 * 1024;
@@ -96,7 +97,11 @@ impl InstallDirs {
 
     /// Directories from the config: `[plugins] dir` for completers, and
     /// `widgets/` and `diagnostics/` next to the config file.
-    fn from_config(config_path: Option<&Path>, cfg: &PluginConfig) -> Result<Self, String> {
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when no config directory can be found.
+    pub fn from_config(config_path: Option<&Path>, cfg: &PluginConfig) -> Result<Self, String> {
         let config_file = config_path
             .map(Path::to_path_buf)
             .or_else(FileConfig::default_path)
@@ -664,6 +669,7 @@ pub fn run_install(options: &InstallOptions, cfg: &PluginConfig) -> ExitCode {
                 let _ = writeln!(out, "kept    {} (already installed)", file.path.display());
             }
             next_steps(&mut out, entry, cfg, opt_in.is_some());
+            editor_hint(&mut out, entry, &dirs, options.root.is_some());
             crate::report::write(&clean_terminal(&out))
         }
         Err(message) => fail(
@@ -741,6 +747,31 @@ fn next_steps(out: &mut String, entry: &RegistryEntry, cfg: &PluginConfig, needs
         out,
         "  A running zdeck shell picks up new completers at the next prompt."
     );
+}
+
+/// Suggests `zdeck plugins editor` when a folder the entry installed into
+/// has no current Morrow editor support.
+fn editor_hint(out: &mut String, entry: &RegistryEntry, dirs: &InstallDirs, custom_root: bool) {
+    let mut kinds: Vec<ComponentKind> = entry.components.iter().map(|c| c.kind).collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    let missing: Vec<&Path> = kinds
+        .into_iter()
+        .map(|kind| (dirs.for_kind(kind), kind))
+        .filter(|(dir, kind)| plugin_editor::folder_state(dir, *kind) != FolderState::Current)
+        .map(|(dir, _)| dir)
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "  For Morrow editor support in these folders, run:");
+    if custom_root {
+        for dir in missing {
+            let _ = writeln!(out, "    zdeck plugins editor --dir {}", dir.display());
+        }
+    } else {
+        let _ = writeln!(out, "    zdeck plugins editor");
+    }
 }
 
 #[derive(Serialize)]

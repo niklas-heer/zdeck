@@ -1,0 +1,12 @@
+# Lets the morrow CLI and language server check, test and run the widgets in
+# this folder without --lib flags: `import zdeck` means the status.mr
+# interface here. Keep [limits] equal to zdeck's limits for widgets;
+# tests/morrow_manifests.rs checks every manifest.
+
+[libs]
+zdeck = "../../status.mr"
+
+[limits]
+fuel = 50000
+memory = 1048576
+depth = 32

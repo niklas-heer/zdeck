@@ -64,7 +64,7 @@ pub fn status(ctx: zdeck.StatusContext) -> zdeck.Segment {
 
 Start zdeck once after changing the lane. Edit the widget while the prompt is open to see changes within about a second. A broken edit adds `!` and keeps the last working program. If the file never worked, you’ll see the widget name and `!`. Remove the file to remove the widget.
 
-Run `zdeck widgets check ~/.config/zdeck/widgets/session.mr` to see compile errors or preview the segment with sample data. Run `zdeck widgets iface` to print the interface your binary supports.
+Run `zdeck widgets check ~/.config/zdeck/widgets/session.mr` to see compile errors or preview the segment with sample data. Run `zdeck plugins test ~/.config/zdeck/widgets/session.mr` to run its `test` blocks. Run `zdeck plugins editor` once so your editor understands `import zdeck` in the widgets folder ([editor support](plugins.md#editor-support)). Run `zdeck widgets iface` to print the interface your binary supports.
 
 The [Morrow interface](../crates/zdeck-providers/status.mr) defines every field. You can use `ctx.cwd`, `ctx.branch`, `ctx.exit_code`, `ctx.duration_ms`, `ctx.jobs` and the other fields to decide what to show. Return empty text to hide a custom widget. Choose `normal`, `accent`, `muted`, `ok`, `warn` or `error` for the theme style. Higher priorities from 0 to 255 survive longer. An optional `icon` appears when icons are enabled.
 

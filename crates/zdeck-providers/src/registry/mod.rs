@@ -11,13 +11,14 @@
 //! entry so a caller can show what it may do before asking for consent; the
 //! CLI owns the actual install.
 
-use morrow::TestReport;
+use morrow::{FuzzOptions, SourceId, TestReport};
+use morrow_syntax::TokenKind;
 
 use crate::diagnostics::{DiagnosticParser, test_parser_source};
 use crate::plugin::{
     Capability, CapabilityPolicy, PluginLimits, check_plugin_source_with_origin, test_plugin_source,
 };
-use crate::widgets::Widget;
+use crate::widgets::{Widget, test_widget_run};
 
 /// What one bundled file plugs into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -50,6 +51,81 @@ impl ComponentKind {
             Self::DiagnosticParser => "diagnostics",
         }
     }
+
+    /// Every kind, in label order.
+    pub const ALL: [Self; 3] = [Self::Completer, Self::Widget, Self::DiagnosticParser];
+
+    /// Kind named by `label`: `completer`, `widget`, or `diagnostics`.
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.label() == label)
+    }
+
+    /// Function this kind's interface requires a file to export.
+    #[must_use]
+    pub const fn export(self) -> &'static str {
+        match self {
+            Self::Completer => "complete",
+            Self::Widget => "status",
+            Self::DiagnosticParser => "diagnose",
+        }
+    }
+
+    /// Kind of a Morrow source, from the one required export it defines.
+    ///
+    /// Reads Morrow tokens, so strings and comments never count, and looks
+    /// for a top-level `pub fn complete`, `pub fn status`, or `pub fn
+    /// diagnose` (`pub pure fn` counts too). Returns `None` when the source
+    /// defines none or more than one of them.
+    #[must_use]
+    pub fn detect(source: &str) -> Option<Self> {
+        let exports = top_level_pub_fns(source);
+        let mut found = Self::ALL
+            .into_iter()
+            .filter(|kind| exports.iter().any(|name| name == kind.export()));
+        let kind = found.next()?;
+        found.next().is_none().then_some(kind)
+    }
+}
+
+/// Names of the public functions `source` declares outside any block.
+///
+/// `expect pub fn` lines declare an interface, not an export, so they are
+/// skipped. Lexer errors are ignored: the compiler reports them later.
+fn top_level_pub_fns(source: &str) -> Vec<String> {
+    let mut diagnostics = Vec::new();
+    let tokens = morrow_syntax::lex(SourceId(0), source, &mut diagnostics);
+    let kinds: Vec<&TokenKind> = tokens
+        .iter()
+        .map(|token| &token.kind)
+        .filter(|kind| !matches!(kind, TokenKind::Newline | TokenKind::Comment(_)))
+        .collect();
+    let mut names = Vec::new();
+    let mut depth = 0_usize;
+    let mut previous: Option<&TokenKind> = None;
+    for (at, kind) in kinds.iter().enumerate() {
+        match kind {
+            TokenKind::LBrace => depth = depth.saturating_add(1),
+            TokenKind::RBrace => depth = depth.saturating_sub(1),
+            TokenKind::Pub if depth == 0 && !is_ident(previous, "expect") => {
+                let rest = kinds.get(at.saturating_add(1)..).unwrap_or_default();
+                let rest = match rest {
+                    [TokenKind::Ident(word), tail @ ..] if word == "pure" => tail,
+                    _ => rest,
+                };
+                if let [TokenKind::Fn, TokenKind::Ident(name), ..] = rest {
+                    names.push(name.clone());
+                }
+            }
+            _ => {}
+        }
+        previous = Some(kind);
+    }
+    names
+}
+
+fn is_ident(kind: Option<&TokenKind>, word: &str) -> bool {
+    matches!(kind, Some(TokenKind::Ident(name)) if name == word)
 }
 
 /// One Morrow file in a registry entry.
@@ -118,13 +194,13 @@ pub const REGISTRY: &[RegistryEntry] = &[
                 kind: ComponentKind::Completer,
                 file: "docker_tasks.mr",
                 summary: "explains docker subcommands and run/build/exec/logs flags; adds `docker compose up <service>` tasks to Alt-T",
-                source: include_str!("../../registry/docker/docker_tasks.mr"),
+                source: include_str!("../../registry/plugins/docker_tasks.mr"),
             },
             Component {
                 kind: ComponentKind::DiagnosticParser,
                 file: "docker_build.mr",
                 summary: "points BuildKit failures, parse errors, and build-check warnings at Dockerfile lines",
-                source: include_str!("../../registry/docker/docker_build.mr"),
+                source: include_str!("../../registry/diagnostics/docker_build.mr"),
             },
         ],
     },
@@ -138,19 +214,19 @@ pub const REGISTRY: &[RegistryEntry] = &[
                 kind: ComponentKind::Completer,
                 file: "git_workflows.mr",
                 summary: "explains rebase/stash/worktree/bisect workflows and safer flags; completes branches and remotes",
-                source: include_str!("../../registry/git-workflows/git_workflows.mr"),
+                source: include_str!("../../registry/plugins/git_workflows.mr"),
             },
             Component {
                 kind: ComponentKind::Widget,
                 file: "git_branch_guard.mr",
                 summary: "shows the branch and warns on main, master, trunk, develop, or release/*",
-                source: include_str!("../../registry/git-workflows/git_branch_guard.mr"),
+                source: include_str!("../../registry/widgets/git_branch_guard.mr"),
             },
             Component {
                 kind: ComponentKind::DiagnosticParser,
                 file: "git_conflicts.mr",
                 summary: "finds merge conflicts, rejected pushes, and fatal errors with the file to fix",
-                source: include_str!("../../registry/git-workflows/git_conflicts.mr"),
+                source: include_str!("../../registry/diagnostics/git_conflicts.mr"),
             },
         ],
     },
@@ -164,13 +240,13 @@ pub const REGISTRY: &[RegistryEntry] = &[
                 kind: ComponentKind::Completer,
                 file: "kubernetes.mr",
                 summary: "explains kubectl subcommands; completes resource types, -o formats, and common flags (pure)",
-                source: include_str!("../../registry/kubernetes/kubernetes.mr"),
+                source: include_str!("../../registry/plugins/kubernetes.mr"),
             },
             Component {
                 kind: ComponentKind::Widget,
                 file: "kube_context.mr",
                 summary: "shows the active context and warns when it looks like production",
-                source: include_str!("../../registry/kubernetes/kube_context.mr"),
+                source: include_str!("../../registry/widgets/kube_context.mr"),
             },
         ],
     },
@@ -321,8 +397,6 @@ fn preview_component(
 
 /// Runs the Morrow `test` blocks of a bundled file.
 ///
-/// Widgets have no test runner and report an empty passing run.
-///
 /// # Errors
 ///
 /// Returns a message when the file fails to compile.
@@ -334,6 +408,8 @@ pub fn run_component_tests(
         ComponentKind::Completer => test_plugin_source(component.stem(), component.source, limits)
             .map_err(|err| err.human_message()),
         ComponentKind::DiagnosticParser => test_parser_source(component.source),
-        ComponentKind::Widget => Widget::compile(component.source).map(|_| TestReport::default()),
+        ComponentKind::Widget => {
+            test_widget_run(component.source, None, &FuzzOptions::sample()).map(|run| run.report)
+        }
     }
 }

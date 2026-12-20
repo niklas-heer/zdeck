@@ -36,6 +36,7 @@ use std::process::ExitCode;
 
 use reactor::Options;
 use shell::{ShellFlag, parse_shell_value};
+use zdeck_providers::registry::ComponentKind;
 use zdeck_shell::ShellKind;
 use zdeck_shell::script::BOOTSTRAP_GUARD_ENV;
 use zdeck_tui::theme::ThemeError;
@@ -58,6 +59,10 @@ Usage:
                               Check the environment and optional integrations
   zdeck plugins <check|test|diff|list|trust|iface> [options]
                               Check, test/fuzz, diff capabilities, list, or manage plugin trust
+  zdeck plugins <check|test> <file> [--kind completer|widget|diagnostics]
+                              Check or test a completer, widget, or diagnostic parser
+  zdeck plugins editor [--dir <path>] [--kind <kind>]
+                              Let editors and the morrow CLI resolve `import zdeck` in plugin folders
   zdeck plugins new <name> [--dir <path>] [--commands <a,b>] [--force]
                               Write a starter completer plugin that passes check and test
   zdeck plugins try <file> --line <text> [--cursor <n>] [--json]
@@ -707,7 +712,7 @@ fn parse_settings<'a>(
 fn parse_plugins<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
     let Some(sub) = rest.next() else {
         return Err(
-            "plugins requires a subcommand (new, check, test, try, diff, list, trust, iface, browse, install, or diagnose)"
+            "plugins requires a subcommand (new, check, test, try, diff, list, editor, trust, iface, browse, install, or diagnose)"
                 .to_owned(),
         );
     };
@@ -740,9 +745,10 @@ fn parse_plugins<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command,
         }
         "check" => parse_plugins_check(rest),
         "test" => parse_plugins_test(rest),
+        "editor" => parse_plugins_editor(rest),
         "try" => parse_plugins_try(rest),
         other => Err(format!(
-            "unknown plugins subcommand '{other}' (expected new, check, test, try, diff, list, trust, iface, browse, install, or diagnose)"
+            "unknown plugins subcommand '{other}' (expected new, check, test, try, diff, list, editor, trust, iface, browse, install, or diagnose)"
         )),
     }
 }
@@ -846,14 +852,41 @@ fn parse_plugins_diagnose<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result
     Ok(Command::Plugins(plugins::PluginsCommand::Diagnose(options)))
 }
 
-/// Parses `zdeck plugins check <file> [--json] [--config <path>]`.
+/// Parses `zdeck plugins editor [--dir <path>] [--kind <kind>] [--config <path>]`.
+fn parse_plugins_editor<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
+    let mut dir = None;
+    let mut kind = None;
+    let mut config_path = None;
+    while let Some(arg) = rest.next() {
+        match split_flag(arg) {
+            ("--dir", value) => dir = Some(path_value("--dir", value.or_else(|| rest.next()))?),
+            ("--kind", value) => kind = Some(kind_value(value.or_else(|| rest.next()))?),
+            ("--config", value) => {
+                config_path = Some(path_value("--config", value.or_else(|| rest.next()))?);
+            }
+            _ => return Err(format!("unknown plugins editor argument '{arg}'")),
+        }
+    }
+    Ok(Command::Plugins(plugins::PluginsCommand::Editor {
+        dir,
+        kind,
+        config_path,
+    }))
+}
+
+/// Parses `zdeck plugins check <file> [--kind <kind>] [--json] [--config <path>]`.
 fn parse_plugins_check<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
     let mut json = false;
     let mut config_path = None;
     let mut path: Option<PathBuf> = None;
+    let mut kind = None;
     while let Some(arg) = rest.next() {
         if arg == "--json" {
             json = true;
+        } else if arg == "--kind" {
+            kind = Some(kind_value(rest.next())?);
+        } else if let Some(value) = arg.strip_prefix("--kind=") {
+            kind = Some(kind_value(Some(value))?);
         } else if arg == "--config" {
             config_path = Some(path_value("--config", rest.next())?);
         } else if let Some(value) = arg.strip_prefix("--config=") {
@@ -871,22 +904,28 @@ fn parse_plugins_check<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Co
     };
     Ok(Command::Plugins(plugins::PluginsCommand::Check {
         path,
+        kind,
         json,
         config_path,
     }))
 }
 
-/// Parses `zdeck plugins test <file> [--fuzz] [--fuzz-cases <n>] [--fuzz-seed <n>] [--json] [--config <path>]`.
+/// Parses `zdeck plugins test <file> [--kind <kind>] [--fuzz] [--fuzz-cases <n>] [--fuzz-seed <n>] [--json] [--config <path>]`.
 fn parse_plugins_test<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
     let mut json = false;
     let mut config_path = None;
     let mut path: Option<PathBuf> = None;
+    let mut kind = None;
     let mut fuzz_mode = false;
     let mut cases: Option<u64> = None;
     let mut seed: Option<u64> = None;
     while let Some(arg) = rest.next() {
         if arg == "--json" {
             json = true;
+        } else if arg == "--kind" {
+            kind = Some(kind_value(rest.next())?);
+        } else if let Some(value) = arg.strip_prefix("--kind=") {
+            kind = Some(kind_value(Some(value))?);
         } else if arg == "--fuzz" {
             fuzz_mode = true;
         } else if arg == "--fuzz-cases" {
@@ -925,6 +964,7 @@ fn parse_plugins_test<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Com
     }
     Ok(Command::Plugins(plugins::PluginsCommand::Test {
         path,
+        kind,
         json,
         config_path,
         fuzz,
@@ -1171,6 +1211,13 @@ fn no_more<'a>(
 }
 
 /// Validates the value of a path option.
+/// Validates the value of `--kind`: `completer`, `widget`, or `diagnostics`.
+fn kind_value(value: Option<&str>) -> Result<ComponentKind, String> {
+    value
+        .and_then(ComponentKind::from_label)
+        .ok_or_else(|| "--kind must be completer, widget, or diagnostics".to_owned())
+}
+
 fn path_value(flag: &str, value: Option<&str>) -> Result<PathBuf, String> {
     match value {
         Some(value) if !value.is_empty() => Ok(PathBuf::from(value)),
@@ -1758,11 +1805,48 @@ mod tests {
             ]),
             Ok(Command::Plugins(plugins::PluginsCommand::Test {
                 path: PathBuf::from("foo.mr"),
+                kind: None,
                 json: false,
                 config_path: None,
                 fuzz: expected_fuzz,
             }))
         );
         assert!(parse(&["plugins", "test", "foo.mr", "--fuzz-cases", "nope"]).is_err());
+
+        assert_eq!(
+            parse(&["plugins", "check", "--kind", "widget", "w.mr"]),
+            Ok(Command::Plugins(plugins::PluginsCommand::Check {
+                path: PathBuf::from("w.mr"),
+                kind: Some(ComponentKind::Widget),
+                json: false,
+                config_path: None,
+            }))
+        );
+        assert!(matches!(
+            parse(&["plugins", "test", "p.mr", "--kind=diagnostics"]),
+            Ok(Command::Plugins(plugins::PluginsCommand::Test {
+                kind: Some(ComponentKind::DiagnosticParser),
+                ..
+            }))
+        ));
+        assert!(parse(&["plugins", "check", "--kind", "parser", "p.mr"]).is_err());
+        assert_eq!(
+            parse(&["plugins", "editor"]),
+            Ok(Command::Plugins(plugins::PluginsCommand::Editor {
+                dir: None,
+                kind: None,
+                config_path: None,
+            }))
+        );
+        assert_eq!(
+            parse(&["plugins", "editor", "--dir=w", "--kind", "widget"]),
+            Ok(Command::Plugins(plugins::PluginsCommand::Editor {
+                dir: Some(PathBuf::from("w")),
+                kind: Some(ComponentKind::Widget),
+                config_path: None,
+            }))
+        );
+        assert!(parse(&["plugins", "editor", "extra"]).is_err());
+        assert!(parse(&["plugins", "test", "p.mr", "--kind"]).is_err());
     }
 }

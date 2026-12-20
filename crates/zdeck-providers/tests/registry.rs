@@ -153,3 +153,81 @@ fn bundled_parsers_diagnose_real_output() {
         Some("Dockerfile:7")
     );
 }
+
+#[test]
+fn every_bundled_file_detects_as_its_own_kind() {
+    for component in REGISTRY.iter().flat_map(|entry| entry.components) {
+        assert_eq!(
+            ComponentKind::detect(component.source),
+            Some(component.kind),
+            "{}",
+            component.file
+        );
+    }
+}
+
+#[test]
+fn detect_reads_the_one_required_export() {
+    let cases = [
+        (
+            "pub fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {",
+            Some(ComponentKind::Completer),
+        ),
+        (
+            "pub fn status(ctx: zdeck.StatusContext) -> zdeck.Segment {",
+            Some(ComponentKind::Widget),
+        ),
+        (
+            "  pub pure fn diagnose(out: zdeck.Output) -> List<zdeck.Diagnostic> {",
+            Some(ComponentKind::DiagnosticParser),
+        ),
+        (
+            "pub fn complete\n(ctx: zdeck.Context)",
+            Some(ComponentKind::Completer),
+        ),
+        // Private, commented, interface, and lookalike names are not exports.
+        (
+            "fn complete(ctx: zdeck.Context) -> List<zdeck.Candidate> {",
+            None,
+        ),
+        (
+            "// pub fn status(ctx: zdeck.StatusContext) -> zdeck.Segment {",
+            None,
+        ),
+        (
+            "expect pub fn complete(ctx: Context) -> List<Candidate>",
+            None,
+        ),
+        ("pub fn completed(ctx: zdeck.Context) -> Int {", None),
+        // Strings, comments, and methods inside blocks are not exports.
+        (
+            "pub fn status(c: zdeck.StatusContext) -> zdeck.Segment {}\nconst FIXTURE: String = r#\"\npub fn complete(ctx: zdeck.Context) {}\n\"#",
+            Some(ComponentKind::Widget),
+        ),
+        (
+            "pub fn diagnose(out: zdeck.Output) -> List<zdeck.Diagnostic> { [] } // pub fn status()",
+            Some(ComponentKind::DiagnosticParser),
+        ),
+        (
+            "record R { n: Int }\nimpl R {\n    pub fn status(self) -> Int { 1 }\n}\npub fn complete(ctx: zdeck.Context) {}",
+            Some(ComponentKind::Completer),
+        ),
+        // Two required exports are ambiguous.
+        (
+            "pub fn status(c: zdeck.StatusContext) -> zdeck.Segment {}\npub fn complete(c: zdeck.Context) {}",
+            None,
+        ),
+        ("", None),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(ComponentKind::detect(source), expected, "{source:?}");
+    }
+}
+
+#[test]
+fn kinds_round_trip_through_their_labels() {
+    for kind in ComponentKind::ALL {
+        assert_eq!(ComponentKind::from_label(kind.label()), Some(kind));
+    }
+    assert_eq!(ComponentKind::from_label("diagnostic"), None);
+}

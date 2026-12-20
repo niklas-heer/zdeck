@@ -321,6 +321,74 @@ fn plugins_new_scaffold_passes_check_and_test_and_respects_force() {
 }
 
 #[test]
+fn plugins_new_writes_a_morrow_project_for_editors_and_keeps_a_custom_one() {
+    let home = TempDir::new().expect("temp dir");
+    // The configured plugin directory, so `plugins list` sees the files.
+    let out_dir = home.path().join("xdg").join("zdeck").join("plugins");
+    let new_plugin = |name: &str| {
+        let out = zdeck_in(
+            home.path(),
+            &[
+                "plugins".as_ref(),
+                "new".as_ref(),
+                name.as_ref(),
+                "--dir".as_ref(),
+                out_dir.as_os_str(),
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let iface_path = out_dir.join("interface").join("zdeck.mr");
+    let manifest_path = out_dir.join("morrow.toml");
+
+    let stdout = new_plugin("first");
+    assert!(stdout.contains("interface/zdeck.mr"), "{stdout}");
+    assert!(stdout.contains("morrow.toml"), "{stdout}");
+    let iface = zdeck_in(home.path(), &["plugins".as_ref(), "iface".as_ref()]);
+    assert_eq!(
+        fs::read(&iface_path).expect("interface written"),
+        iface.stdout
+    );
+    let manifest = fs::read_to_string(&manifest_path).expect("manifest written");
+    assert!(
+        manifest.contains("[libs]\nzdeck = \"interface/zdeck.mr\"\n"),
+        "{manifest}"
+    );
+    assert!(manifest.contains("fuel = 200000\n"), "{manifest}");
+
+    // The interface copy is not a plugin, so zdeck lists only `first`.
+    let list = zdeck_in(
+        home.path(),
+        &["plugins".as_ref(), "list".as_ref(), "--json".as_ref()],
+    );
+    let listed = String::from_utf8_lossy(&list.stdout);
+    assert!(listed.contains("first.mr"), "{listed}");
+    assert!(!listed.contains("interface"), "{listed}");
+
+    // A second plugin reuses both files and says nothing about them.
+    let stdout = new_plugin("second");
+    assert!(!stdout.contains("morrow.toml"), "{stdout}");
+    assert!(!stdout.contains("interface/zdeck.mr"), "{stdout}");
+
+    // A stale interface is refreshed; a custom manifest is kept with a hint.
+    fs::write(&iface_path, "// old\n").expect("stale interface");
+    fs::write(&manifest_path, "[libs]\nother = \"x.mr\"\n").expect("custom manifest");
+    let stdout = new_plugin("third");
+    assert!(stdout.contains("updated"), "{stdout}");
+    assert!(stdout.contains("kept"), "{stdout}");
+    assert_eq!(fs::read(&iface_path).expect("interface"), iface.stdout);
+    assert_eq!(
+        fs::read_to_string(&manifest_path).expect("manifest"),
+        "[libs]\nother = \"x.mr\"\n"
+    );
+}
+
+#[test]
 fn plugins_new_defaults_to_the_configured_plugin_dir() {
     let home = TempDir::new().expect("temp dir");
     let out = zdeck_in(
@@ -568,4 +636,173 @@ test "bad invariant" (n: Int) {
         stdout.contains(": [5]"),
         "expected minimal shrunk counterexample [5] in: {stdout}"
     );
+}
+
+const SAMPLE_WIDGET: &str = r#"
+import zdeck
+
+pub fn status(ctx: zdeck.StatusContext) -> zdeck.Segment {
+    zdeck.Segment(text: ctx.shell, style: "accent", priority: 100)
+}
+
+test "shows the shell name" {
+    let ctx = zdeck.StatusContext(
+        shell: "zsh", cwd: "/", branch: "", exit_code: 0, duration_ms: 0, jobs: 0,
+        venv: "", is_ssh: false, clock: "", project: "", languages: "",
+        kubernetes: "", starship: "", cpu: "", memory: "",
+    )
+    assert_eq(status(ctx).text, "zsh")
+}
+"#;
+
+const SAMPLE_PARSER: &str = r#"
+import zdeck
+
+pub const COMMANDS: List<String> = ["git"]
+
+pub fn diagnose(out: zdeck.Output) -> List<zdeck.Diagnostic> {
+    out.lines
+        .filter(|line| line.starts_with("fatal: "))
+        .map(|line| zdeck.Diagnostic(severity: zdeck.Severity::Error, message: line))
+}
+
+test "finds fatal lines" {
+    let out = zdeck.Output(command: "git push", lines: ["ok", "fatal: no upstream"], exit_code: 128)
+    assert_eq(diagnose(out).len(), 2)
+}
+"#;
+
+/// Runs `zdeck plugins <args> <path>` with config isolated under `path`'s directory.
+fn zdeck_plugins(args: &[&str], path: &std::path::Path) -> (bool, String, String) {
+    let home = path.parent().unwrap_or(path);
+    let mut command: Vec<&std::ffi::OsStr> = vec!["plugins".as_ref()];
+    command.extend(args.iter().map(std::ffi::OsStr::new));
+    command.push(path.as_os_str());
+    let out = zdeck_in(home, &command);
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn plugins_check_and_test_detect_widgets_and_diagnostic_parsers() {
+    let dir = TempDir::new().expect("temp dir");
+    let widget = dir.path().join("shell_name.mr");
+    fs::write(&widget, SAMPLE_WIDGET).expect("write widget");
+    let parser = dir.path().join("git_fatal.mr");
+    fs::write(&parser, SAMPLE_PARSER).expect("write parser");
+
+    let (ok, stdout, stderr) = zdeck_plugins(&["check"], &widget);
+    assert!(ok, "stderr: {stderr}");
+    assert!(stdout.contains("(shell_name, widget)"), "{stdout}");
+
+    let (ok, stdout, stderr) = zdeck_plugins(&["test"], &widget);
+    assert!(ok, "stderr: {stderr}");
+    assert!(stdout.contains("[pass] shows the shell name"), "{stdout}");
+    assert!(stdout.contains("result: 1 passed, 0 failed"), "{stdout}");
+
+    let (ok, stdout, stderr) = zdeck_plugins(&["check", "--json"], &parser);
+    assert!(ok, "stderr: {stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("check json");
+    assert_eq!(report["kind"], "diagnostics");
+    assert_eq!(report["name"], "git_fatal");
+    assert_eq!(report["commands"][0], "git");
+
+    // A failing parser test exits 1 and points its trap at the file.
+    let (ok, stdout, _) = zdeck_plugins(&["test"], &parser);
+    assert!(!ok, "{stdout}");
+    assert!(stdout.contains("[FAIL] finds fatal lines"), "{stdout}");
+    assert!(stdout.contains("git_fatal.mr"), "{stdout}");
+
+    // `--kind` overrides detection, and errors name the file.
+    let (ok, _, stderr) = zdeck_plugins(&["check", "--kind", "completer"], &widget);
+    assert!(!ok);
+    assert!(stderr.contains("shell_name.mr"), "{stderr}");
+    let (ok, _, stderr) = zdeck_plugins(&["test", "--kind=widget"], &parser);
+    assert!(!ok);
+    assert!(stderr.contains("git_fatal.mr"), "{stderr}");
+
+    // Contract errors after compiling name the file too.
+    let no_export = dir.path().join("empty_parser.mr");
+    fs::write(&no_export, "import zdeck\n").expect("write empty parser");
+    let (ok, _, stderr) = zdeck_plugins(&["check", "--kind", "diagnostics"], &no_export);
+    assert!(!ok);
+    assert!(stderr.contains("empty_parser.mr: "), "{stderr}");
+    assert!(stderr.contains("does not export `diagnose`"), "{stderr}");
+}
+
+#[test]
+fn plugins_editor_sets_up_every_configured_folder_and_doctor_tracks_it() {
+    let home = TempDir::new().expect("temp dir");
+    let zdeck_dir = home.path().join("xdg").join("zdeck");
+    let run = |args: &[&str]| {
+        let args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
+        let out = zdeck_in(home.path(), &args);
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let doctor_line = || {
+        let (_, stdout) = run(&["doctor"]);
+        stdout
+            .lines()
+            .find(|line| line.starts_with("plugin_editor"))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert!(doctor_line().contains("not set up"), "{}", doctor_line());
+
+    // Installing a registry entry before setup suggests the command.
+    let (ok, stdout) = run(&["plugins", "install", "kubernetes", "--yes"]);
+    assert!(ok, "{stdout}");
+    assert!(stdout.contains("zdeck plugins editor"), "{stdout}");
+
+    let (ok, stdout) = run(&["plugins", "editor"]);
+    assert!(ok, "{stdout}");
+    assert_eq!(stdout.matches("created morrow.toml").count(), 3, "{stdout}");
+    assert!(stdout.contains("(widgets)"), "{stdout}");
+    assert!(stdout.contains("(diagnostic parsers)"), "{stdout}");
+    let widget_iface =
+        fs::read_to_string(zdeck_dir.join("widgets/interface/zdeck.mr")).expect("widget iface");
+    assert!(widget_iface.contains("StatusContext"), "{widget_iface}");
+    let parser_manifest =
+        fs::read_to_string(zdeck_dir.join("diagnostics/morrow.toml")).expect("parser manifest");
+    assert!(
+        parser_manifest.contains("fuel = 5000000\n"),
+        "{parser_manifest}"
+    );
+    assert!(
+        doctor_line().contains("set up for completers, widgets, diagnostic parsers"),
+        "{}",
+        doctor_line()
+    );
+
+    // A second run changes nothing and says so.
+    let (ok, stdout) = run(&["plugins", "editor"]);
+    assert!(ok);
+    assert_eq!(stdout.matches("up to date").count(), 3, "{stdout}");
+    assert!(!stdout.contains("now resolve"), "{stdout}");
+
+    // An interface copy from another version is flagged, then refreshed.
+    fs::write(zdeck_dir.join("plugins/interface/zdeck.mr"), "// old\n").expect("stale");
+    let line = doctor_line();
+    assert!(
+        line.contains("warn") && line.contains("zdeck plugins editor"),
+        "{line}"
+    );
+    let (ok, stdout) = run(&["plugins", "editor", "--kind", "completer"]);
+    assert!(ok, "{stdout}");
+    assert!(stdout.contains("updated interface/zdeck.mr"), "{stdout}");
+    assert!(!stdout.contains("(widgets)"), "{stdout}");
+
+    // `--dir` picks the kind from the folder name.
+    let other = home.path().join("elsewhere").join("diagnostics");
+    let (ok, stdout) = run(&["plugins", "editor", "--dir", other.to_str().expect("utf8")]);
+    assert!(ok, "{stdout}");
+    assert!(stdout.contains("(diagnostic parsers)"), "{stdout}");
+    let iface = fs::read_to_string(other.join("interface/zdeck.mr")).expect("parser iface");
+    assert!(iface.contains("pub record Diagnostic"), "{iface}");
 }

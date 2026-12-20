@@ -1,0 +1,12 @@
+# Lets the morrow CLI and language server check, test and run the completer
+# plugins below this folder without --lib flags. Folders of widgets and
+# diagnostic parsers have their own morrow.toml. Keep [limits] equal to
+# zdeck's plugin limits; tests/morrow_manifests.rs checks every manifest.
+
+[libs]
+zdeck = "zdeck.mr"
+
+[limits]
+fuel = 200000
+memory = 2097152
+depth = 64

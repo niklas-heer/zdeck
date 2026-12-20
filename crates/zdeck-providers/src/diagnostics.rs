@@ -29,6 +29,7 @@
 //! and decide where those come from.
 
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 
 use morrow::{
@@ -37,6 +38,7 @@ use morrow::{
     compile_with_sources, run_tests_with,
 };
 
+use crate::plugin::PluginTestRun;
 use crate::plugin::iface::{has_unsafe_chars, sanitize_display};
 
 /// Module name parsers import.
@@ -255,7 +257,16 @@ impl DiagnosticParser {
     /// signature, declares `COMMANDS` with the wrong type, or declares any
     /// extern.
     pub fn compile(name: &str, source: &str) -> Result<Self, String> {
-        let (program, compiled) = compile_source(source, false)?;
+        Self::compile_from(name, source, None)
+    }
+
+    /// Same as [`Self::compile`], naming `origin` as the file in compile errors.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::compile`].
+    pub fn compile_from(name: &str, source: &str, origin: Option<&Path>) -> Result<Self, String> {
+        let (program, compiled) = compile_source(source, false, origin)?;
         verify(&program)?;
         let commands = commands(&program)?;
         let instance = Linker::<NoHost>::new()
@@ -345,7 +356,11 @@ impl DiagnosticParser {
     }
 }
 
-fn compile_source(source: &str, include_tests: bool) -> Result<(Arc<Program>, SourceSet), String> {
+fn compile_source(
+    source: &str,
+    include_tests: bool,
+    origin: Option<&Path>,
+) -> Result<(Arc<Program>, SourceSet), String> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(format!(
             "diagnostic parser source is {} bytes; the limit is {MAX_SOURCE_BYTES}",
@@ -356,9 +371,13 @@ fn compile_source(source: &str, include_tests: bool) -> Result<(Arc<Program>, So
     sources
         .add(DIAGNOSTIC_INTERFACE_MODULE, DIAGNOSTIC_INTERFACE)
         .map_err(|err| err.to_string())?;
-    sources
-        .add(DIAGNOSTIC_MODULE, source)
-        .map_err(|err| err.to_string())?;
+    match origin {
+        Some(path) => {
+            sources.add_with_origin(DIAGNOSTIC_MODULE, source, path.display().to_string())
+        }
+        None => sources.add(DIAGNOSTIC_MODULE, source),
+    }
+    .map_err(|err| err.to_string())?;
     let options = CompileOptions {
         limits: CompileLimits::default(),
         include_tests,
@@ -375,14 +394,27 @@ fn compile_source(source: &str, include_tests: bool) -> Result<(Arc<Program>, So
 /// Returns a plain human-readable message when the source fails to compile
 /// or breaks the parser contract.
 pub fn test_parser_source(source: &str) -> Result<TestReport, String> {
-    let (program, _) = compile_source(source, true)?;
+    test_parser_run(source, None, &FuzzOptions::sample()).map(|run| run.report)
+}
+
+/// Same as [`test_parser_source`] with `fuzz` options for property tests,
+/// naming `origin` as the file in errors and keeping the sources so a
+/// failing case's trap renders with snippets.
+///
+/// # Errors
+///
+/// Returns a plain human-readable message when the source fails to compile
+/// or breaks the parser contract.
+pub fn test_parser_run(
+    source: &str,
+    origin: Option<&Path>,
+    fuzz: &FuzzOptions,
+) -> Result<PluginTestRun, String> {
+    let (program, sources) = compile_source(source, true, origin)?;
     verify(&program)?;
     commands(&program)?;
-    Ok(run_tests_with(
-        &program,
-        parser_limits(),
-        &FuzzOptions::sample(),
-    ))
+    let report = run_tests_with(&program, parser_limits(), fuzz);
+    Ok(PluginTestRun { report, sources })
 }
 
 const fn parser_limits() -> Limits {
