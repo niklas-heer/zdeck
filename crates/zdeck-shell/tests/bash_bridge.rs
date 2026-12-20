@@ -122,6 +122,20 @@ impl Shell {
             RuntimeDir::create_for_shell(ShellKind::Bash, &nonce, opts.login, mkfifo_command)
                 .unwrap();
 
+        // Open both FIFOs before Bash starts, like the real host does. Opening read-write
+        // never blocks and never sees EOF. Bash writes each response frame through its own
+        // short-lived `1<>` open, and Linux discards a FIFO's buffered bytes once the last
+        // descriptor closes, so a frame written before this end is open would be lost.
+        let open_rw = |path: &Path| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap()
+        };
+        let rsp_in = spawn_reader(open_rw(runtime.rsp_fifo()));
+        let req = open_rw(runtime.req_fifo());
+
         let pty = native_pty_system()
             .openpty(PtySize {
                 rows: 24,
@@ -156,16 +170,6 @@ impl Shell {
         let child = pty.slave.spawn_command(cmd).unwrap();
         drop(pty.slave);
 
-        // Opening both FIFOs read-write never blocks and never sees EOF.
-        let open_rw = |path: &Path| {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path)
-                .unwrap()
-        };
-        let rsp_in = spawn_reader(open_rw(runtime.rsp_fifo()));
-        let req = open_rw(runtime.req_fifo());
         let pty_out = spawn_reader(pty.master.try_clone_reader().unwrap());
         let writer = pty.master.take_writer().unwrap();
 
