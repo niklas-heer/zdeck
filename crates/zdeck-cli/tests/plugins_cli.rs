@@ -723,6 +723,14 @@ fn plugins_check_and_test_detect_widgets_and_diagnostic_parsers() {
     let (ok, _, stderr) = zdeck_plugins(&["test", "--kind=widget"], &parser);
     assert!(!ok);
     assert!(stderr.contains("git_fatal.mr"), "{stderr}");
+
+    // Contract errors after compiling name the file too.
+    let no_export = dir.path().join("empty_parser.mr");
+    fs::write(&no_export, "import zdeck\n").expect("write empty parser");
+    let (ok, _, stderr) = zdeck_plugins(&["check", "--kind", "diagnostics"], &no_export);
+    assert!(!ok);
+    assert!(stderr.contains("empty_parser.mr: "), "{stderr}");
+    assert!(stderr.contains("does not export `diagnose`"), "{stderr}");
 }
 
 #[test]

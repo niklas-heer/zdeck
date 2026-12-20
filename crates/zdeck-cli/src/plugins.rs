@@ -708,7 +708,7 @@ fn check_completer(path: &Path, source: &str, json: bool, cfg: &PluginConfig) ->
                     .as_deref()
                     .map_or_else(|| String::from("(all)"), |list| list.join(", "));
                 report::write(&format!(
-                    "ok: {} ({name})\n  sha256:   {}\n  commands: {cmds}\n  may_call: {caps}\n",
+                    "ok: {} ({name}, completer)\n  sha256:   {}\n  commands: {cmds}\n  may_call: {caps}\n",
                     path.display(),
                     audit.sha256
                 ))
@@ -745,7 +745,7 @@ fn check_pure(path: &Path, source: &str, kind: ComponentKind, json: bool) -> Exi
     let commands = match compiled {
         Ok(commands) => commands,
         Err(message) => {
-            print_error("check", &message, json);
+            print_error("check", &with_path(path, &message), json);
             return ExitCode::from(CHECK_FAILURE);
         }
     };
@@ -803,7 +803,7 @@ fn run_test(
             match run {
                 Ok(run) => run,
                 Err(message) => {
-                    print_error("test", &message, json);
+                    print_error("test", &with_path(path, &message), json);
                     return ExitCode::from(CHECK_FAILURE);
                 }
             }
@@ -818,6 +818,16 @@ fn run_test(
         written
     } else {
         ExitCode::from(CHECK_FAILURE)
+    }
+}
+
+/// Prefixes `message` with `path` unless a compiler diagnostic already names it.
+fn with_path(path: &Path, message: &str) -> String {
+    let shown = path.display().to_string();
+    if message.contains(&shown) {
+        message.to_owned()
+    } else {
+        format!("{shown}: {message}")
     }
 }
 
