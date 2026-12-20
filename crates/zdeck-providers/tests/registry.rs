@@ -199,6 +199,19 @@ fn detect_reads_the_one_required_export() {
             None,
         ),
         ("pub fn completed(ctx: zdeck.Context) -> Int {", None),
+        // Strings, comments, and methods inside blocks are not exports.
+        (
+            "pub fn status(c: zdeck.StatusContext) -> zdeck.Segment {}\nconst FIXTURE: String = r#\"\npub fn complete(ctx: zdeck.Context) {}\n\"#",
+            Some(ComponentKind::Widget),
+        ),
+        (
+            "pub fn diagnose(out: zdeck.Output) -> List<zdeck.Diagnostic> { [] } // pub fn status()",
+            Some(ComponentKind::DiagnosticParser),
+        ),
+        (
+            "record R { n: Int }\nimpl R {\n    pub fn status(self) -> Int { 1 }\n}\npub fn complete(ctx: zdeck.Context) {}",
+            Some(ComponentKind::Completer),
+        ),
         // Two required exports are ambiguous.
         (
             "pub fn status(c: zdeck.StatusContext) -> zdeck.Segment {}\npub fn complete(c: zdeck.Context) {}",

@@ -10,6 +10,8 @@ description = "Bounded worker pool and completion/history/context providers for 
 
 [dependencies]
 morrow.workspace = true
+# Same crate morrow-lang compiles with; Cargo keeps one 1.x version.
+morrow-syntax = { version = "1", default-features = false }
 rustix = { workspace = true, features = ["event"] }
 serde.workspace = true
 serde_json.workspace = true

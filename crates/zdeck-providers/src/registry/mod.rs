@@ -11,7 +11,8 @@
 //! entry so a caller can show what it may do before asking for consent; the
 //! CLI owns the actual install.
 
-use morrow::{FuzzOptions, TestReport};
+use morrow::{FuzzOptions, SourceId, TestReport};
+use morrow_syntax::TokenKind;
 
 use crate::diagnostics::{DiagnosticParser, test_parser_source};
 use crate::plugin::{
@@ -72,36 +73,59 @@ impl ComponentKind {
 
     /// Kind of a Morrow source, from the one required export it defines.
     ///
-    /// Looks for a `pub fn complete`, `pub fn status`, or `pub fn diagnose`
-    /// line (`pub pure fn` counts too). Returns `None` when the source defines
-    /// none or more than one of them.
+    /// Reads Morrow tokens, so strings and comments never count, and looks
+    /// for a top-level `pub fn complete`, `pub fn status`, or `pub fn
+    /// diagnose` (`pub pure fn` counts too). Returns `None` when the source
+    /// defines none or more than one of them.
     #[must_use]
     pub fn detect(source: &str) -> Option<Self> {
+        let exports = top_level_pub_fns(source);
         let mut found = Self::ALL
             .into_iter()
-            .filter(|kind| defines_pub_fn(source, kind.export()));
+            .filter(|kind| exports.iter().any(|name| name == kind.export()));
         let kind = found.next()?;
         found.next().is_none().then_some(kind)
     }
 }
 
-/// Whether a line of `source` starts the public function `name`.
-fn defines_pub_fn(source: &str, name: &str) -> bool {
-    source.lines().any(|line| {
-        let mut words = line.split_whitespace();
-        if words.next() != Some("pub") {
-            return false;
+/// Names of the public functions `source` declares outside any block.
+///
+/// `expect pub fn` lines declare an interface, not an export, so they are
+/// skipped. Lexer errors are ignored: the compiler reports them later.
+fn top_level_pub_fns(source: &str) -> Vec<String> {
+    let mut diagnostics = Vec::new();
+    let tokens = morrow_syntax::lex(SourceId(0), source, &mut diagnostics);
+    let kinds: Vec<&TokenKind> = tokens
+        .iter()
+        .map(|token| &token.kind)
+        .filter(|kind| !matches!(kind, TokenKind::Newline | TokenKind::Comment(_)))
+        .collect();
+    let mut names = Vec::new();
+    let mut depth = 0_usize;
+    let mut previous: Option<&TokenKind> = None;
+    for (at, kind) in kinds.iter().enumerate() {
+        match kind {
+            TokenKind::LBrace => depth = depth.saturating_add(1),
+            TokenKind::RBrace => depth = depth.saturating_sub(1),
+            TokenKind::Pub if depth == 0 && !is_ident(previous, "expect") => {
+                let rest = kinds.get(at.saturating_add(1)..).unwrap_or_default();
+                let rest = match rest {
+                    [TokenKind::Ident(word), tail @ ..] if word == "pure" => tail,
+                    _ => rest,
+                };
+                if let [TokenKind::Fn, TokenKind::Ident(name), ..] = rest {
+                    names.push(name.clone());
+                }
+            }
+            _ => {}
         }
-        let mut word = words.next();
-        if word == Some("pure") {
-            word = words.next();
-        }
-        word == Some("fn")
-            && words.next().is_some_and(|rest| {
-                rest.strip_prefix(name)
-                    .is_some_and(|tail| tail.is_empty() || tail.starts_with(['(', '<']))
-            })
-    })
+        previous = Some(kind);
+    }
+    names
+}
+
+fn is_ident(kind: Option<&TokenKind>, word: &str) -> bool {
+    matches!(kind, Some(TokenKind::Ident(name)) if name == word)
 }
 
 /// One Morrow file in a registry entry.
