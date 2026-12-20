@@ -71,3 +71,24 @@ as_conversions = "deny"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# Optimize pure third-party hot-loop crates used by the simulation and E2E
+# suites so `cargo test` stays fast without slowing incremental builds of
+# workspace crates.
+[profile.dev.package.vt100]
+opt-level = 2
+
+[profile.dev.package.vte]
+opt-level = 2
+
+[profile.dev.package.ratatui]
+opt-level = 2
+
+[profile.dev.package.unicode-segmentation]
+opt-level = 2
+
+[profile.dev.package.unicode-width]
+opt-level = 2
+
+[profile.dev.package.nucleo-matcher]
+opt-level = 2

@@ -52,12 +52,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Build CLI binary for E2E tests
+        run: cargo build --locked -p zdeck-cli --bin zdeck
       - name: Run workspace tests
-        run: cargo test --locked --workspace --all-features
+        env:
+          ZDECK_TEST_BIN: ${{ github.workspace }}/target/debug/zdeck
+        run: cargo nextest run --locked --workspace --all-features --no-fail-fast
       - name: Run doc tests
-        run: cargo test --locked --workspace --doc
+        run: cargo test --locked --workspace --all-features --doc

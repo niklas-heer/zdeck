@@ -19,7 +19,18 @@ fn target_dir() -> PathBuf {
 }
 
 /// Runs `cargo build --bin zdeck` and returns the binary path.
+///
+/// Honors `ZDECK_TEST_BIN` when a caller (such as CI with `cargo-nextest`) has
+/// already built the binary, avoiding redundant `cargo build` lock contention
+/// across per-test processes.
 fn build() -> Result<PathBuf, String> {
+    if let Some(prebuilt) = std::env::var_os("ZDECK_TEST_BIN").filter(|p| !p.is_empty()) {
+        let path = PathBuf::from(prebuilt);
+        if path.is_file() {
+            return std::fs::canonicalize(&path).or(Ok(path));
+        }
+        return Err(format!("ZDECK_TEST_BIN missing: {}", path.display()));
+    }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)
         .args(["build", "--quiet", "-p", "zdeck-cli", "--bin", "zdeck"])

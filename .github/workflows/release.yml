@@ -49,6 +49,10 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_TERM_COLOR: always
+      # PR builds verify cross-platform compilation and smoke tests without
+      # publishing; keep full thin LTO + single codegen unit for tag releases.
+      CARGO_PROFILE_RELEASE_LTO: ${{ github.event_name == 'pull_request' && 'false' || 'thin' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'pull_request' && '16' || '1' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Zsh for smoke check
