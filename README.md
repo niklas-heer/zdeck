@@ -157,7 +157,7 @@ In a monorepo, search for `web build` to narrow the list to a package and task. 
 
 **Upgrading from 0.4 or earlier?** zdeck recompiles `.mr` plugins automatically. [Rebuild precompiled `.mrb` plugins](docs/task-providers.md) against the new interface.
 
-`zdeck` embeds [Morrow](https://github.com/morrow-lang/morrow) (`v1.2.0`). Cargo compiles the seven built-in completers when it builds zdeck. Each loads on first use.
+`zdeck` embeds [Morrow](https://github.com/morrow-lang/morrow) (`v1.5.0`). Cargo compiles the seven built-in completers when it builds zdeck. Each loads on first use.
 
 - **`mise`**: completes tasks from `mise.toml` / `.mise.toml` with descriptions
 - **`just`** and **`make`**: completes recipes and targets from `justfile` / `Makefile`
@@ -462,7 +462,7 @@ The simulation checks 15 invariants. I14 protects the draft from late provider r
 | `zdeck-shell` | Zsh `ZDOTDIR` and tiered Bash `--rcfile` bootstraps, close-on-exec FIFO RPC (`vars`, live `$PATH`), and wire codec |
 | `zdeck-pty` | Unix PTY host, idempotent raw-mode `TerminalGuard`, FIFOs, and OS signals |
 | `zdeck-tui` | Custom `DeckBackend`, inline presenter, 17 presets, Omarchy parser, contrast derivation, icons, and widgets |
-| `zdeck-providers` | Bounded worker pool, Morrow `v1.2.0` plugins, local command knowledge (`whatis`/`tldr`/provenance), X-Ray glob preview, Carapace, Cobra, Atuin, Zoxide, and Git |
+| `zdeck-providers` | Bounded worker pool, Morrow `v1.5.0` plugins, local command knowledge (`whatis`/`tldr`/provenance), X-Ray glob preview, Carapace, Cobra, Atuin, Zoxide, and Git |
 | `zdeck-sim` | Deterministic simulation harness (I1–I15), virtual terminal oracle, delta minimizer, soak, and benchmarks |
 | `zdeck-e2e` | Real-Zsh and real-Bash outer-PTY integration suite driving the compiled `zdeck` binary |
 | `zdeck-cli` | The `zdeck` binary: CLI flags, config loader, `toml_edit` writer, Omarchy & plugin watchers, `zdeck settings`, `zdeck plugins`, `zdeck doctor`, and reactor |
