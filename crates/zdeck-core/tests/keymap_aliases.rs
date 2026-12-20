@@ -449,3 +449,38 @@ fn low_distraction_suppresses_picker_transitions() {
         );
     }
 }
+
+#[test]
+fn alt_s_toggles_sudo_at_the_prompt_and_saves_output_in_pickers() {
+    let alt_s = InputEvent::Key(Key {
+        code: KeyCode::Char('s'),
+        modifiers: Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        },
+    });
+    let prompt = KeymapContext::default();
+    let picker = KeymapContext {
+        overlay_open: true,
+        ..KeymapContext::default()
+    };
+    assert_eq!(resolve(&alt_s, prompt), Action::ToggleSudo);
+    assert_eq!(resolve(&alt_s, picker), Action::SaveOutput);
+}
+
+#[test]
+fn alt_w_copies_the_line_unless_the_user_aliased_it() {
+    let alt_w = InputEvent::Key(Key {
+        code: KeyCode::Char('w'),
+        modifiers: Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        },
+    });
+    let ctx = KeymapContext::default();
+    assert_eq!(resolve_with(&alt_w, ctx, &aliases(&[])), Action::CopyLine);
+    assert_eq!(
+        resolve_with(&alt_w, ctx, &aliases(&[("history", "alt-w")])),
+        Action::OpenHistoryOverlay
+    );
+}

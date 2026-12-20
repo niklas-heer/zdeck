@@ -307,6 +307,7 @@ fn ranked(values: &[&str]) -> Vec<RankedCandidate> {
         .map(|value| RankedCandidate {
             candidate: candidate(value, CandidateKind::File, SourceId::Filesystem),
             match_indices: Vec::new(),
+            class: zdeck_core::complete::MatchClass::Prefix,
         })
         .collect()
 }
@@ -866,9 +867,10 @@ mod oracle {
         });
 
         hits.into_iter()
-            .map(|(candidate, _, _, match_indices)| RankedCandidate {
+            .map(|(candidate, class, _, match_indices)| RankedCandidate {
                 candidate,
                 match_indices,
+                class,
             })
             .collect()
     }

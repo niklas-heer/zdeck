@@ -94,11 +94,11 @@ To find the failed command again, press **`Ctrl-R`** and type `@here @failed`. A
 
 ### Live command tags, alias expansions, and validity highlighting
 
-Type any command prefix to see grouped completions tagged by kind (`alias`, `builtin`, `function`, `user command`, and `system`), with optional Nerd Font icons (`icons = true`). Aliases display their expansion (`→ git status -s`), shell builtins carry built-in summaries, installed tools show live one-line descriptions from your OS man-page index (`apropos`/`whatis`, disk-cached in the background), and tools in `$HOME` (`~/.local/bin`, `~/.cargo/bin`) rank ahead of generic system binaries. `zdeck` syncs your shell's live `$PATH` across prompts so binaries added by `mise`, `direnv`, or `nix develop` appear right away.
+Type any command prefix to see grouped completions tagged by kind (`alias`, `builtin`, `function`, `user command`, and `system`), with optional Nerd Font icons (`icons = true`). Aliases display their expansion (`→ git status -s`), shell builtins carry built-in summaries, installed tools show live one-line descriptions from your OS man-page index (`apropos`/`whatis`, disk-cached in the background), and tools in `$HOME` (`~/.local/bin`, `~/.cargo/bin`) rank ahead of generic system binaries. An exact match comes first, then names that start with what you typed, with your own aliases and functions ahead of system commands. Looser matches such as `git-shell` for `gs` come last. `zdeck` syncs your shell's live `$PATH` across prompts so binaries added by `mise`, `direnv`, or `nix develop` appear right away.
 
 Shell functions whose names start with `_`, such as Zsh completion functions and plugin helpers, stay out of the list. Type `_` first to see them.
 
-Commands highlight in real time against your live Zsh aliases, functions, builtins, and `$PATH` commands: valid commands stay highlighted, partial prefixes stay neutral while you type, and typos turn red as soon as they stop matching any known command. Before a name turns red, zdeck checks the current `$PATH` itself, so a tool you installed in another terminal is valid right away, without pressing Enter first.
+Commands highlight in real time against your live Zsh aliases, functions, builtins, and `$PATH` commands: valid commands stay highlighted, partial prefixes stay neutral while you type, and typos turn red as soon as they stop matching any known command. Before a name turns red, zdeck checks the current `$PATH` itself, so a tool you installed in another terminal is valid right away, without pressing Enter first. When a red name is a likely typo, such as `gti` for `git`, the status bar asks `did you mean git? Alt-R`, and `Alt-R` fixes the name. After a failed run, the first `Alt-R` brings the command back and the second fixes it.
 
 <p align="center">
   <img src="docs/assets/screenshot-commands.png" alt="zdeck command-position completion showing aliases, builtins, functions, user commands, and system tools with Nerd Font icons and color tags" width="90%">
@@ -240,6 +240,8 @@ Run `zdeck settings` and press `4` to choose a layout. You can [write a Morrow w
 
 - **Fish-style `[abbr]`:** Define abbreviations in `config.toml` (`gs = "git status -s"`). They expand when you press `Space` at command position, never on `Enter`, so `Enter` always runs the exact line you see.
 - **`Alt-.` last argument:** Insert the last argument of your previous command and press again to cycle older commands.
+- **`Alt-A` expands an alias:** Replace the alias under the cursor with what it stands for, then edit it before you run it.
+- **`Alt-S` sudo:** Put `sudo` in front of the line, or take it away. On an empty line, it brings back the previous command with `sudo` in front.
 - **`Enter` runs what you see.** Passive suggestions open with no row highlighted, so `Enter` still submits your line. After you pick a row with `Tab` or `Down`, `Enter` inserts that choice without running it.
 - **`Esc` never edits your line.** It closes the open menu, recall drawer, or overlay without changing your buffer.
 - **Clean scrollback.** Submitted commands collapse to `❯ command` with no right-side clutter.
@@ -264,7 +266,7 @@ Run `zdeck doctor --shell bash` to inspect your installed Bash version, active t
 
 Start with Bash or Zsh. zdeck includes its own prompt, editor, fuzzy file search and Morrow runtime. You’ll still need the tools that run your project’s commands. For example, zdeck can show a Makefile target before you install Make.
 
-These integrations add to the built-in features. The `Alt-C` picker ranks directories you visit by frequency and recency. Zoxide can add more destinations. Starship runs only if you [enable it](docs/status-bar.md#use-starship-with-morrow).
+These integrations add to the built-in features. The `Alt-C` picker ranks directories you visit by frequency and recency. On an empty line, `Alt-Left` and `Alt-Right` step back and forward through the directories you visited, and `Alt-Up` goes to the parent. Zoxide can add more destinations. Starship runs only if you [enable it](docs/status-bar.md#use-starship-with-morrow).
 
 | Tool | Required | What it adds |
 | --- | --- | --- |
@@ -396,10 +398,14 @@ See [upgrading and removing zdeck](docs/upgrading.md) for archive verification a
 | `Alt-T`, `F3` | Search project tasks and press `Enter` to edit the selected command |
 | `Alt-O`, `Ctrl-O` | Pick from the last output. [Insert, edit, open a URL, change directory or copy](docs/keybindings.md#workspace-actions) |
 | `Alt-H` | Search recent output here. Use `Alt-P` to pin a run or `Alt-S` to save a filtered snapshot |
-| `Alt-R` | Bring this directory’s last eligible failed command back to the prompt for editing |
+| `Alt-R` | Fix a mistyped command name on the line, or bring this directory’s last eligible failed command back to the prompt for editing |
 | `Alt-P` | Open non-modal repository plugin trust review (or view plugin notices) |
 | `Alt-C` | Jump to a recent directory and keep your draft |
+| `Alt-Left` / `Alt-Right` / `Alt-Up` | On an empty line, go back, forward or up one directory |
 | `Alt-.` | Insert the last argument from recent history (press repeatedly to cycle older commands) |
+| `Alt-A` | Expand the alias under the cursor in place, for example `gs` to `git status -s` |
+| `Alt-S` | Put `sudo` in front of the line or take it away. On an empty line, bring back the previous command with `sudo` |
+| `Alt-W` | Copy the line, or the previous command on an empty line, to the clipboard (OSC 52) |
 | `Alt-X` | Edit a contextual command example |
 | `F1` | Show or hide the contextual info panel |
 | `F2` | Open live theme switcher (`Up`/`Down` preview, `Enter` saves, `Esc` reverts) |

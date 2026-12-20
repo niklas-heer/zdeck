@@ -180,6 +180,12 @@ impl Deck {
     }
 
     pub(super) fn retry(&mut self, effects: &mut Vec<Effect>) {
+        // Inside Output or Problems, Alt-R recalls the failure, never edits
+        // the hidden draft.
+        if self.overlay.is_none() && self.fix_command() {
+            self.on_buffer_changed(effects);
+            return;
+        }
         let Some(command) = self
             .workspace
             .archive
@@ -193,6 +199,30 @@ impl Deck {
         self.menu.close();
         self.editor.set_text(command);
         self.on_buffer_changed(effects);
+    }
+
+    /// Replaces a mistyped command word with its suggestion, keeping the
+    /// cursor on the same character. Returns whether the line changed.
+    fn fix_command(&mut self) -> bool {
+        let Some(fix) = self.command_fix() else {
+            return false;
+        };
+        let cursor = self.editor.cursor();
+        if !self.editor.replace_span(fix.span, &fix.suggestion) {
+            return false;
+        }
+        let target = if cursor >= fix.span.end {
+            cursor
+                .saturating_sub(fix.span.end)
+                .saturating_add(fix.span.start)
+                .saturating_add(fix.suggestion.len())
+        } else if cursor > fix.span.start {
+            fix.span.start.saturating_add(fix.suggestion.len())
+        } else {
+            cursor
+        };
+        self.editor.set_cursor(target);
+        true
     }
 
     pub(super) fn select_run(&mut self, action: &crate::Action, effects: &mut Vec<Effect>) {

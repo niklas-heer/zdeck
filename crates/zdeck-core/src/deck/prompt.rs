@@ -11,6 +11,9 @@ use crate::proto::{
 use crate::term;
 use crate::{syntax, view};
 
+/// Longest line `Alt-W` copies. Some terminals cap OSC 52 payloads lower.
+const MAX_COPY_BYTES: usize = 64 * 1024;
+
 impl Deck {
     // ------------------------------------------------------------------
     // Prompt input
@@ -45,6 +48,16 @@ impl Deck {
     }
 
     pub(super) fn on_prompt_action(&mut self, action: Action, effects: &mut Vec<Effect>) {
+        // Any key dismisses a notice. Redraw when the key itself changed
+        // nothing visible, so the notice does not linger.
+        let had_notice = self.prompt_notice.take().is_some();
+        self.dispatch_prompt_action(action, effects);
+        if had_notice && self.prompt_notice.is_none() {
+            self.redraw(effects);
+        }
+    }
+
+    fn dispatch_prompt_action(&mut self, action: Action, effects: &mut Vec<Effect>) {
         if self.is_recall_open() && self.on_recall_action(&action, effects) {
             return;
         }
@@ -115,6 +128,10 @@ impl Deck {
                     self.on_buffer_changed(effects);
                 }
             }
+            Action::CopyLine
+            | Action::ExpandAlias
+            | Action::ToggleSudo
+            | Action::StepDirectory(_) => self.on_line_tool(&action, effects),
             Action::AcceptGhost | Action::AcceptGhostWord => self.accept_ghost(&action, effects),
             Action::ToggleInfoPanel => {
                 self.show_info = !self.show_info;
@@ -139,6 +156,81 @@ impl Deck {
             Action::Noop => {}
             other => self.edit(&other, effects),
         }
+    }
+
+    /// Sends the line, or the previous command on an empty line, to the
+    /// terminal clipboard with OSC 52. The status bar confirms the request;
+    /// whether it lands depends on the terminal's clipboard support.
+    fn copy_line(&mut self, effects: &mut Vec<Effect>) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let text = if self.editor.is_empty() {
+            self.history.entries().last().map(String::as_str)
+        } else {
+            Some(self.editor.text())
+        };
+        self.prompt_notice = Some(match text {
+            None => "Nothing to copy",
+            Some(text) if text.len() > MAX_COPY_BYTES => "Too long to copy",
+            Some(text) => {
+                let encoded = STANDARD.encode(text);
+                effects.push(Effect::WriteTerminal(
+                    format!("\x1b]52;c;{encoded}\x07").into_bytes(),
+                ));
+                "Copied to the terminal clipboard"
+            }
+        });
+        self.redraw(effects);
+    }
+
+    /// Keys that rewrite, copy or redirect the whole line (Alt-A, Alt-S,
+    /// Alt-W and the directory steps).
+    fn on_line_tool(&mut self, action: &Action, effects: &mut Vec<Effect>) {
+        match *action {
+            Action::CopyLine => self.copy_line(effects),
+            Action::ExpandAlias => {
+                if self.expand_alias() {
+                    self.on_buffer_changed(effects);
+                } else {
+                    self.prompt_notice = Some("No alias to expand here");
+                    self.redraw(effects);
+                }
+            }
+            Action::StepDirectory(step) => self.step_directory(step, effects),
+            Action::ToggleSudo if self.toggle_sudo() => self.on_buffer_changed(effects),
+            _ => {}
+        }
+    }
+
+    /// Replaces the alias under or before the cursor with its expansion, as
+    /// one undo step. A cursor inside the alias moves to the end of the
+    /// expansion; a cursor after it keeps its character. Returns whether the
+    /// line changed.
+    fn expand_alias(&mut self) -> bool {
+        let cursor = self.editor.cursor();
+        let Some((span, name)) = syntax::command_word_before(self.editor.text(), cursor) else {
+            return false;
+        };
+        let Some(body) = self
+            .names
+            .alias_values
+            .get(&name)
+            .filter(|_| self.names.aliases.contains(&name))
+            .cloned()
+        else {
+            return false;
+        };
+        if !self.editor.replace_span(span, &body) {
+            return false;
+        }
+        if cursor > span.end {
+            self.editor.set_cursor(
+                cursor
+                    .saturating_sub(span.end)
+                    .saturating_add(span.start)
+                    .saturating_add(body.len()),
+            );
+        }
+        true
     }
 
     /// Handles a key while the Up-key recall list is open.
@@ -336,6 +428,7 @@ impl Deck {
         // Capture the directory before Zsh runs the line, so `cd /tmp` is
         // attributed to the directory it ran in.
         let cwd = Some(self.last_meta.cwd.clone()).filter(|cwd| !cwd.is_empty());
+        self.typo_cache.take();
         self.history.push_with_meta(HistoryEntry {
             command: text.clone(),
             cwd,

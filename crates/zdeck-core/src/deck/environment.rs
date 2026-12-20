@@ -146,6 +146,7 @@ impl Deck {
         self.commands.shell = normalized(std::mem::take(&mut names.commands));
         names.commands = std::mem::take(&mut self.names.commands);
         self.names = names;
+        self.typo_cache.take();
         self.rebuild_commands();
         self.commands.new_epoch(self.generation);
     }
@@ -183,6 +184,7 @@ impl Deck {
             return false;
         }
         self.names.commands = union;
+        self.typo_cache.take();
         true
     }
 

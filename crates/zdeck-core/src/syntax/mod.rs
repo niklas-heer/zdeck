@@ -10,11 +10,12 @@ mod cursor;
 mod highlight;
 mod lexer;
 mod scan;
+mod typo;
 mod unquote;
 mod validity;
 
 use crate::proto::{
-    Completeness, CursorContext, HighlightSpan, IncompleteReason, ShellNames, Token,
+    ByteSpan, Completeness, CursorContext, HighlightSpan, IncompleteReason, Role, ShellNames, Token,
 };
 use lexer::{Block, Lexer};
 use scan::OpenKind;
@@ -251,4 +252,170 @@ pub fn unknown_commands(input: &str, cursor: Option<usize>, names: &ShellNames) 
         role
     });
     found.into_inner()
+}
+
+/// A known command name suggested for a mistyped command word.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandFix {
+    /// Byte span of the mistyped word in the input.
+    pub span: ByteSpan,
+    /// The word as typed.
+    pub typed: String,
+    /// The known name to put in its place.
+    pub suggestion: String,
+}
+
+/// Suggests a known name for the first unknown command word of `input`.
+///
+/// Only plain, unquoted words are considered, with the same rules as
+/// [`unknown_commands`]. Among names equally close to the typed word,
+/// `usage` breaks the tie: the name with the highest count wins, so a
+/// command from your history beats an obscure system binary.
+///
+/// ```
+/// use zdeck_core::proto::ShellNames;
+/// use zdeck_core::syntax::command_fix;
+///
+/// let names = ShellNames {
+///     commands: vec!["git".to_owned(), "ls".to_owned()],
+///     ..ShellNames::default()
+/// };
+/// let fix = command_fix("gti status", None, &names, |_| 0).unwrap();
+/// assert_eq!((fix.typed.as_str(), fix.suggestion.as_str()), ("gti", "git"));
+/// assert_eq!((fix.span.start, fix.span.end), (0, 3));
+/// assert!(command_fix("git status", None, &names, |_| 0).is_none());
+/// ```
+#[must_use]
+pub fn command_fix(
+    input: &str,
+    cursor: Option<usize>,
+    names: &ShellNames,
+    usage: impl Fn(&str) -> usize,
+) -> Option<CommandFix> {
+    let (span, typed) = first_unknown_command(input, cursor, names)?;
+    let suggestion = suggest_command(names, &typed, usage)?;
+    Some(CommandFix {
+        span,
+        typed,
+        suggestion,
+    })
+}
+
+/// The span and name of the first plain, unquoted command word of `input`
+/// that [`unknown_commands`] would report.
+#[must_use]
+pub fn first_unknown_command(
+    input: &str,
+    cursor: Option<usize>,
+    names: &ShellNames,
+) -> Option<(ByteSpan, String)> {
+    let found = std::cell::RefCell::new(None::<(ByteSpan, String)>);
+    highlight::highlight_by(input, |word| {
+        let role = validity::classify(names, word, cursor);
+        let mut found = found.borrow_mut();
+        if role == Role::SyntaxCommandInvalid && found.is_none() && word.raw == word.name {
+            *found = Some((word.span, word.name.to_owned()));
+        }
+        role
+    });
+    found.into_inner()
+}
+
+/// The known name most likely meant by the mistyped command `word`.
+///
+/// Scans every known name, so callers on a hot path should cache the answer
+/// per word. See [`command_fix`] for how `usage` breaks ties.
+#[must_use]
+pub fn suggest_command(
+    names: &ShellNames,
+    word: &str,
+    usage: impl Fn(&str) -> usize,
+) -> Option<String> {
+    let mut best: Option<(&str, usize)> = None;
+    for name in typo::closest_names(names, word) {
+        let count = usage(name);
+        if best.is_none_or(|(_, top)| count > top) {
+            best = Some((name, count));
+        }
+    }
+    best.map(|(name, _)| name.to_owned())
+}
+
+/// The span and name of the command word of the command the cursor is in,
+/// when that word is written without quotes or escapes.
+///
+/// The command is the last one that starts at or before `cursor`. A quoted
+/// command word (`'ll'`) yields `None`, as does a cursor right after `&&` or
+/// `|` before the next command starts. Leading `NAME=value` assignments and
+/// redirections are skipped.
+///
+/// ```
+/// use zdeck_core::syntax::command_word_before;
+///
+/// let (span, name) = command_word_before("gs && ll -a", 9).unwrap();
+/// assert_eq!((name.as_str(), span.start, span.end), ("ll", 6, 8));
+/// assert_eq!(command_word_before("gs", 0).unwrap().1, "gs");
+/// assert_eq!(command_word_before("FOO=1 gs x", 9).unwrap().1, "gs");
+/// assert!(command_word_before("'gs' x", 6).is_none());
+/// assert!(command_word_before("gs && 'll' x", 12).is_none());
+/// assert_eq!(command_word_before("gs|ll", 1).unwrap().1, "gs");
+/// ```
+#[must_use]
+pub fn command_word_before(input: &str, cursor: usize) -> Option<(ByteSpan, String)> {
+    use crate::proto::TokenKind;
+    let tokens = lex(input);
+    let mut found = None;
+    let mut awaiting = true;
+    let mut skip_until: Option<usize> = None;
+    for (index, token) in tokens.iter().enumerate() {
+        if token.span.start > cursor {
+            break;
+        }
+        if matches!(token.kind, TokenKind::Operator | TokenKind::Pipe) {
+            awaiting = true;
+            found = None;
+            continue;
+        }
+        if !awaiting || token.kind == TokenKind::Comment {
+            continue;
+        }
+        // An assignment value or redirection target glued to its token is
+        // part of it, not the command.
+        if skip_until == Some(token.span.start) {
+            skip_until = Some(token.span.end);
+            continue;
+        }
+        match token.kind {
+            TokenKind::Assignment => {
+                skip_until = Some(token.span.end);
+                continue;
+            }
+            TokenKind::Redirect => {
+                skip_until = tokens
+                    .get(index.saturating_add(1))
+                    .map(|next| next.span.start);
+                continue;
+            }
+            _ => {}
+        }
+        awaiting = false;
+        let glued = tokens.get(index.saturating_add(1)).is_some_and(|next| {
+            next.span.start == token.span.end
+                && !matches!(
+                    next.kind,
+                    TokenKind::Operator
+                        | TokenKind::Pipe
+                        | TokenKind::Redirect
+                        | TokenKind::Comment
+                )
+        });
+        found = token
+            .span
+            .slice(input)
+            .filter(|raw| {
+                token.kind == TokenKind::Command && !glued && !raw.contains(['\\', '\'', '"'])
+            })
+            .map(|raw| (token.span, raw.to_owned()));
+    }
+    found
 }

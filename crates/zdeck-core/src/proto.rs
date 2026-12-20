@@ -476,6 +476,17 @@ pub enum Action {
     OpenTrustOverlay,
     /// Insert the last argument of the previous command at the cursor (Alt+.).
     InsertLastArg,
+    /// Put `sudo` in front of the line, or take it away (Alt+S). On an empty
+    /// line, recall the previous command with `sudo` in front.
+    ToggleSudo,
+    /// Copy the line, or the previous command on an empty line, to the
+    /// terminal clipboard with OSC 52 (Alt+W).
+    CopyLine,
+    /// Replace the alias under or before the cursor with its expansion (Alt+A).
+    ExpandAlias,
+    /// Change to the previous, next or parent directory (Alt+Left, Alt+Right
+    /// and Alt+Up on an empty line).
+    StepDirectory(DirStep),
     /// Toggle the multi-select mark on the selected overlay row (Tab in the
     /// `Files` overlay). Overlays without marking ignore it.
     OverlayToggleMark,
@@ -487,6 +498,17 @@ pub enum Action {
     HistoryNext,
     /// Explicit no-op.
     Noop,
+}
+
+/// Which way `Alt-Left`, `Alt-Right` or `Alt-Up` moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirStep {
+    /// The directory before this one.
+    Back,
+    /// The directory left by the last step back.
+    Forward,
+    /// The parent directory.
+    Parent,
 }
 
 /// Pages accessible via the action picker. Output rows are display-only.

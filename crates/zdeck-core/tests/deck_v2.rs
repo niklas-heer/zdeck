@@ -23,6 +23,8 @@ const CTRL_T: &[u8] = b"\x14";
 const CTRL_U: &[u8] = b"\x15";
 const UNDO: &[u8] = b"\x1f";
 const ALT_DOT: &[u8] = b"\x1b.";
+const ALT_S: &[u8] = b"\x1bs";
+const ALT_W: &[u8] = b"\x1bw";
 const F2: &[u8] = b"\x1bOQ";
 
 // ---------------------------------------------------------------------------
@@ -653,6 +655,153 @@ fn alt_dot_inserts_and_cycles_last_arguments() {
     assert_eq!(h.deck.editor_text(), "cat /tmp/b", "no older command");
     h.stdin(UNDO);
     assert_eq!(h.deck.editor_text(), "cat notes.md");
+}
+
+#[test]
+fn alt_s_toggles_sudo_and_keeps_the_cursor_on_its_character() {
+    let mut h = H::with_history(base_config(), &["pacman -Syu"]);
+    h.typed("  apt install vim");
+    h.stdin(b"\x1b[D\x1b[D\x1b[D");
+    let before = h.deck.editor_cursor();
+    h.stdin(ALT_S);
+    assert_eq!(h.deck.editor_text(), "  sudo apt install vim");
+    assert_eq!(h.deck.editor_cursor(), before + "sudo ".len());
+    h.stdin(ALT_S);
+    assert_eq!(h.deck.editor_text(), "  apt install vim");
+    assert_eq!(h.deck.editor_cursor(), before);
+    h.stdin(ALT_S);
+    h.stdin(UNDO);
+    assert_eq!(h.deck.editor_text(), "  apt install vim", "one undo step");
+}
+
+#[test]
+fn alt_s_on_an_empty_line_recalls_the_last_command_with_sudo() {
+    let mut h = H::with_history(base_config(), &["ls", "pacman -Syu"]);
+    h.stdin(ALT_S);
+    assert_eq!(h.deck.editor_text(), "sudo pacman -Syu");
+    assert_eq!(submits(&h.stdin(ENTER)), ["sudo pacman -Syu"]);
+
+    let mut empty = H::boot(base_config());
+    empty.stdin(ALT_S);
+    assert_eq!(
+        empty.deck.editor_text(),
+        "",
+        "no history, nothing to recall"
+    );
+}
+
+fn clipboard_writes(effects: &[Effect]) -> Vec<String> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::WriteTerminal(bytes) => String::from_utf8(bytes.clone()).ok(),
+            _ => None,
+        })
+        .filter(|text| text.starts_with("\x1b]52;c;"))
+        .collect()
+}
+
+#[test]
+fn alt_w_copies_the_line_or_the_previous_command() {
+    let mut h = H::with_history(base_config(), &["make test"]);
+    assert_eq!(
+        clipboard_writes(&h.stdin(ALT_W)),
+        ["\x1b]52;c;bWFrZSB0ZXN0\x07"],
+        "empty line copies `make test`"
+    );
+    assert_eq!(
+        h.deck.view().status.shortcut_hint.as_deref(),
+        Some("Copied to the terminal clipboard")
+    );
+    h.typed("ls");
+    assert_eq!(
+        h.deck.view().status.shortcut_hint,
+        None,
+        "the next key clears it"
+    );
+    assert_eq!(clipboard_writes(&h.stdin(ALT_W)), ["\x1b]52;c;bHM=\x07"]);
+    assert_eq!(h.deck.editor_text(), "ls", "copying leaves the line alone");
+
+    let mut empty = H::boot(base_config());
+    assert_eq!(clipboard_writes(&empty.stdin(ALT_W)), Vec::<String>::new());
+    assert_eq!(
+        empty.deck.view().status.shortcut_hint.as_deref(),
+        Some("Nothing to copy")
+    );
+}
+
+#[test]
+fn alt_arrows_step_through_directories_on_an_empty_line() {
+    const ALT_LEFT: &[u8] = b"\x1b[1;3D";
+    const ALT_RIGHT: &[u8] = b"\x1b[1;3C";
+    const ALT_UP: &[u8] = b"\x1b[1;3A";
+    let mut h = H::boot(base_config());
+    assert_eq!(submits(&h.stdin(ALT_LEFT)), Vec::<String>::new());
+    assert_eq!(
+        h.deck.view().status.shortcut_hint.as_deref(),
+        Some("No earlier directory")
+    );
+    for (command, cwd_after) in [("cd /tmp", "/tmp"), ("cd /srv/www", "/srv/www")] {
+        h.typed(command);
+        h.stdin(ENTER);
+        h.finish(0, "2000.000000", "2000.100000", cwd_after);
+    }
+
+    assert_eq!(submits(&h.stdin(ALT_LEFT)), ["cd -- /tmp"]);
+    h.finish(0, "2001.000000", "2001.100000", "/tmp");
+    assert_eq!(submits(&h.stdin(ALT_RIGHT)), ["cd -- /srv/www"]);
+    h.finish(0, "2002.000000", "2002.100000", "/srv/www");
+    assert_eq!(submits(&h.stdin(ALT_UP)), ["cd -- /srv"]);
+    h.finish(0, "2003.000000", "2003.100000", "/srv");
+
+    h.typed("ls -la");
+    assert_eq!(submits(&h.stdin(ALT_LEFT)), Vec::<String>::new());
+    assert_eq!(h.deck.editor_cursor(), "ls -".len(), "a word left instead");
+}
+
+#[test]
+fn alt_s_understands_tabs_and_indented_history() {
+    let mut h = H::with_history(base_config(), &["  sudo ls"]);
+    h.stdin(ALT_S);
+    assert_eq!(h.deck.editor_text(), "  sudo ls", "no second sudo");
+
+    let mut h = H::with_history(base_config(), &["  ls"]);
+    h.stdin(ALT_S);
+    assert_eq!(
+        h.deck.editor_text(),
+        "  sudo ls",
+        "the blank keeps it private"
+    );
+
+    let mut h = H::boot(base_config());
+    h.stdin(b"\x1b[200~sudo\tls\x1b[201~");
+    h.stdin(ALT_S);
+    assert_eq!(h.deck.editor_text(), "ls");
+    h.stdin(b"\x15sudoedit /etc/hosts");
+    h.stdin(ALT_S);
+    assert_eq!(h.deck.editor_text(), "sudo sudoedit /etc/hosts");
+}
+
+#[test]
+fn a_key_that_changes_nothing_still_clears_a_notice() {
+    let mut h = H::boot(base_config());
+    h.stdin(ALT_W);
+    assert_eq!(
+        h.deck.view().status.shortcut_hint.as_deref(),
+        Some("Nothing to copy")
+    );
+    // Ctrl-Z with no jobs does nothing, yet the screen must lose the notice.
+    let effects = h.stdin(b"\x1a");
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Present(zdeck_core::PresentOp::Draw))),
+        "{effects:?}"
+    );
+    assert_ne!(
+        h.deck.view().status.shortcut_hint.as_deref(),
+        Some("Nothing to copy")
+    );
 }
 
 // ---------------------------------------------------------------------------

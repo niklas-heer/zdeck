@@ -42,8 +42,8 @@ An empty line has nothing to complete, so `Tab` shows the commands you ran in th
 | --- | --- |
 | `Left`, `Ctrl-B` | Move left one character. |
 | `Right`, `Ctrl-F` | Move right one character (accepts ghost text at end of line). |
-| `Ctrl-Left`, `Alt-B` | Move left one word. |
-| `Ctrl-Right`, `Alt-F` | Move right one word (`Alt-F` accepts one word of ghost text at end of line). |
+| `Ctrl-Left`, `Alt-B` | Move left one word. `Alt-Left` does the same when the line has text. |
+| `Ctrl-Right`, `Alt-F` | Move right one word (`Alt-F` accepts one word of ghost text at end of line). `Alt-Right` does the same when the line has text. |
 | `Home`, `Ctrl-A` | Move to start of line. |
 | `End`, `Ctrl-E` | Move to end of line (accepts ghost text at end of line). |
 
@@ -53,6 +53,9 @@ An empty line has nothing to complete, so `Tab` shows the commands you ran in th
 | --- | --- |
 | `Space` | Expands a matching `[abbr]` at command position, then inserts a space. |
 | `Alt-.` | Insert the last argument from recent history (press repeatedly to cycle older commands). |
+| `Alt-A` | Replace the alias under or before the cursor with what it stands for, so you can edit it before running. A `[keys]` alias on `Alt-A` takes precedence. |
+| `Alt-S` | Put `sudo` in front of the line, or take it away. On an empty line, bring back the previous command with `sudo` in front. |
+| `Alt-W` | Copy the line to the clipboard, or the previous command when the line is empty. This uses OSC 52, so your terminal needs clipboard support. A `[keys]` alias on `Alt-W` takes precedence. |
 | `Backspace`, `Ctrl-H` | Delete one character before cursor. |
 | `Delete` | Delete one character at cursor. |
 | `Ctrl-D` | Delete at cursor, or exit when the prompt is empty. |
@@ -77,10 +80,12 @@ An empty line has nothing to complete, so `Tab` shows the commands you ran in th
 | `Ctrl-T` | Open streaming fuzzy file picker overlay. |
 | `Alt-T`, `F3` | Search project tasks by command, description, package or path. |
 | `Alt-H` | [Search recent output](workspace.md) here. Enter opens tokens, Alt-P pins a baseline and Alt-S saves a filtered snapshot. |
-| `Alt-R` | Put the last failed command here back at the prompt. Also works in Output and Problems. |
+| `Alt-R` | When the status bar asks `did you mean …?`, fix the mistyped command name. Otherwise put the last failed command here back at the prompt. Also works in Output and Problems. |
 | `Alt-O`, `Ctrl-O` | Open last-command output token picker overlay (`Alt-o` or `Ctrl-O`, safe on macOS where Option-o types `ø`). |
 | `Alt-P` | Open repository plugin trust review overlay (or inspect plugin notices). |
 | `Alt-C` | Jump to a recent directory and keep the draft. Zoxide can add more results. |
+| `Alt-Left`, `Alt-Right` | On an empty line, go back to the previous directory or forward again, like a browser. A plain `cd` back counts as going back. |
+| `Alt-Up` | On an empty line, go to the parent directory. |
 | `F1` | Toggle contextual command info panel. |
 | `F2` | Preview themes and [status bar placement](status-bar.md). |
 | `Ctrl-Z` | Run `fg` on an empty prompt when jobs exist; no-op otherwise. |

@@ -35,6 +35,7 @@ use matcher::OverlayMatcher;
 pub use history_query::{
     Admission, HISTORY_FILTERS, HistoryPlace, HistoryQuery, filters_starting_with,
 };
+pub(crate) use shell::cd_command;
 pub use shell::{FileSeed, file_seed, quote_for_insert, quote_word};
 
 use crate::WorkspacePage;

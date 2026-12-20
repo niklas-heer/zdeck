@@ -35,7 +35,7 @@ pub fn quote_word(word: &str) -> Option<String> {
 ///
 /// A leading `~` or `~/` stays unquoted so Zsh still expands it; the remainder is quoted.
 /// Returns `None` when the path is empty or contains control characters.
-pub(super) fn cd_command(path: &str) -> Option<String> {
+pub fn cd_command(path: &str) -> Option<String> {
     let (prefix, rest) = if path == "~" {
         ("~", "")
     } else if let Some(rest) = path.strip_prefix("~/") {

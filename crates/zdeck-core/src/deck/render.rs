@@ -132,8 +132,63 @@ impl Deck {
                 crate::xray::highest_severity(self.xray.risk())
             },
             plugin_badge: self.plugin_badge(),
-            shortcut_hint: self.shortcut_hint().map(str::to_owned),
+            shortcut_hint: self
+                .prompt_hint()
+                .or_else(|| self.shortcut_hint().map(str::to_owned)),
         }
+    }
+
+    /// A one-key notice, or "did you mean git? Alt-R" while the line has a
+    /// mistyped command.
+    fn prompt_hint(&self) -> Option<String> {
+        if self.session.mode() != Mode::Prompt || self.overlay.is_some() || self.recall.is_some() {
+            return None;
+        }
+        if let Some(notice) = self.prompt_notice {
+            return Some(notice.to_owned());
+        }
+        if self.menu.is_open() {
+            return None;
+        }
+        let fix = self.command_fix()?;
+        Some(format!("did you mean {}? Alt-R", fix.suggestion))
+    }
+
+    /// The fix for the first mistyped command on the line, if any.
+    ///
+    /// A word the cursor is still on counts as typed only once it can no
+    /// longer become a known name. Among equally close names, the one that
+    /// starts the most history entries wins.
+    pub(super) fn command_fix(&self) -> Option<syntax::CommandFix> {
+        let text = self.editor.text();
+        if text.is_empty() {
+            return None;
+        }
+        let (span, typed) =
+            syntax::first_unknown_command(text, Some(self.editor.cursor()), &self.names)?;
+        let entries = self.history.entries();
+        let mut cache = self.typo_cache.borrow_mut();
+        let suggestion = match cache.as_ref() {
+            Some(hit) if hit.word == typed => hit.suggestion.clone(),
+            _ => {
+                let suggestion = syntax::suggest_command(&self.names, &typed, |name| {
+                    entries
+                        .iter()
+                        .filter(|line| line.split_whitespace().next() == Some(name))
+                        .count()
+                });
+                *cache = Some(super::TypoCache {
+                    word: typed.clone(),
+                    suggestion: suggestion.clone(),
+                });
+                suggestion
+            }
+        }?;
+        Some(syntax::CommandFix {
+            span,
+            typed,
+            suggestion,
+        })
     }
 
     fn shortcut_hint(&self) -> Option<&str> {

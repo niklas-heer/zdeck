@@ -154,11 +154,13 @@ pub fn resolve_with(event: &InputEvent, ctx: KeymapContext, aliases: &KeyAliases
         InputEvent::Key(key) if !ctx.overlay_open && action == Action::Noop => {
             aliases.lookup(key).map_or_else(
                 || {
-                    // Alt-X was free in 1.0. Preserve any user binding for it.
-                    if key.code == KeyCode::Char('x') && Mods::of(key) == Mods::Alt {
-                        Action::OpenExamples
-                    } else {
-                        Action::Noop
+                    // Alt-X was free in 1.0, Alt-A and Alt-W in 1.2. A user
+                    // binding for any of them takes precedence.
+                    match (key.code, Mods::of(key)) {
+                        (KeyCode::Char('x'), Mods::Alt) => Action::OpenExamples,
+                        (KeyCode::Char('w'), Mods::Alt) => Action::CopyLine,
+                        (KeyCode::Char('a'), Mods::Alt) => Action::ExpandAlias,
+                        _ => Action::Noop,
                     }
                 },
                 aliases::Shortcut::action,
@@ -235,8 +237,17 @@ const fn resolve_prompt(key: &Key, ctx: KeymapContext) -> Action {
         (KeyCode::Char(ch), Mods::Ctrl) => resolve_ctrl_char(ch),
         (KeyCode::Char(ch), Mods::Alt) => resolve_alt_char(ch),
         (code, Mods::Plain) => resolve_plain_special(code),
-        (KeyCode::Left, Mods::Ctrl) => Action::MoveWordLeft,
-        (KeyCode::Right, Mods::Ctrl) => Action::MoveWordRight,
+        (KeyCode::Left, Mods::Alt) if ctx.buffer_empty => {
+            Action::StepDirectory(crate::DirStep::Back)
+        }
+        (KeyCode::Right, Mods::Alt) if ctx.buffer_empty => {
+            Action::StepDirectory(crate::DirStep::Forward)
+        }
+        (KeyCode::Up, Mods::Alt) if ctx.buffer_empty => {
+            Action::StepDirectory(crate::DirStep::Parent)
+        }
+        (KeyCode::Left, Mods::Ctrl | Mods::Alt) => Action::MoveWordLeft,
+        (KeyCode::Right, Mods::Ctrl | Mods::Alt) => Action::MoveWordRight,
         (KeyCode::Backspace, Mods::Alt) => Action::DeletePathSegmentBackward,
         _ => Action::Noop,
     }
@@ -276,6 +287,7 @@ const fn resolve_alt_char(ch: char) -> Action {
         't' => Action::OpenTasksOverlay,
         'p' => Action::OpenTrustOverlay,
         '.' => Action::InsertLastArg,
+        's' => Action::ToggleSudo,
         'b' => Action::MoveWordLeft,
         'f' => Action::MoveWordRight,
         'y' => Action::YankPop,

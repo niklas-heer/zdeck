@@ -216,6 +216,13 @@ impl SortKey {
         }
     }
 
+    /// The match class this key ranks first by.
+    #[inline]
+    #[must_use]
+    pub const fn class(&self) -> MatchClass {
+        self.class
+    }
+
     /// Builds the precomputed sort key for an empty-query candidate.
     #[inline]
     #[must_use]

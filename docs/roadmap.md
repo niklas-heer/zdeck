@@ -6,6 +6,16 @@ On a fresh machine, you should get a useful prompt, completions, history search 
 
 Optional tools should improve the same experience. For example, `Ctrl-R` should open one history search with the same filters and shortcuts whether or not you use Atuin.
 
+## Included in 1.3
+
+- Fix a mistyped command. When `gti` turns red, the status bar asks `did you mean git? Alt-R`, and `Alt-R` fixes the name.
+- Press `Alt-S` to put `sudo` in front of the line or take it away. On an empty line, it brings back the previous command with `sudo`.
+- On an empty line, press `Alt-Left` and `Alt-Right` to go back and forward through the directories you visited, or `Alt-Up` to go to the parent.
+- Press `Alt-A` to expand an alias in place and `Alt-W` to copy the line to the clipboard.
+- Press `Tab` on an empty line to see the commands that ran in this directory. Deleting the whole line closes the completion menu instead of listing every command.
+- See your own aliases and functions before system commands that merely share a few letters. Internal helpers such as `_git` and `__atuin_mark_output_end` stay hidden until you type `_`.
+- See Zsh completions by their plain names, such as `my file` instead of `my\ file`.
+
 ## Included in 1.2
 
 - Complete [package names](completions.md#package-name-completion) offline for Homebrew (including third-party taps), `pacman`, `yay`, `paru`, `omarchy pkg`, APT, DNF, APK, Zypper, Flatpak and Nix profiles.

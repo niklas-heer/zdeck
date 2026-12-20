@@ -244,6 +244,72 @@ impl Deck {
             .note_last_arg(step, start, &text, self.editor.cursor());
         true
     }
+
+    /// Puts `sudo ` in front of the line, or removes it (`Alt-S`).
+    ///
+    /// The cursor stays on the same character. On an empty line, the newest
+    /// history entry comes back with `sudo ` in front, for the common "that
+    /// needed root" retry. Returns whether the buffer changed.
+    pub(super) fn toggle_sudo(&mut self) -> bool {
+        const PREFIX: &str = "sudo ";
+        if self.editor.is_empty() {
+            let Some(last) = self.history.entries().last() else {
+                return false;
+            };
+            // A leading blank keeps a command out of history, so it stays.
+            let rest = last.trim_start_matches(SHELL_BLANKS);
+            let indent = last
+                .get(..last.len().saturating_sub(rest.len()))
+                .unwrap_or_default();
+            let line = if after_sudo(rest).is_some() {
+                last.clone()
+            } else {
+                format!("{indent}{PREFIX}{rest}")
+            };
+            self.editor.set_text(line);
+            return true;
+        }
+        let text = self.editor.text();
+        let rest = text.trim_start_matches(SHELL_BLANKS);
+        let start = text.len().saturating_sub(rest.len());
+        let cursor = self.editor.cursor();
+        let (span, replacement, target) = after_sudo(rest).map_or_else(
+            || {
+                let target = if cursor >= start {
+                    cursor.saturating_add(PREFIX.len())
+                } else {
+                    cursor
+                };
+                (ByteSpan { start, end: start }, PREFIX, target)
+            },
+            |after| {
+                let end = text
+                    .len()
+                    .saturating_sub(after.trim_start_matches(SHELL_BLANKS).len());
+                let target = if cursor >= end {
+                    cursor.saturating_sub(end.saturating_sub(start))
+                } else {
+                    cursor.min(start)
+                };
+                (ByteSpan { start, end }, "", target)
+            },
+        );
+        if !self.editor.replace_span(span, replacement) {
+            return false;
+        }
+        self.editor.set_cursor(target);
+        true
+    }
+}
+
+/// Characters that separate words on one shell line.
+const SHELL_BLANKS: [char; 2] = [' ', '\t'];
+
+/// The text after a leading `sudo` command word, or `None` when `line` does
+/// not start with one. `sudoedit` is a different command.
+fn after_sudo(line: &str) -> Option<&str> {
+    let after = line.strip_prefix("sudo")?;
+    (after.is_empty() || after.starts_with(SHELL_BLANKS)).then_some(after)
 }
 
 #[cfg(test)]
