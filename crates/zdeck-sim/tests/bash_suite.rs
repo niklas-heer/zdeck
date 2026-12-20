@@ -2425,37 +2425,64 @@ fn merge(total: &mut Coverage, run: &Coverage) {
 
 #[test]
 fn bash_campaign_holds_every_invariant_across_seeds() {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8));
+    let threads = u64::try_from(threads).unwrap();
+    let lane_results: Vec<(Coverage, Vec<(u64, String)>)> = std::thread::scope(|scope| {
+        #[allow(clippy::needless_collect)] // spawn every lane before joining any
+        let handles: Vec<_> = (0..threads)
+            .map(|lane| {
+                scope.spawn(move || {
+                    let mut lane_total = Coverage::default();
+                    let mut lane_failures = Vec::new();
+                    for seed in (lane..SEEDS).step_by(usize::try_from(threads).unwrap()) {
+                        let config = config_for(seed);
+                        let actions = generate(seed);
+                        let a = run_actions(seed, &config, &actions);
+                        if let Err(violation) = &a.result {
+                            let minimal = minimize_steps(&actions, |steps| {
+                                run_actions(seed, &config, steps)
+                                    .result
+                                    .is_err_and(|v| v.id == violation.id)
+                            });
+                            lane_failures.push((
+                                seed,
+                                format!(
+                                    "seed {seed} tier {:?}: {violation}\n  minimal actions: {minimal:?}",
+                                    config.tier
+                                ),
+                            ));
+                            continue;
+                        }
+                        // I13: replaying the same seed gives a byte-identical trace and screen.
+                        let b = run_actions(seed, &config, &actions);
+                        if a.world.transcript_hash() != b.world.transcript_hash()
+                            || a.world.vterm.contents() != b.world.vterm.contents()
+                        {
+                            lane_failures.push((seed, format!("seed {seed}: I13 replay diverged")));
+                        }
+                        *lane_total
+                            .seeds_per_tier
+                            .entry(format!("{:?}", config.tier))
+                            .or_default() += 1;
+                        merge(&mut lane_total, &a.checker.coverage);
+                    }
+                    (lane_total, lane_failures)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
     let mut total = Coverage::default();
     let mut failures = Vec::new();
-    for seed in 0..SEEDS {
-        let config = config_for(seed);
-        let actions = generate(seed);
-        let a = run_actions(seed, &config, &actions);
-        if let Err(violation) = &a.result {
-            let minimal = minimize_steps(&actions, |steps| {
-                run_actions(seed, &config, steps)
-                    .result
-                    .is_err_and(|v| v.id == violation.id)
-            });
-            failures.push(format!(
-                "seed {seed} tier {:?}: {violation}\n  minimal actions: {minimal:?}",
-                config.tier
-            ));
-            continue;
+    for (lane_total, lane_failures) in lane_results {
+        merge(&mut total, &lane_total);
+        for (tier, count) in lane_total.seeds_per_tier {
+            *total.seeds_per_tier.entry(tier).or_default() += count;
         }
-        // I13: replaying the same seed gives a byte-identical trace and screen.
-        let b = run_actions(seed, &config, &actions);
-        if a.world.transcript_hash() != b.world.transcript_hash()
-            || a.world.vterm.contents() != b.world.vterm.contents()
-        {
-            failures.push(format!("seed {seed}: I13 replay diverged"));
-        }
-        *total
-            .seeds_per_tier
-            .entry(format!("{:?}", config.tier))
-            .or_default() += 1;
-        merge(&mut total, &a.checker.coverage);
+        failures.extend(lane_failures);
     }
+    failures.sort_by_key(|(seed, _)| *seed);
+    let failures: Vec<String> = failures.into_iter().map(|(_, msg)| msg).collect();
     println!("{total:#?}");
     assert!(
         failures.is_empty(),

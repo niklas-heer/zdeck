@@ -19,7 +19,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -97,6 +98,52 @@ fn nonce() -> String {
 
 fn bash_path() -> String {
     std::env::var("ZDECK_TEST_BASH").unwrap_or_else(|_| "bash".to_owned())
+}
+
+/// Natural bridge tier of the local Bash binary, matching `bash/script.rs`.
+fn natural_bash_tier() -> Option<u8> {
+    let output = Command::new(bash_path())
+        .args([
+            "-c",
+            r#"printf '%s.%s' "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1]}""#,
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    let (major, minor) = text.trim().split_once('.')?;
+    let major: u32 = major.parse().ok()?;
+    let minor: u32 = minor.parse().ok()?;
+    Some(if major > 5 || (major == 5 && minor >= 1) {
+        4
+    } else if major == 5 {
+        3
+    } else if major == 4 && minor >= 3 {
+        2
+    } else {
+        1
+    })
+}
+
+/// Distinct tier caps reachable by the local Bash binary: uncapped (`None`),
+/// plus every strictly lower tier `1..natural`. Avoids re-running identical
+/// capped tiers (for example running Tier 1 five times on macOS Bash 3.2).
+fn distinct_tiers() -> &'static [Option<u8>] {
+    static DISTINCT: OnceLock<Vec<Option<u8>>> = OnceLock::new();
+    DISTINCT.get_or_init(|| {
+        natural_bash_tier().map_or_else(
+            || TIERS.to_vec(),
+            |natural| {
+                let mut tiers = vec![None];
+                for cap in 1..natural {
+                    tiers.push(Some(cap));
+                }
+                tiers
+            },
+        )
+    })
 }
 
 /// Options for one test shell.
@@ -456,7 +503,7 @@ fn boot_emits_state_end_and_ready_with_nonce_on_every_tier() {
 
 #[test]
 fn submit_runs_commands_and_reports_state() {
-    for tier in TIERS {
+    for &tier in distinct_tiers() {
         let (mut shell, _) = Shell::boot(tier, no_user_files);
         let (start, end, state) = shell.run("echo hello && cd /tmp");
         assert_eq!(start.args[0], state.seq.0.saturating_sub(1).to_string());
@@ -494,7 +541,7 @@ fn submit_runs_commands_and_reports_state() {
 
 #[test]
 fn failing_commands_report_exit_and_pipestatus() {
-    for tier in TIERS {
+    for &tier in distinct_tiers() {
         let (mut shell, _) = Shell::boot(tier, no_user_files);
         let (_, end, state) = shell.run("false");
         assert_eq!(end.args[1], "1");
@@ -518,7 +565,7 @@ fn failing_commands_report_exit_and_pipestatus() {
 
 #[test]
 fn syntax_errors_follow_echoed_and_keep_the_shell_alive() {
-    for tier in TIERS {
+    for &tier in distinct_tiers() {
         let (mut shell, _) = Shell::boot(tier, no_user_files);
         shell.request(&ShellRequest::Submit {
             text: "echo )".to_owned(),
@@ -551,7 +598,7 @@ fn syntax_errors_follow_echoed_and_keep_the_shell_alive() {
 
 #[test]
 fn history_seeds_from_histfile_and_records_submits_without_bridge_noise() {
-    for tier in TIERS {
+    for &tier in distinct_tiers() {
         let (mut shell, _) = Shell::boot(tier, |home| {
             fs::write(
                 home.join(".bash_history"),
@@ -604,7 +651,7 @@ fn history_is_empty_without_entries() {
 
 #[test]
 fn names_report_aliases_functions_builtins_and_path_commands() {
-    for tier in TIERS {
+    for &tier in distinct_tiers() {
         let (mut shell, _) = Shell::boot(tier, |home| {
             write_bashrc(
                 home,
@@ -638,7 +685,7 @@ fn names_report_aliases_functions_builtins_and_path_commands() {
 
 #[test]
 fn names_stamp_follows_path_and_alias_changes() {
-    for tier in TIERS {
+    for &tier in distinct_tiers() {
         let (mut shell, boot) = Shell::boot(tier, |home| {
             let bin = home.join("zbin");
             fs::create_dir(&bin).unwrap();
@@ -678,7 +725,7 @@ fn names_stamp_follows_path_and_alias_changes() {
 
 #[test]
 fn completion_runs_compspec_functions_and_files() {
-    for tier in TIERS {
+    for &tier in distinct_tiers() {
         let (mut shell, _) = Shell::boot(tier, |home| {
             write_bashrc(
                 home,
@@ -768,7 +815,7 @@ alias printf=false read=false eval=false bind=false builtin=false history=false\
 
 #[test]
 fn hostile_bashrc_keeps_the_bridge_working() {
-    for tier in TIERS {
+    for &tier in distinct_tiers() {
         let (mut shell, state) = Shell::boot(tier, |home| write_bashrc(home, HOSTILE_RC));
         assert_eq!(state.exit_code, 0);
         let (out, state) = shell.run_output("echo hi | cat; echo \"pc=$zdeck_pc_runs\"");
@@ -812,7 +859,7 @@ fn errexit_failure_ends_the_shell_like_bash() {
 
 #[test]
 fn nonce_and_control_fds_never_reach_children() {
-    for tier in TIERS {
+    for &tier in distinct_tiers() {
         let (mut shell, _) = Shell::boot(tier, |home| {
             write_bashrc(home, "export PS1='$ '\nset -a\n");
         });
@@ -859,7 +906,7 @@ fn nonce_and_control_fds_never_reach_children() {
 
 #[test]
 fn xtrace_never_prints_the_nonce() {
-    for tier in TIERS {
+    for &tier in distinct_tiers() {
         let (mut shell, _) = Shell::boot(tier, |home| write_bashrc(home, "set -x\n"));
         let from = shell.cursor;
         shell.run("echo traced");
@@ -889,7 +936,7 @@ fn xtrace_never_prints_the_nonce() {
 
 #[test]
 fn typeahead_is_recovered_on_tier_2_and_dropped_on_tier_1() {
-    for tier in TIERS {
+    for &tier in distinct_tiers() {
         let (mut shell, _) = Shell::boot(tier, no_user_files);
         let typed: &[u8] = "echo typed \u{00fc} 'q' $x\t\x1b[A\x01".as_bytes();
         shell.request(&ShellRequest::Submit {
@@ -936,7 +983,7 @@ fn typeahead_is_recovered_on_tier_2_and_dropped_on_tier_1() {
 
 #[test]
 fn ctrl_c_interrupts_and_ctrl_z_suspends() {
-    for tier in TIERS {
+    for &tier in distinct_tiers() {
         let (mut shell, _) = Shell::boot(tier, no_user_files);
         shell.request(&ShellRequest::Submit {
             text: "sleep 30".to_owned(),
@@ -987,7 +1034,7 @@ fn ctrl_c_interrupts_and_ctrl_z_suspends() {
 
 #[test]
 fn prompt_command_keeps_user_hooks_between_bridge_hooks() {
-    for tier in TIERS {
+    for &tier in distinct_tiers() {
         let (mut shell, _) = Shell::boot(tier, |home| {
             write_bashrc(home, "PROMPT_COMMAND='zpc_status=$?;'\n");
         });
@@ -1007,7 +1054,7 @@ fn prompt_command_keeps_user_hooks_between_bridge_hooks() {
 
 #[test]
 fn read_e_uses_the_users_editing_mode() {
-    for tier in TIERS {
+    for &tier in distinct_tiers() {
         let (mut shell, _) = Shell::boot(tier, no_user_files);
         let file = shell.home().join("read.txt");
         shell.request(&ShellRequest::Submit {
@@ -1067,7 +1114,7 @@ fn vars(shell: &mut Shell, generation: u64, names: &[&str]) -> Vec<(String, VarS
 
 #[test]
 fn vars_reports_set_empty_and_unset_without_values() {
-    for tier in TIERS {
+    for &tier in distinct_tiers() {
         let (mut shell, _) = Shell::boot(tier, |home| {
             write_bashrc(
                 home,
@@ -1147,7 +1194,7 @@ fn vars_caps_names_and_answers_an_empty_request() {
 
 #[test]
 fn names_report_editor_variables_and_stamp_their_changes() {
-    for tier in TIERS {
+    for &tier in distinct_tiers() {
         let (mut shell, _) = Shell::boot(tier, |home| {
             write_bashrc(
                 home,
@@ -1196,7 +1243,7 @@ fn names_report_editor_variables_and_stamp_their_changes() {
 
 #[test]
 fn prompt_command_path_and_cwd_changes_arrive_on_the_same_prompt() {
-    for tier in TIERS {
+    for &tier in distinct_tiers() {
         let (mut shell, _) = Shell::boot(tier, |home| {
             let moved = home.join("hook-moved");
             fs::create_dir(&moved).unwrap();
