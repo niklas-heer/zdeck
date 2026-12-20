@@ -224,6 +224,12 @@ const PARAM: Flag = valued(
 )
 .short('p');
 const DIR: Flag = valued("dir", Value::Path, "<dir>", "Use this directory");
+const KIND: Flag = valued(
+    "kind",
+    Value::Text,
+    "<kind>",
+    "completer, widget or diagnostics (detected when left out)",
+);
 const FORCE: Flag = switch("force", "Replace an existing entry");
 const DRAFT: Flag = valued("draft", Value::Text, "<text>", "Command kept as the draft");
 const CONTEXT: Flag = valued("context", Value::Text, "<text>", "Short label for the work");
@@ -422,7 +428,7 @@ const PLUGINS: &[Sub] = &[
         args: "<file>",
         about: "Typecheck a plugin and list its capabilities",
         files: true,
-        flags: &[JSON, CONFIG],
+        flags: &[KIND, JSON, CONFIG],
         ..SUB
     },
     Sub {
@@ -431,6 +437,7 @@ const PLUGINS: &[Sub] = &[
         about: "Run the test blocks of a plugin",
         files: true,
         flags: &[
+            KIND,
             switch("fuzz", "Run property tests with many cases"),
             valued("fuzz-cases", Value::Text, "<n>", "Number of fuzz cases"),
             valued("fuzz-seed", Value::Text, "<n>", "Seed for the fuzz cases"),

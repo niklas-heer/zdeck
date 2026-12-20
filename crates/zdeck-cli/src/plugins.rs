@@ -21,13 +21,16 @@ use serde::Serialize;
 use zdeck_core::syntax::cursor_context;
 use zdeck_core::{Candidate, CandidateKind, CursorContext, QuoteState, Suffix, TrustDecision};
 use zdeck_providers::CancelToken;
+use zdeck_providers::diagnostics::{DiagnosticParser, test_parser_run};
 use zdeck_providers::plugin::{
     AuditError, Capability, CapabilityPolicy, FuzzOptions, HostError, LoadedPlugin, PluginConfig,
     PluginHost, PluginLoadError, PluginProvider, PluginRunError, REACH_DIFF_NOTE, TrustStore,
     ZDECK_INTERFACE, check_plugin_source_with_origin, diff_plugin_files, plugin_module_name,
     test_plugin_source_with_options,
 };
-use zdeck_providers::plugin::{active_command, fs_safe};
+use zdeck_providers::plugin::{PluginTestRun, active_command, fs_safe};
+use zdeck_providers::registry::ComponentKind;
+use zdeck_providers::widgets::{Widget, test_widget_run};
 
 use crate::config::{FileConfig, no_color_requested};
 use crate::report;
@@ -46,6 +49,8 @@ pub enum PluginsCommand {
     Check {
         /// Path to the `.mr` plugin file.
         path: PathBuf,
+        /// Kind to check as; `None` detects it from the file's export.
+        kind: Option<ComponentKind>,
         /// Emit machine-readable JSON output.
         json: bool,
         /// Optional explicit config file path.
@@ -55,6 +60,8 @@ pub enum PluginsCommand {
     Test {
         /// Path to the `.mr` plugin file.
         path: PathBuf,
+        /// Kind to test as; `None` detects it from the file's export.
+        kind: Option<ComponentKind>,
         /// Emit machine-readable JSON output.
         json: bool,
         /// Optional explicit config file path.
@@ -175,20 +182,22 @@ pub fn run(command: &PluginsCommand) -> ExitCode {
     match command {
         PluginsCommand::Check {
             path,
+            kind,
             json,
             config_path,
         } => {
             let cfg = load_plugin_config(config_path.as_deref());
-            run_check(path, *json, &cfg)
+            run_check(path, *kind, *json, &cfg)
         }
         PluginsCommand::Test {
             path,
+            kind,
             json,
             config_path,
             fuzz,
         } => {
             let cfg = load_plugin_config(config_path.as_deref());
-            run_test(path, *json, &cfg, fuzz)
+            run_test(path, *kind, *json, &cfg, fuzz)
         }
         PluginsCommand::Try(options) => {
             let cfg = load_plugin_config(options.config_path.as_deref());
@@ -563,20 +572,41 @@ fn load_plugin_config(config_path: Option<&Path>) -> PluginConfig {
     file_cfg.plugin_config()
 }
 
-fn run_check(path: &Path, json: bool, cfg: &PluginConfig) -> ExitCode {
-    let source = match fs::read_to_string(path) {
-        Ok(text) => text,
+/// Kind `source` is checked or tested as: `explicit` when given, else the
+/// kind its export names, else a completer.
+fn resolve_kind(explicit: Option<ComponentKind>, source: &str) -> ComponentKind {
+    explicit
+        .or_else(|| ComponentKind::detect(source))
+        .unwrap_or(ComponentKind::Completer)
+}
+
+fn read_source(path: &Path, json: bool) -> Option<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Some(text),
         Err(err) => {
             let load_err = PluginLoadError::Io {
                 path: path.to_path_buf(),
                 message: err.to_string(),
             };
             print_load_error(&load_err, json);
-            return ExitCode::from(CHECK_FAILURE);
+            None
         }
+    }
+}
+
+fn run_check(path: &Path, kind: Option<ComponentKind>, json: bool, cfg: &PluginConfig) -> ExitCode {
+    let Some(source) = read_source(path, json) else {
+        return ExitCode::from(CHECK_FAILURE);
     };
+    match resolve_kind(kind, &source) {
+        ComponentKind::Completer => check_completer(path, &source, json, cfg),
+        pure => check_pure(path, &source, pure, json),
+    }
+}
+
+fn check_completer(path: &Path, source: &str, json: bool, cfg: &PluginConfig) -> ExitCode {
     let name = plugin_module_name(path);
-    match check_plugin_source_with_origin(&name, &source, Some(path), &cfg.policy, &cfg.limits) {
+    match check_plugin_source_with_origin(&name, source, Some(path), &cfg.policy, &cfg.limits) {
         Ok(audit) => {
             if json {
                 report::write(&format!("{}\n", audit.schema_json))
@@ -604,77 +634,148 @@ fn run_check(path: &Path, json: bool, cfg: &PluginConfig) -> ExitCode {
     }
 }
 
-fn run_test(path: &Path, json: bool, cfg: &PluginConfig, fuzz: &FuzzOptions) -> ExitCode {
-    let source = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) => {
-            let load_err = PluginLoadError::Io {
-                path: path.to_path_buf(),
-                message: err.to_string(),
-            };
-            print_load_error(&load_err, json);
+/// JSON report of `zdeck plugins check` for a widget or diagnostic parser.
+#[derive(Serialize)]
+struct PureCheckJson<'a> {
+    ok: bool,
+    kind: &'static str,
+    name: &'a str,
+    /// Declared `COMMANDS` of a diagnostic parser; `None` means every command.
+    commands: Option<Vec<String>>,
+}
+
+/// Checks a widget or diagnostic parser. Both kinds are pure, so the report
+/// has no capabilities; a parser also lists the commands it runs for.
+fn check_pure(path: &Path, source: &str, kind: ComponentKind, json: bool) -> ExitCode {
+    let name = plugin_module_name(path);
+    let compiled = match kind {
+        ComponentKind::DiagnosticParser => {
+            DiagnosticParser::compile_from(&name, source, Some(path))
+                .map(|parser| parser.commands().map(<[String]>::to_vec))
+        }
+        _ => Widget::compile_from(source, Some(path)).map(|_| None),
+    };
+    let commands = match compiled {
+        Ok(commands) => commands,
+        Err(message) => {
+            print_error("check", &message, json);
             return ExitCode::from(CHECK_FAILURE);
         }
     };
-    let name = plugin_module_name(path);
-    match test_plugin_source_with_options(&name, &source, Some(path), &cfg.limits, fuzz) {
-        Ok(run) => {
-            let written = if json {
-                report::write(&format!("{}\n", run.report.to_json()))
-            } else {
-                let use_color = std::io::stdout().is_terminal() && !no_color_requested();
-                let mut out = String::new();
-                for case in &run.report.results {
-                    let status = if case.passed { "pass" } else { "FAIL" };
-                    if let Some(fuzz_report) = &case.fuzz {
-                        let _ = writeln!(
-                            out,
-                            "  [{status}] {} ({} fuzz cases, seed {}, peak fuel: {}, peak mem: {} B)",
-                            case.name,
-                            fuzz_report.cases_run,
-                            fuzz_report.seed,
-                            case.stats.fuel_used,
-                            case.stats.mem_peak,
-                        );
-                        if let Some(failure) = &fuzz_report.failure {
-                            let _ = writeln!(
-                                out,
-                                "         counterexample (case {}, {} shrink steps): {}",
-                                failure.case_index, failure.shrink_steps, failure.minimized_json,
-                            );
-                        }
-                    } else {
-                        let _ = writeln!(
-                            out,
-                            "  [{status}] {} (fuel: {}, peak mem: {} B)",
-                            case.name, case.stats.fuel_used, case.stats.mem_peak
-                        );
-                    }
-                    if let Some(trap) = &case.trap {
-                        let rendered = run.render_trap(trap, use_color);
-                        for line in rendered.lines() {
-                            let _ = writeln!(out, "         {line}");
-                        }
-                    }
-                }
-                let _ = writeln!(
-                    out,
-                    "result: {} passed, {} failed",
-                    run.report.passed, run.report.failed
-                );
-                report::write(&out)
-            };
-            if run.report.all_passed() {
-                written
-            } else {
+    if json {
+        let out = PureCheckJson {
+            ok: true,
+            kind: kind.label(),
+            name: &name,
+            commands,
+        };
+        return serde_json::to_string(&out).map_or_else(
+            |err| {
+                print_error("check", &err.to_string(), true);
                 ExitCode::from(CHECK_FAILURE)
+            },
+            |text| report::write(&format!("{text}\n")),
+        );
+    }
+    let mut out = format!("ok: {} ({name}, {})\n", path.display(), kind.label());
+    if kind == ComponentKind::DiagnosticParser {
+        let cmds = commands.map_or_else(|| String::from("(all)"), |list| list.join(", "));
+        let _ = writeln!(out, "  commands: {cmds}");
+    }
+    out.push_str("  may_call: (none)\n");
+    report::write(&out)
+}
+
+fn run_test(
+    path: &Path,
+    kind: Option<ComponentKind>,
+    json: bool,
+    cfg: &PluginConfig,
+    fuzz: &FuzzOptions,
+) -> ExitCode {
+    let Some(source) = read_source(path, json) else {
+        return ExitCode::from(CHECK_FAILURE);
+    };
+    let run = match resolve_kind(kind, &source) {
+        ComponentKind::Completer => {
+            let name = plugin_module_name(path);
+            match test_plugin_source_with_options(&name, &source, Some(path), &cfg.limits, fuzz) {
+                Ok(run) => run,
+                Err(err) => {
+                    print_load_error(&err, json);
+                    return ExitCode::from(CHECK_FAILURE);
+                }
             }
         }
-        Err(err) => {
-            print_load_error(&err, json);
-            ExitCode::from(CHECK_FAILURE)
+        pure => {
+            let run = if pure == ComponentKind::Widget {
+                test_widget_run(&source, Some(path), fuzz)
+            } else {
+                test_parser_run(&source, Some(path), fuzz)
+            };
+            match run {
+                Ok(run) => run,
+                Err(message) => {
+                    print_error("test", &message, json);
+                    return ExitCode::from(CHECK_FAILURE);
+                }
+            }
+        }
+    };
+    let written = if json {
+        report::write(&format!("{}\n", run.report.to_json()))
+    } else {
+        report::write(&render_test_run(&run))
+    };
+    if run.report.all_passed() {
+        written
+    } else {
+        ExitCode::from(CHECK_FAILURE)
+    }
+}
+
+fn render_test_run(run: &PluginTestRun) -> String {
+    let use_color = std::io::stdout().is_terminal() && !no_color_requested();
+    let mut out = String::new();
+    for case in &run.report.results {
+        let status = if case.passed { "pass" } else { "FAIL" };
+        if let Some(fuzz_report) = &case.fuzz {
+            let _ = writeln!(
+                out,
+                "  [{status}] {} ({} fuzz cases, seed {}, peak fuel: {}, peak mem: {} B)",
+                case.name,
+                fuzz_report.cases_run,
+                fuzz_report.seed,
+                case.stats.fuel_used,
+                case.stats.mem_peak,
+            );
+            if let Some(failure) = &fuzz_report.failure {
+                let _ = writeln!(
+                    out,
+                    "         counterexample (case {}, {} shrink steps): {}",
+                    failure.case_index, failure.shrink_steps, failure.minimized_json,
+                );
+            }
+        } else {
+            let _ = writeln!(
+                out,
+                "  [{status}] {} (fuel: {}, peak mem: {} B)",
+                case.name, case.stats.fuel_used, case.stats.mem_peak
+            );
+        }
+        if let Some(trap) = &case.trap {
+            let rendered = run.render_trap(trap, use_color);
+            for line in rendered.lines() {
+                let _ = writeln!(out, "         {line}");
+            }
         }
     }
+    let _ = writeln!(
+        out,
+        "result: {} passed, {} failed",
+        run.report.passed, run.report.failed
+    );
+    out
 }
 
 fn run_diff(
@@ -1030,7 +1131,7 @@ struct TryStats {
 fn run_try(options: &TryOptions, cfg: &PluginConfig) -> ExitCode {
     let json = options.json;
     let fail = |message: String| {
-        print_try_error(&message, json);
+        print_error("try", &message, json);
         ExitCode::from(CHECK_FAILURE)
     };
     let char_count = options.line.chars().count();
@@ -1243,7 +1344,7 @@ fn render_try_report(report: &TryReport) -> String {
 /// Prints a trap or call failure from `complete`, with the host calls made before it.
 fn print_run_error(err: &PluginRunError, plugin: &LoadedPlugin, calls: &[HostCallLog], json: bool) {
     if json {
-        print_try_error(&err.to_string(), true);
+        print_error("try", &err.to_string(), true);
         return;
     }
     let use_color = std::io::stderr().is_terminal() && !no_color_requested();
@@ -1256,7 +1357,7 @@ fn print_run_error(err: &PluginRunError, plugin: &LoadedPlugin, calls: &[HostCal
     }
 }
 
-fn print_try_error(message: &str, json: bool) {
+fn print_error(subcommand: &str, message: &str, json: bool) {
     if json {
         if let Ok(text) = serde_json::to_string(&ErrorEnvelope {
             ok: false,
@@ -1266,7 +1367,7 @@ fn print_try_error(message: &str, json: bool) {
             let _ = report::write(&format!("{text}\n"));
         }
     } else {
-        eprintln!("zdeck plugins try: {message}");
+        eprintln!("zdeck plugins {subcommand}: {message}");
     }
 }
 

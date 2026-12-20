@@ -99,6 +99,8 @@ zdeck plugins list
 
 Parameterized `test "name"(arg: Type)` blocks run one deterministic sample by default and expand to shrinking property fuzzing when you pass `--fuzz` (tunable with `--fuzz-cases <n>` and `--fuzz-seed <n>`). On failure, `zdeck` prints the minimized counterexample, shrink step count, and seed so you can reproduce it locally.
 
+`check` and `test` also work for [status bar widgets](status-bar.md) and [diagnostic parsers](registry.md#write-a-diagnostic-parser). zdeck tells the kind from the function the file exports: `complete`, `status` or `diagnose`. If a file defines more than one, pass `--kind completer`, `--kind widget` or `--kind diagnostics`.
+
 `zdeck plugins diff <old> <new>` computes a static capability reachability diff between two `.mr` sources, compiled `.mrb` artifacts, or `morrow reach --json` snapshots. Pass `--fail-on-added` in CI to exit non-zero whenever an updated plugin widens its reachable host functions or changes an extern signature.
 
 ### Preview completions with `plugins try`

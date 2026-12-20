@@ -569,3 +569,90 @@ test "bad invariant" (n: Int) {
         "expected minimal shrunk counterexample [5] in: {stdout}"
     );
 }
+
+const SAMPLE_WIDGET: &str = r#"
+import zdeck
+
+pub fn status(ctx: zdeck.StatusContext) -> zdeck.Segment {
+    zdeck.Segment(text: ctx.shell, style: "accent", priority: 100)
+}
+
+test "shows the shell name" {
+    let ctx = zdeck.StatusContext(
+        shell: "zsh", cwd: "/", branch: "", exit_code: 0, duration_ms: 0, jobs: 0,
+        venv: "", is_ssh: false, clock: "", project: "", languages: "",
+        kubernetes: "", starship: "", cpu: "", memory: "",
+    )
+    assert_eq(status(ctx).text, "zsh")
+}
+"#;
+
+const SAMPLE_PARSER: &str = r#"
+import zdeck
+
+pub const COMMANDS: List<String> = ["git"]
+
+pub fn diagnose(out: zdeck.Output) -> List<zdeck.Diagnostic> {
+    out.lines
+        .filter(|line| line.starts_with("fatal: "))
+        .map(|line| zdeck.Diagnostic(severity: zdeck.Severity::Error, message: line))
+}
+
+test "finds fatal lines" {
+    let out = zdeck.Output(command: "git push", lines: ["ok", "fatal: no upstream"], exit_code: 128)
+    assert_eq(diagnose(out).len(), 2)
+}
+"#;
+
+/// Runs `zdeck plugins <args> <path>` with config isolated under `path`'s directory.
+fn zdeck_plugins(args: &[&str], path: &std::path::Path) -> (bool, String, String) {
+    let home = path.parent().unwrap_or(path);
+    let mut command: Vec<&std::ffi::OsStr> = vec!["plugins".as_ref()];
+    command.extend(args.iter().map(std::ffi::OsStr::new));
+    command.push(path.as_os_str());
+    let out = zdeck_in(home, &command);
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn plugins_check_and_test_detect_widgets_and_diagnostic_parsers() {
+    let dir = TempDir::new().expect("temp dir");
+    let widget = dir.path().join("shell_name.mr");
+    fs::write(&widget, SAMPLE_WIDGET).expect("write widget");
+    let parser = dir.path().join("git_fatal.mr");
+    fs::write(&parser, SAMPLE_PARSER).expect("write parser");
+
+    let (ok, stdout, stderr) = zdeck_plugins(&["check"], &widget);
+    assert!(ok, "stderr: {stderr}");
+    assert!(stdout.contains("(shell_name, widget)"), "{stdout}");
+
+    let (ok, stdout, stderr) = zdeck_plugins(&["test"], &widget);
+    assert!(ok, "stderr: {stderr}");
+    assert!(stdout.contains("[pass] shows the shell name"), "{stdout}");
+    assert!(stdout.contains("result: 1 passed, 0 failed"), "{stdout}");
+
+    let (ok, stdout, stderr) = zdeck_plugins(&["check", "--json"], &parser);
+    assert!(ok, "stderr: {stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("check json");
+    assert_eq!(report["kind"], "diagnostics");
+    assert_eq!(report["name"], "git_fatal");
+    assert_eq!(report["commands"][0], "git");
+
+    // A failing parser test exits 1 and points its trap at the file.
+    let (ok, stdout, _) = zdeck_plugins(&["test"], &parser);
+    assert!(!ok, "{stdout}");
+    assert!(stdout.contains("[FAIL] finds fatal lines"), "{stdout}");
+    assert!(stdout.contains("git_fatal.mr"), "{stdout}");
+
+    // `--kind` overrides detection, and errors name the file.
+    let (ok, _, stderr) = zdeck_plugins(&["check", "--kind", "completer"], &widget);
+    assert!(!ok);
+    assert!(stderr.contains("shell_name.mr"), "{stderr}");
+    let (ok, _, stderr) = zdeck_plugins(&["test", "--kind=widget"], &parser);
+    assert!(!ok);
+    assert!(stderr.contains("git_fatal.mr"), "{stderr}");
+}

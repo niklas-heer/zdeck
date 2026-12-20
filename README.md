@@ -371,8 +371,8 @@ See [upgrading and removing zdeck](docs/upgrading.md) for archive verification a
 | `zdeck plugins diagnose [parser]` | Parse command output from standard input |
 | `zdeck plugins new <name> [--commands a,b]` | Scaffold a typed Morrow `.mr` completer with built-in mocked tests |
 | `zdeck plugins try <file> --line <text> [--json]` | Preview completions, insertion and mock host calls |
-| `zdeck plugins check <file> [--json]` | Typecheck and statically audit a `.mr` plugin's capabilities |
-| `zdeck plugins test <file> [--fuzz] [--json]` | Run a `.mr` plugin's sandboxed `test`, `mock`, and shrinking property fuzz suite |
+| `zdeck plugins check <file> [--kind <kind>] [--json]` | Typecheck a completer, widget, or diagnostic parser and statically audit its capabilities |
+| `zdeck plugins test <file> [--kind <kind>] [--fuzz] [--json]` | Run the sandboxed `test`, `mock`, and shrinking property fuzz suite of any `.mr` plugin kind |
 | `zdeck plugins diff <old> <new> [--fail-on-added] [--json]` | Diff static host capability reachability between two plugin versions or reach snapshots |
 | `zdeck plugins list [--json]` | List loaded user plugins and any load errors |
 | `zdeck plugins trust [list\|forget <filter\|--all>]` | Inspect or clear persisted `.zdeck/plugins/*.mr` trust decisions |

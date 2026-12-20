@@ -11,13 +11,13 @@
 //! entry so a caller can show what it may do before asking for consent; the
 //! CLI owns the actual install.
 
-use morrow::TestReport;
+use morrow::{FuzzOptions, TestReport};
 
 use crate::diagnostics::{DiagnosticParser, test_parser_source};
 use crate::plugin::{
     Capability, CapabilityPolicy, PluginLimits, check_plugin_source_with_origin, test_plugin_source,
 };
-use crate::widgets::Widget;
+use crate::widgets::{Widget, test_widget_run};
 
 /// What one bundled file plugs into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -50,6 +50,58 @@ impl ComponentKind {
             Self::DiagnosticParser => "diagnostics",
         }
     }
+
+    /// Every kind, in label order.
+    pub const ALL: [Self; 3] = [Self::Completer, Self::Widget, Self::DiagnosticParser];
+
+    /// Kind named by `label`: `completer`, `widget`, or `diagnostics`.
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.label() == label)
+    }
+
+    /// Function this kind's interface requires a file to export.
+    #[must_use]
+    pub const fn export(self) -> &'static str {
+        match self {
+            Self::Completer => "complete",
+            Self::Widget => "status",
+            Self::DiagnosticParser => "diagnose",
+        }
+    }
+
+    /// Kind of a Morrow source, from the one required export it defines.
+    ///
+    /// Looks for a `pub fn complete`, `pub fn status`, or `pub fn diagnose`
+    /// line (`pub pure fn` counts too). Returns `None` when the source defines
+    /// none or more than one of them.
+    #[must_use]
+    pub fn detect(source: &str) -> Option<Self> {
+        let mut found = Self::ALL
+            .into_iter()
+            .filter(|kind| defines_pub_fn(source, kind.export()));
+        let kind = found.next()?;
+        found.next().is_none().then_some(kind)
+    }
+}
+
+/// Whether a line of `source` starts the public function `name`.
+fn defines_pub_fn(source: &str, name: &str) -> bool {
+    source.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("pub") {
+            return false;
+        }
+        let mut word = words.next();
+        if word == Some("pure") {
+            word = words.next();
+        }
+        word == Some("fn")
+            && words.next().is_some_and(|rest| {
+                rest.strip_prefix(name)
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with(['(', '<']))
+            })
+    })
 }
 
 /// One Morrow file in a registry entry.
@@ -321,8 +373,6 @@ fn preview_component(
 
 /// Runs the Morrow `test` blocks of a bundled file.
 ///
-/// Widgets have no test runner and report an empty passing run.
-///
 /// # Errors
 ///
 /// Returns a message when the file fails to compile.
@@ -334,6 +384,8 @@ pub fn run_component_tests(
         ComponentKind::Completer => test_plugin_source(component.stem(), component.source, limits)
             .map_err(|err| err.human_message()),
         ComponentKind::DiagnosticParser => test_parser_source(component.source),
-        ComponentKind::Widget => Widget::compile(component.source).map(|_| TestReport::default()),
+        ComponentKind::Widget => {
+            test_widget_run(component.source, None, &FuzzOptions::sample()).map(|run| run.report)
+        }
     }
 }
