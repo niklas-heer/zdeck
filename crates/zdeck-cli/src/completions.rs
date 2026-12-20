@@ -432,6 +432,12 @@ const PLUGINS: &[Sub] = &[
         ..SUB
     },
     Sub {
+        name: "editor",
+        about: "Let editors resolve import zdeck in plugin folders",
+        flags: &[DIR, KIND, CONFIG],
+        ..SUB
+    },
+    Sub {
         name: "test",
         args: "<file>",
         about: "Run the test blocks of a plugin",

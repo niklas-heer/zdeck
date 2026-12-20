@@ -151,4 +151,4 @@ Parsers follow the same rules as widgets:
 - zdeck passes at most the last 2,000 lines, each cut to 512 characters, with color codes and control characters removed.
 - zdeck keeps at most 200 diagnostics per call. It cuts messages to 240 characters and drops rows with an empty message or unsafe characters. A `line` needs a `file`, and a `column` needs a `line`.
 
-Test a parser by piping sample output into `zdeck plugins diagnose ./my_parser.mr`, and run its `test` blocks with `zdeck plugins test ./my_parser.mr`. Put it in `diagnostics/` next to your config file to run it without naming it.
+Test a parser by piping sample output into `zdeck plugins diagnose ./my_parser.mr`, and run its `test` blocks with `zdeck plugins test ./my_parser.mr`. Run `zdeck plugins editor` once so your editor understands `import zdeck` in the diagnostics folder ([editor support](plugins.md#editor-support)). Put it in `diagnostics/` next to your config file to run it without naming it.

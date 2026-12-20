@@ -1181,6 +1181,7 @@ fn config_checks(
             default_cache_dir().as_deref(),
         ),
         plugins_check(config),
+        plugin_editor_check(loaded),
         advisory("abbr", Status::Ok, abbr_detail(config.abbr.len())),
         keys_check(config),
         advisory("accessibility", Status::Ok, config.accessibility.summary()),
@@ -1338,6 +1339,38 @@ fn plugins_check(config: &FileConfig) -> Check {
     } else {
         advisory("plugins", Status::Ok, format!("{loaded} loaded ({dir})"))
     }
+}
+
+/// Reports whether editors and the `morrow` CLI can resolve `import zdeck`
+/// in the configured plugin, widget, and diagnostic parser folders.
+fn plugin_editor_check(loaded: &LoadedConfig) -> Check {
+    use zdeck_providers::registry::ComponentKind;
+    let Some(root) = loaded.path.as_deref().and_then(Path::parent) else {
+        return advisory(
+            "plugin_editor",
+            Status::Ok,
+            "no config directory".to_owned(),
+        );
+    };
+    let plugins = loaded
+        .file
+        .plugin_config()
+        .dir
+        .unwrap_or_else(|| root.join(ComponentKind::Completer.dir_name()));
+    let folders = [
+        (ComponentKind::Completer, plugins),
+        (
+            ComponentKind::Widget,
+            root.join(ComponentKind::Widget.dir_name()),
+        ),
+        (
+            ComponentKind::DiagnosticParser,
+            root.join(ComponentKind::DiagnosticParser.dir_name()),
+        ),
+    ];
+    let (attention, detail) = zdeck_providers::plugin_editor::summary(&folders);
+    let status = if attention { Status::Warn } else { Status::Ok };
+    advisory("plugin_editor", status, detail)
 }
 
 /// Reports what the theme setting resolves to and whether Omarchy was detected.

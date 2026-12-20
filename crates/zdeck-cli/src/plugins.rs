@@ -24,11 +24,12 @@ use zdeck_providers::CancelToken;
 use zdeck_providers::diagnostics::{DiagnosticParser, test_parser_run};
 use zdeck_providers::plugin::{
     AuditError, Capability, CapabilityPolicy, FuzzOptions, HostError, LoadedPlugin, PluginConfig,
-    PluginHost, PluginLimits, PluginLoadError, PluginProvider, PluginRunError, REACH_DIFF_NOTE,
-    TrustStore, ZDECK_INTERFACE, check_plugin_source_with_origin, diff_plugin_files,
-    plugin_module_name, test_plugin_source_with_options,
+    PluginHost, PluginLoadError, PluginProvider, PluginRunError, REACH_DIFF_NOTE, TrustStore,
+    ZDECK_INTERFACE, check_plugin_source_with_origin, diff_plugin_files, plugin_module_name,
+    test_plugin_source_with_options,
 };
 use zdeck_providers::plugin::{PluginTestRun, active_command, fs_safe};
+use zdeck_providers::plugin_editor as editor;
 use zdeck_providers::registry::ComponentKind;
 use zdeck_providers::widgets::{Widget, test_widget_run};
 
@@ -103,6 +104,15 @@ pub enum PluginsCommand {
         commands: Vec<String>,
         /// Overwrite an existing file.
         force: bool,
+        /// Optional explicit config file path.
+        config_path: Option<PathBuf>,
+    },
+    /// Set up or refresh Morrow editor support in plugin folders.
+    Editor {
+        /// One folder to set up; `None` sets up the configured folders of every kind.
+        dir: Option<PathBuf>,
+        /// Kind of plugin in `dir`; `None` picks it from the folder name.
+        kind: Option<ComponentKind>,
         /// Optional explicit config file path.
         config_path: Option<PathBuf>,
     },
@@ -227,6 +237,14 @@ pub fn run(command: &PluginsCommand) -> ExitCode {
         } => {
             let cfg = load_plugin_config(config_path.as_deref());
             run_new(name, dir.as_deref(), commands, *force, &cfg)
+        }
+        PluginsCommand::Editor {
+            dir,
+            kind,
+            config_path,
+        } => {
+            let cfg = load_plugin_config(config_path.as_deref());
+            run_editor(dir.as_deref(), *kind, config_path.as_deref(), &cfg)
         }
         PluginsCommand::Trust { action } => run_trust(action),
         PluginsCommand::Browse(options) => {
@@ -529,11 +547,16 @@ fn run_new(
     }
 
     let shown = path.display();
-    let project = write_morrow_project(&out_dir, &cfg.limits);
+    let editor_notes = editor::set_up(&out_dir, ComponentKind::Completer, &cfg.limits).notes();
+    let editor_line = if editor_notes.is_empty() {
+        String::new()
+    } else {
+        format!("  editor:    {}\n", editor_notes.join("; "))
+    };
     let mut out = format!(
         "created {shown}\n\
          \x20 completes: {}\n\
-         {project}\
+         {editor_line}\
          \n\
          Next steps:\n\
          \x20 Typecheck it and list the host functions it calls:\n\
@@ -555,6 +578,11 @@ fn run_new(
                 "  zdeck loads plugins from {}; move the file there to use it.",
                 plugin_dir.display()
             );
+            if editor::folder_state(plugin_dir, ComponentKind::Completer)
+                != editor::FolderState::Current
+            {
+                out.push_str("  Then run `zdeck plugins editor` once for editor support there.\n");
+            }
         }
         None => {}
     }
@@ -562,93 +590,61 @@ fn run_new(
 }
 
 /// Returns `true` when `a` and `b` name the same directory.
-/// Folder in a plugin directory that holds a copy of the `zdeck` interface.
-/// zdeck loads plugins only from the directory itself, never from this folder.
-pub const INTERFACE_DIR: &str = "interface";
-
-/// File name of a Morrow project manifest.
-const MORROW_MANIFEST: &str = "morrow.toml";
-
-/// The `morrow.toml` that `plugins new` writes into a plugin directory.
-///
-/// It binds `import zdeck` to `interface/zdeck.mr` and sets the
-/// configured plugin limits, so `morrow check`, `morrow test` and the Morrow
-/// language server treat the plugins like zdeck does.
-#[must_use]
-pub fn plugin_dir_manifest(limits: &PluginLimits) -> String {
-    format!(
-        "# Lets the morrow CLI and language server check, test and run the plugins\n\
-         # in this folder without --lib flags. zdeck itself does not read this file.\n\
-         # {INTERFACE_DIR}/zdeck.mr is zdeck's plugin interface. `zdeck plugins new`\n\
-         # refreshes it, and so does `zdeck plugins iface > {INTERFACE_DIR}/zdeck.mr`.\n\
-         \n\
-         [libs]\n\
-         zdeck = \"{INTERFACE_DIR}/zdeck.mr\"\n\
-         \n\
-         [limits]\n\
-         fuel = {}\n\
-         memory = {}\n\
-         depth = {}\n",
-        limits.vm.fuel, limits.vm.memory_bytes, limits.vm.call_depth
-    )
-}
-
-/// Writes the `zdeck` interface into `dir/interface/` and, when `dir` has
-/// none, a `morrow.toml` that points at it. Returns report lines; failures
-/// only warn, because the plugin itself is already written.
-fn write_morrow_project(dir: &Path, limits: &PluginLimits) -> String {
-    let mut notes = String::new();
-    let iface_dir = dir.join(INTERFACE_DIR);
-    let iface = iface_dir.join("zdeck.mr");
-    let previous = fs::read_to_string(&iface).ok();
-    if previous.as_deref() != Some(ZDECK_INTERFACE) {
-        let written =
-            fs::create_dir_all(&iface_dir).and_then(|()| fs::write(&iface, ZDECK_INTERFACE));
-        match written {
-            Ok(()) => {
-                let verb = if previous.is_some() {
-                    "updated"
-                } else {
-                    "created"
-                };
-                let _ = writeln!(notes, "{verb} {}", iface.display());
+/// Sets up editor support in `dir`, or in the configured folder of each kind
+/// (only `kind`'s when given), and reports what changed.
+fn run_editor(
+    dir: Option<&Path>,
+    kind: Option<ComponentKind>,
+    config_path: Option<&Path>,
+    cfg: &PluginConfig,
+) -> ExitCode {
+    let targets: Vec<(PathBuf, ComponentKind)> = if let Some(dir) = dir {
+        vec![(
+            dir.to_path_buf(),
+            kind.unwrap_or_else(|| editor::kind_of_folder(dir)),
+        )]
+    } else {
+        let dirs = match registry::InstallDirs::from_config(config_path, cfg) {
+            Ok(dirs) => dirs,
+            Err(message) => {
+                eprintln!("zdeck plugins editor: {message}");
+                return ExitCode::from(CHECK_FAILURE);
             }
-            Err(err) => {
-                eprintln!("zdeck: cannot write {}: {err}", iface.display());
-                return notes;
-            }
+        };
+        ComponentKind::ALL
+            .into_iter()
+            .filter(|each| kind.is_none_or(|only| only == *each))
+            .map(|each| (dirs.for_kind(each).to_path_buf(), each))
+            .collect()
+    };
+    let mut out = String::new();
+    let mut failed = false;
+    let mut changed = false;
+    for (dir, kind) in targets {
+        let report = editor::set_up(&dir, kind, &cfg.limits);
+        failed |= report.failed();
+        let _ = writeln!(out, "{} ({})", dir.display(), editor::plural(kind));
+        let notes = report.notes();
+        changed |= !notes.is_empty();
+        if notes.is_empty() {
+            out.push_str("  up to date\n");
+        }
+        for note in notes {
+            let _ = writeln!(out, "  {note}");
         }
     }
-    let manifest = dir.join(MORROW_MANIFEST);
-    let wanted = plugin_dir_manifest(limits);
-    match fs::File::options()
-        .write(true)
-        .create_new(true)
-        .open(&manifest)
-    {
-        Ok(mut file) => match file.write_all(wanted.as_bytes()) {
-            Ok(()) => {
-                let _ = writeln!(
-                    notes,
-                    "created {} for the morrow CLI and editors",
-                    manifest.display()
-                );
-            }
-            Err(err) => eprintln!("zdeck: cannot write {}: {err}", manifest.display()),
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            let existing = fs::read_to_string(&manifest).unwrap_or_default();
-            if !existing.contains(&format!("\"{INTERFACE_DIR}/zdeck.mr\"")) {
-                let _ = writeln!(
-                    notes,
-                    "kept {}; add `zdeck = \"{INTERFACE_DIR}/zdeck.mr\"` under [libs] so editors find the interface",
-                    manifest.display()
-                );
-            }
-        }
-        Err(err) => eprintln!("zdeck: cannot write {}: {err}", manifest.display()),
+    if changed && !failed {
+        out.push_str(
+            "\nEditors with the Morrow language server, and `morrow check` and `morrow test`,\n\
+             now resolve `import zdeck` in these folders. Run this again after upgrading zdeck.\n",
+        );
     }
-    notes
+    let written = report::write(&out);
+    if failed {
+        ExitCode::from(CHECK_FAILURE)
+    } else {
+        written
+    }
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {

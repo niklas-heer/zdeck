@@ -61,6 +61,8 @@ Usage:
                               Check, test/fuzz, diff capabilities, list, or manage plugin trust
   zdeck plugins <check|test> <file> [--kind completer|widget|diagnostics]
                               Check or test a completer, widget, or diagnostic parser
+  zdeck plugins editor [--dir <path>] [--kind <kind>]
+                              Let editors and the morrow CLI resolve `import zdeck` in plugin folders
   zdeck plugins new <name> [--dir <path>] [--commands <a,b>] [--force]
                               Write a starter completer plugin that passes check and test
   zdeck plugins try <file> --line <text> [--cursor <n>] [--json]
@@ -710,7 +712,7 @@ fn parse_settings<'a>(
 fn parse_plugins<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
     let Some(sub) = rest.next() else {
         return Err(
-            "plugins requires a subcommand (new, check, test, try, diff, list, trust, iface, browse, install, or diagnose)"
+            "plugins requires a subcommand (new, check, test, try, diff, list, editor, trust, iface, browse, install, or diagnose)"
                 .to_owned(),
         );
     };
@@ -743,9 +745,10 @@ fn parse_plugins<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command,
         }
         "check" => parse_plugins_check(rest),
         "test" => parse_plugins_test(rest),
+        "editor" => parse_plugins_editor(rest),
         "try" => parse_plugins_try(rest),
         other => Err(format!(
-            "unknown plugins subcommand '{other}' (expected new, check, test, try, diff, list, trust, iface, browse, install, or diagnose)"
+            "unknown plugins subcommand '{other}' (expected new, check, test, try, diff, list, editor, trust, iface, browse, install, or diagnose)"
         )),
     }
 }
@@ -847,6 +850,28 @@ fn parse_plugins_diagnose<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result
         }
     }
     Ok(Command::Plugins(plugins::PluginsCommand::Diagnose(options)))
+}
+
+/// Parses `zdeck plugins editor [--dir <path>] [--kind <kind>] [--config <path>]`.
+fn parse_plugins_editor<'a>(mut rest: impl Iterator<Item = &'a str>) -> Result<Command, String> {
+    let mut dir = None;
+    let mut kind = None;
+    let mut config_path = None;
+    while let Some(arg) = rest.next() {
+        match split_flag(arg) {
+            ("--dir", value) => dir = Some(path_value("--dir", value.or_else(|| rest.next()))?),
+            ("--kind", value) => kind = Some(kind_value(value.or_else(|| rest.next()))?),
+            ("--config", value) => {
+                config_path = Some(path_value("--config", value.or_else(|| rest.next()))?);
+            }
+            _ => return Err(format!("unknown plugins editor argument '{arg}'")),
+        }
+    }
+    Ok(Command::Plugins(plugins::PluginsCommand::Editor {
+        dir,
+        kind,
+        config_path,
+    }))
 }
 
 /// Parses `zdeck plugins check <file> [--kind <kind>] [--json] [--config <path>]`.
@@ -1805,6 +1830,23 @@ mod tests {
             }))
         ));
         assert!(parse(&["plugins", "check", "--kind", "parser", "p.mr"]).is_err());
+        assert_eq!(
+            parse(&["plugins", "editor"]),
+            Ok(Command::Plugins(plugins::PluginsCommand::Editor {
+                dir: None,
+                kind: None,
+                config_path: None,
+            }))
+        );
+        assert_eq!(
+            parse(&["plugins", "editor", "--dir=w", "--kind", "widget"]),
+            Ok(Command::Plugins(plugins::PluginsCommand::Editor {
+                dir: Some(PathBuf::from("w")),
+                kind: Some(ComponentKind::Widget),
+                config_path: None,
+            }))
+        );
+        assert!(parse(&["plugins", "editor", "extra"]).is_err());
         assert!(parse(&["plugins", "test", "p.mr", "--kind"]).is_err());
     }
 }

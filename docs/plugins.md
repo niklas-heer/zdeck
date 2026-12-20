@@ -88,7 +88,6 @@ zdeck plugins new deploy --commands deploy,ship
 
 Open `deploy.mr` to see the `complete` function, mocked tests and a parameterized property test. Try the plugin on a sample command, then run its checks and tests.
 
-`plugins new` also writes a copy of the host interface to `interface/zdeck.mr` and, if the folder has none yet, a `morrow.toml` that points at it. With them, an editor running the Morrow language server and the `morrow` CLI (`morrow check deploy.mr`, `morrow test deploy.mr`) resolve `import zdeck` like zdeck does. zdeck itself ignores both files, and it never loads plugins from `interface/`. An existing `morrow.toml` is kept. After you upgrade zdeck, refresh the copy with `zdeck plugins iface > interface/zdeck.mr`. The next `plugins new` in that folder refreshes it too.
 
 ```sh
 zdeck plugins try ~/.config/zdeck/plugins/deploy.mr --line 'deploy b'
@@ -104,6 +103,20 @@ Parameterized `test "name"(arg: Type)` blocks run one deterministic sample by de
 `check` and `test` also work for [status bar widgets](status-bar.md) and [diagnostic parsers](registry.md#write-a-diagnostic-parser). zdeck tells the kind from the function the file exports: `complete`, `status` or `diagnose`. If a file defines more than one, pass `--kind completer`, `--kind widget` or `--kind diagnostics`.
 
 `zdeck plugins diff <old> <new>` computes a static capability reachability diff between two `.mr` sources, compiled `.mrb` artifacts, or `morrow reach --json` snapshots. Pass `--fail-on-added` in CI to exit non-zero whenever an updated plugin widens its reachable host functions or changes an extern signature.
+
+### Editor support
+
+Run `zdeck plugins editor` once so your editor understands `import zdeck`:
+
+```sh
+zdeck plugins editor
+```
+
+It sets up your plugin, widget and diagnostic parser folders. Each folder gets `interface/zdeck.mr`, a copy of zdeck's interface for that kind of file, and a `morrow.toml` that points `import zdeck` at it. An editor running the Morrow language server then checks your files as you type, and the `morrow` CLI works without extra flags: `morrow check deploy.mr`, `morrow test deploy.mr`. zdeck itself reads neither file, and it never loads plugins from `interface/`.
+
+`zdeck plugins new` sets up the folder it writes into, so a new plugin works in your editor right away. After you upgrade zdeck, run `zdeck plugins editor` again to refresh the copies. `zdeck doctor` warns when a copy is out of date. An existing `morrow.toml` is never changed; if it does not point `zdeck` at `interface/zdeck.mr`, the command tells you the line to add.
+
+For a folder elsewhere, such as a repository's `.zdeck/plugins`, pass `--dir <path>`. zdeck picks the kind from the folder name: `widgets` and `diagnostics` hold those kinds, and any other folder holds completers. Pass `--kind` to choose it yourself.
 
 ### Preview completions with `plugins try`
 
