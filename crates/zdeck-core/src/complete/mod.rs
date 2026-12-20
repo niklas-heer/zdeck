@@ -41,6 +41,9 @@ pub struct RankedCandidate {
     pub candidate: Candidate,
     /// Character indices inside `candidate.display` matched by the query.
     pub match_indices: Vec<usize>,
+    /// How well `candidate` matched, judged on its display or its value,
+    /// whichever is better. Unfiltered rows count as [`MatchClass::Prefix`].
+    pub class: MatchClass,
 }
 
 /// Merges, deduplicates, filters, and deterministically ranks candidates from multiple providers.
@@ -172,6 +175,7 @@ where
             .map(|(_, candidate)| RankedCandidate {
                 candidate: candidate.into_owned(),
                 match_indices: Vec::new(),
+                class: MatchClass::Prefix,
             })
             .collect();
     }
@@ -204,6 +208,7 @@ where
                         vec![RankedCandidate {
                             candidate: merged_one.into_owned(),
                             match_indices: outcome.indices,
+                            class: outcome.class,
                         }]
                     })
                     .unwrap_or_default();
@@ -271,6 +276,7 @@ fn score_and_sort<'a>(
         .map(|entry| RankedCandidate {
             candidate: entry.candidate.into_owned(),
             match_indices: entry.indices,
+            class: entry.key.class(),
         })
         .collect()
 }

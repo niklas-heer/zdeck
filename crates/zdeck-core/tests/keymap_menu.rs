@@ -107,6 +107,7 @@ fn ranked_kind(value: &str, kind: CandidateKind) -> RankedCandidate {
     RankedCandidate {
         candidate: candidate(value, kind, None),
         match_indices: Vec::new(),
+        class: zdeck_core::complete::MatchClass::Prefix,
     }
 }
 
@@ -114,6 +115,7 @@ fn ranked_tag(value: &str, tag: &str) -> RankedCandidate {
     RankedCandidate {
         candidate: candidate(value, CandidateKind::Subcommand, Some(tag)),
         match_indices: Vec::new(),
+        class: zdeck_core::complete::MatchClass::Prefix,
     }
 }
 
@@ -1242,4 +1244,25 @@ fn acronym_matches_do_not_pull_a_system_group_ahead_of_your_functions() {
             "g13-syshelp"
         ]
     );
+}
+
+#[test]
+fn an_exact_value_stays_first_when_its_label_differs() {
+    let labelled = Candidate {
+        display: "g-s".into(),
+        ..candidate("gs", CandidateKind::Subcommand, Some("cmds"))
+    };
+    let candidates = vec![
+        candidate("gsutil", CandidateKind::Subcommand, Some("cmds")),
+        labelled,
+    ];
+    let ranked = merge_and_rank(&candidates, "gs", &CursorPositionKind::SubcommandOrArg);
+    let mut menu = MenuState::new();
+    menu.open_with(ranked, false);
+    let values: Vec<_> = menu
+        .items()
+        .iter()
+        .map(|item| item.candidate.value.as_str())
+        .collect();
+    assert_eq!(values, ["gs", "gsutil"]);
 }

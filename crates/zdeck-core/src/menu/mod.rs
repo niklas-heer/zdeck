@@ -15,7 +15,7 @@
 //! the user types characters that still match it, avoiding flicker between
 //! keystrokes and async history replies.
 
-use crate::complete::{self, RankedCandidate};
+use crate::complete::{self, MatchClass, RankedCandidate};
 use crate::proto::{CandidateKind, CursorPositionKind, MenuRowView, MenuView};
 
 /// Pure completion menu state.
@@ -276,6 +276,7 @@ impl MenuState {
 ///         suffix: Suffix::Space,
 ///     },
 ///     match_indices: Vec::new(),
+///     class: zdeck_core::complete::MatchClass::Prefix,
 /// };
 /// let grouped = group_by_tag(vec![item("main", "branch"), item("v1", "tag"), item("dev", "branch")]);
 /// let values: Vec<_> = grouped.iter().map(|r| r.candidate.value.as_str()).collect();
@@ -315,31 +316,12 @@ enum MatchTier {
     Other,
 }
 
-/// Classifies a row by its match indices.
-///
-/// A prefix match covers the characters `0..n` without gaps. It is exact when
-/// those are all the characters of the shown text.
-fn match_tier(item: &RankedCandidate) -> MatchTier {
-    let indices = &item.match_indices;
-    if indices.is_empty() {
-        return MatchTier::Prefix;
-    }
-    if !indices
-        .iter()
-        .enumerate()
-        .all(|(position, &index)| position == index)
-    {
-        return MatchTier::Other;
-    }
-    let shown = if item.candidate.display.is_empty() {
-        &item.candidate.value
-    } else {
-        &item.candidate.display
-    };
-    if shown.chars().nth(indices.len()).is_none() {
-        MatchTier::Exact
-    } else {
-        MatchTier::Prefix
+/// Display tier of a row's match class.
+const fn match_tier(item: &RankedCandidate) -> MatchTier {
+    match item.class {
+        MatchClass::Exact => MatchTier::Exact,
+        MatchClass::Prefix | MatchClass::PrefixIgnoreCase => MatchTier::Prefix,
+        MatchClass::WordBoundary | MatchClass::Fuzzy => MatchTier::Other,
     }
 }
 
