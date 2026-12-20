@@ -88,6 +88,8 @@ zdeck plugins new deploy --commands deploy,ship
 
 Open `deploy.mr` to see the `complete` function, mocked tests and a parameterized property test. Try the plugin on a sample command, then run its checks and tests.
 
+`plugins new` also writes a copy of the host interface to `interface/zdeck.mr` and, if the folder has none yet, a `morrow.toml` that points at it. With them, an editor running the Morrow language server and the `morrow` CLI (`morrow check deploy.mr`, `morrow test deploy.mr`) resolve `import zdeck` like zdeck does. zdeck itself ignores both files, and it never loads plugins from `interface/`. An existing `morrow.toml` is kept. After you upgrade zdeck, refresh the copy with `zdeck plugins iface > interface/zdeck.mr`. The next `plugins new` in that folder refreshes it too.
+
 ```sh
 zdeck plugins try ~/.config/zdeck/plugins/deploy.mr --line 'deploy b'
 zdeck plugins check ~/.config/zdeck/plugins/deploy.mr

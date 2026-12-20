@@ -321,6 +321,74 @@ fn plugins_new_scaffold_passes_check_and_test_and_respects_force() {
 }
 
 #[test]
+fn plugins_new_writes_a_morrow_project_for_editors_and_keeps_a_custom_one() {
+    let home = TempDir::new().expect("temp dir");
+    // The configured plugin directory, so `plugins list` sees the files.
+    let out_dir = home.path().join("xdg").join("zdeck").join("plugins");
+    let new_plugin = |name: &str| {
+        let out = zdeck_in(
+            home.path(),
+            &[
+                "plugins".as_ref(),
+                "new".as_ref(),
+                name.as_ref(),
+                "--dir".as_ref(),
+                out_dir.as_os_str(),
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let iface_path = out_dir.join("interface").join("zdeck.mr");
+    let manifest_path = out_dir.join("morrow.toml");
+
+    let stdout = new_plugin("first");
+    assert!(stdout.contains("interface/zdeck.mr"), "{stdout}");
+    assert!(stdout.contains("morrow.toml"), "{stdout}");
+    let iface = zdeck_in(home.path(), &["plugins".as_ref(), "iface".as_ref()]);
+    assert_eq!(
+        fs::read(&iface_path).expect("interface written"),
+        iface.stdout
+    );
+    let manifest = fs::read_to_string(&manifest_path).expect("manifest written");
+    assert!(
+        manifest.contains("[libs]\nzdeck = \"interface/zdeck.mr\"\n"),
+        "{manifest}"
+    );
+    assert!(manifest.contains("fuel = 200000\n"), "{manifest}");
+
+    // The interface copy is not a plugin, so zdeck lists only `first`.
+    let list = zdeck_in(
+        home.path(),
+        &["plugins".as_ref(), "list".as_ref(), "--json".as_ref()],
+    );
+    let listed = String::from_utf8_lossy(&list.stdout);
+    assert!(listed.contains("first.mr"), "{listed}");
+    assert!(!listed.contains("interface"), "{listed}");
+
+    // A second plugin reuses both files and says nothing about them.
+    let stdout = new_plugin("second");
+    assert!(!stdout.contains("morrow.toml"), "{stdout}");
+    assert!(!stdout.contains("interface/zdeck.mr"), "{stdout}");
+
+    // A stale interface is refreshed; a custom manifest is kept with a hint.
+    fs::write(&iface_path, "// old\n").expect("stale interface");
+    fs::write(&manifest_path, "[libs]\nother = \"x.mr\"\n").expect("custom manifest");
+    let stdout = new_plugin("third");
+    assert!(stdout.contains("updated"), "{stdout}");
+    assert!(stdout.contains("kept"), "{stdout}");
+    assert_eq!(fs::read(&iface_path).expect("interface"), iface.stdout);
+    assert_eq!(
+        fs::read_to_string(&manifest_path).expect("manifest"),
+        "[libs]\nother = \"x.mr\"\n"
+    );
+}
+
+#[test]
 fn plugins_new_defaults_to_the_configured_plugin_dir() {
     let home = TempDir::new().expect("temp dir");
     let out = zdeck_in(
