@@ -15,6 +15,8 @@ Optional tools should improve the same experience. For example, `Ctrl-R` should 
 - Press `Tab` on an empty line to see the commands that ran in this directory. Deleting the whole line closes the completion menu instead of listing every command.
 - See your own aliases and functions before system commands that merely share a few letters. Internal helpers such as `_git` and `__atuin_mark_output_end` stay hidden until you type `_`.
 - See Zsh completions by their plain names, such as `my file` instead of `my\ file`.
+- [Write plugins](plugins.md) with help from your editor. `zdeck plugins editor` sets up Morrow support for completers, widgets and diagnostic parsers, and `zdeck plugins check` and `test` work with all three.
+- Run the prebuilt Linux version on older systems. It needs glibc 2.28, for example Debian 10, Ubuntu 20.04 or RHEL 8. zdeck 1.2.1 has this fix, too.
 
 ## Included in 1.2
 
