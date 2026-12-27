@@ -26,7 +26,7 @@
 
 **[Install zdeck](#install-and-quickstart)** and run `zdeck`. zdeck follows your Bash or Zsh login shell. It also works when only one of them is installed.
 
-**New in [1.2](docs/roadmap.md#included-in-12)** · Type `brew install rip` or `yay -S studio` and pick a [package](docs/completions.md#package-name-completion) from the list. Tools without a built-in spec, such as `cursor-agent`, now complete their subcommands and flags. zdeck [learns them from `--help`](docs/completions.md#commands-without-a-built-in-spec) in a sandbox. A tool you install while a prompt is open stops showing as unknown before you press Enter.
+**New in [1.3](docs/roadmap.md#included-in-13)** · Fix a mistyped command with `Alt-R` when zdeck asks `did you mean git?`. Press `Alt-S` for `sudo`, `Alt-A` to expand an alias and `Alt-W` to copy the line. On an empty line, `Tab` shows the commands that ran in this directory, and `Alt-Left`, `Alt-Right` and `Alt-Up` move between directories.
 
 Already using zdeck? [Upgrade to 1.x](docs/upgrading.md) and check your [Morrow extensions](docs/extension-compatibility.md).
 
