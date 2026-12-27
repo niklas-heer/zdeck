@@ -286,7 +286,7 @@ These integrations add to the built-in features. The `Alt-C` picker ranks direct
 brew install niklas-heer/tap/zdeck
 ```
 
-The prebuilt Linux release archives require glibc 2.39 or newer (for example Ubuntu 24.04 or Debian 13). On older Linux distributions, build from source with `brew install --HEAD niklas-heer/tap/zdeck` or Cargo.
+The prebuilt Linux release archives require glibc 2.28 or newer (for example Debian 10, Ubuntu 20.04 or RHEL 8). On older Linux distributions, build from source with `brew install --HEAD niklas-heer/tap/zdeck` or Cargo.
 
 ### Arch Linux and Omarchy (`[nheer]`)
 
