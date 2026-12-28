@@ -7,7 +7,7 @@
 use std::io::{self, Write};
 
 use ratatui::backend::{Backend, ClearType, WindowSize};
-use ratatui::buffer::Cell;
+use ratatui::buffer::{Cell, CellDiffOption};
 use ratatui::layout::{Position, Size as RatatuiSize};
 use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthStr;
@@ -278,7 +278,7 @@ impl<W: Write> DeckBackend<W> {
         // the right half of a wide character.
         let mut covered_until: Option<u16> = None;
         for &(x, y, cell) in visible {
-            if cell.skip || covered_until.is_some_and(|end| x < end) {
+            if is_skipped(cell) || covered_until.is_some_and(|end| x < end) {
                 continue;
             }
             if self.cursor != (CursorPos { row: y, col: x }) || covered_until.is_none() {
@@ -298,7 +298,7 @@ impl<W: Write> DeckBackend<W> {
         let trailing: Vec<(u16, u16, &Cell)> = trailing
             .iter()
             .copied()
-            .filter(|&(x, _, cell)| !cell.skip && covered_until.is_none_or(|end| x >= end))
+            .filter(|&(x, _, cell)| !is_skipped(cell) && covered_until.is_none_or(|end| x >= end))
             .collect();
         for &(x, y, _) in &trailing {
             self.mark(y, x, x.saturating_add(1), false);
@@ -325,6 +325,11 @@ impl<W: Write> DeckBackend<W> {
     }
 }
 
+/// Whether the buffer marks `cell` as covered by something else, so it must not be drawn.
+const fn is_skipped(cell: &Cell) -> bool {
+    matches!(cell.diff_option, CellDiffOption::Skip)
+}
+
 /// Writes a cell symbol, replacing control characters with a space, and returns its width.
 fn write_symbol(out: &mut Vec<u8>, symbol: &str) -> io::Result<u16> {
     if symbol.is_empty() || symbol.chars().any(char::is_control) {
@@ -336,6 +341,8 @@ fn write_symbol(out: &mut Vec<u8>, symbol: &str) -> io::Result<u16> {
 }
 
 impl<W: Write> Backend for DeckBackend<W> {
+    type Error = io::Error;
+
     fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
     where
         I: Iterator<Item = (u16, u16, &'a Cell)>,
